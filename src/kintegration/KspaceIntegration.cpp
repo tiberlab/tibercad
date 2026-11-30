@@ -103,8 +103,9 @@ KspaceIntegration::get_kpoints_and_weights(void)
     for (unsigned int qp=0; qp<q_point.size(); qp++)
     {
 
-      double w = k_points[q_point[qp]];
-      k_points[q_point[qp]] = w + JxW[qp] * factor;
+      const auto point = quadrature_type == libMesh::QTRAP ?
+          _kspace->canonical_point(q_point[qp]) : q_point[qp];
+      k_points[point] += JxW[qp] * factor;
     }
   }
 
@@ -294,8 +295,8 @@ void KspaceIntegration::calculate_density()
       for (unsigned int qp=0; qp<q_point.size(); qp++)
       {
 
-        double w = k_points[q_point[qp]];
-        k_points[q_point[qp]] = w + JxW[qp] * factor;
+        if (quadrature_type == libMesh::QTRAP)
+          k_points[_kspace->canonical_point(q_point[qp])] += JxW[qp] * factor;
 
 
         if (this->quadrature_type == libMesh::QGAUSS)
@@ -623,8 +624,8 @@ void KspaceIntegration::do_init(void)
   if( !kopts.find_option("k_space_dimension"))
     throw InitFailedException("K-integration internal error: k_space_dimension must be initialized");
 
-  if ( !kopts.find_option("number_of_nodes"))
-    throw InitFailedException("K-integration internal error: number_of_nodes must be initialized");
+  if (!kopts.find_option("number_of_nodes") && !kopts.find_option("k_spacing"))
+    throw InitFailedException("K-integration requires number_of_elements, number_of_nodes, or k_spacing.");
 
   // Create a parallel communicator by splitting the Device communicator (larger than mesh_comm)
   // All nodes with same id (color) of the mesh_communicator have to compute the same k-point

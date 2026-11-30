@@ -170,7 +170,7 @@ function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
   real(c_double), intent(out) :: dos(num_energies), idos(num_energies)
 
   real(c_double), parameter :: pi = acos(-1.0_c_double)
-  real(c_double) :: denom, angle, cot_angle, order_angle, damping, x, sin_theta
+  real(c_double) :: x, sin_theta
   real(c_double) :: dos_next, dos_after, idos_next, idos_after, term
   real(c_double), allocatable :: coefficients(:)
   integer :: order, i, alloc_status
@@ -179,14 +179,7 @@ function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
   allocate(coefficients(1:num_moments - 1), stat=alloc_status)
   if (alloc_status /= 0) return
 
-  denom = real(num_moments, c_double) + 1.0_c_double
-  angle = pi / denom
-  cot_angle = cos(angle) / sin(angle)
-  do order = 1, num_moments - 1
-    order_angle = real(order, c_double) * angle
-    damping = ((denom - order) * cos(order_angle) + sin(order_angle) * cot_angle) / denom
-    coefficients(order) = 2.0_c_double * damping * moments(order)
-  end do
+  call kpm_jackson_coefficients(num_moments, moments, coefficients)
 
   do i = 1, num_energies
     dos(i) = 0.0_c_double
@@ -231,6 +224,278 @@ function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
   idos = min(moments(0), max(0.0_c_double, idos))
   status = 0
 end function kpm_reconstruct_dos
+
+
+subroutine kpm_jackson_coefficients(num_moments, moments, coefficients)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double
+  implicit none
+
+  integer(c_int), intent(in) :: num_moments
+  real(c_double), intent(in) :: moments(0:num_moments - 1)
+  real(c_double), intent(out) :: coefficients(1:num_moments - 1)
+  real(c_double), parameter :: pi = acos(-1.0_c_double)
+  real(c_double) :: denom, angle, cot_angle, order_angle, damping
+  integer :: order
+
+  denom = real(num_moments, c_double) + 1.0_c_double
+  angle = pi / denom
+  cot_angle = cos(angle) / sin(angle)
+  do order = 1, num_moments - 1
+    order_angle = real(order, c_double) * angle
+    damping = ((denom - order) * cos(order_angle) + sin(order_angle) * cot_angle) / denom
+    coefficients(order) = 2.0_c_double * damping * moments(order)
+  end do
+end subroutine kpm_jackson_coefficients
+
+
+integer function kpm_idos_grid_half_size(num_moments) result(half)
+  use, intrinsic :: iso_c_binding, only: c_int
+  implicit none
+
+  integer(c_int), intent(in) :: num_moments
+
+  half = 0
+  if (num_moments > huge(half) / 8) return
+  half = 1
+  do while (half < 2 * num_moments)
+    half = 2 * half
+  end do
+end function kpm_idos_grid_half_size
+
+
+subroutine kpm_build_idos_grid(num_moments, moments, half, idos, status)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double, c_double_complex
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+
+  integer(c_int), intent(in) :: num_moments
+  integer, intent(in) :: half
+  real(c_double), intent(in) :: moments(0:num_moments - 1)
+  real(c_double), intent(out) :: idos(0:half)
+  integer(c_int), intent(out) :: status
+
+  real(c_double), parameter :: pi = acos(-1.0_c_double)
+  complex(c_double_complex), allocatable :: frequency(:)
+  real(c_double), allocatable :: coefficients(:)
+  real(c_double) :: count
+  integer :: nfft, i, alloc_status
+
+  status = 2
+  nfft = 2 * half
+  allocate(frequency(0:nfft - 1), coefficients(num_moments - 1), stat=alloc_status)
+  if (alloc_status /= 0) return
+
+  ! Evaluate N(E) on a cosine grid. The negative-exponent FFT supplies
+  ! the negative sine series of the integrated Jackson expansion.
+  call kpm_jackson_coefficients(num_moments, moments, coefficients)
+  frequency = cmplx(0.0_c_double, 0.0_c_double, kind=c_double_complex)
+  do i = 1, num_moments - 1
+    frequency(i) = cmplx(coefficients(i) / i, 0.0_c_double, kind=c_double_complex)
+  end do
+  call fft_forward(frequency, nfft)
+
+  status = 3
+  idos(0) = 0.0_c_double
+  do i = 1, half - 1
+    count = moments(0) * (real(i, c_double) / half) + aimag(frequency(half - i)) / pi
+    if (.not. ieee_is_finite(count)) return
+    ! Suppress roundoff reversals when inverting the cumulative spectrum.
+    idos(i) = max(idos(i - 1), min(moments(0), count))
+  end do
+  idos(half) = moments(0)
+  status = 0
+
+contains
+
+  subroutine fft_forward(data, length)
+    integer, intent(in) :: length
+    complex(c_double_complex), intent(inout) :: data(0:length - 1)
+    complex(c_double_complex) :: swap, rotation, factor
+    real(c_double) :: phase
+    integer :: index, reversed, bit, span, stride, offset, left, right
+
+    reversed = 0
+    do index = 1, length - 1
+      bit = length / 2
+      do while (iand(reversed, bit) /= 0)
+        reversed = ieor(reversed, bit)
+        bit = bit / 2
+      end do
+      reversed = ieor(reversed, bit)
+      if (index >= reversed) cycle
+      swap = data(index)
+      data(index) = data(reversed)
+      data(reversed) = swap
+    end do
+
+    span = 2
+    do
+      stride = span / 2
+      phase = -2.0_c_double * pi / span
+      rotation = cmplx(cos(phase), sin(phase), kind=c_double_complex)
+      factor = cmplx(1.0_c_double, 0.0_c_double, kind=c_double_complex)
+      do offset = 0, stride - 1
+        do left = offset, length - 1, span
+          right = left + stride
+          swap = factor * data(right)
+          data(right) = data(left) - swap
+          data(left) = data(left) + swap
+        end do
+        factor = factor * rotation
+      end do
+      if (span == length) exit
+      span = 2 * span
+    end do
+  end subroutine fft_forward
+end subroutine kpm_build_idos_grid
+
+
+function kpm_interpolate_idos(half, idos, center, half_width, energy) result(count)
+  use, intrinsic :: iso_c_binding, only: c_double
+  implicit none
+
+  integer, intent(in) :: half
+  real(c_double), intent(in) :: idos(0:half), center, half_width, energy
+  real(c_double), parameter :: pi = acos(-1.0_c_double)
+  real(c_double) :: count, x, position, fraction
+  integer :: i
+
+  if (energy <= center - half_width) then
+    count = idos(0)
+  else if (energy >= center + half_width) then
+    count = idos(half)
+  else
+    x = min(1.0_c_double, max(-1.0_c_double, (energy - center) / half_width))
+    position = half * (1.0_c_double - acos(x) / pi)
+    i = max(0, min(half - 1, int(position)))
+    fraction = min(1.0_c_double, max(0.0_c_double, position - i))
+    count = idos(i) + fraction * (idos(i + 1) - idos(i))
+  end if
+end function kpm_interpolate_idos
+
+
+function kpm_sample_idos(num_moments, moments, center, half_width, num_energies, &
+    energies, idos) result(status) bind(C)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double
+  implicit none
+
+  integer(c_int) :: status
+  integer(c_int), value :: num_moments, num_energies
+  real(c_double), value :: center, half_width
+  real(c_double), intent(in) :: moments(0:num_moments - 1), energies(num_energies)
+  real(c_double), intent(out) :: idos(num_energies)
+
+  integer, external :: kpm_idos_grid_half_size
+  real(c_double), external :: kpm_interpolate_idos
+  real(c_double), allocatable :: grid_idos(:)
+  integer :: half, i, alloc_status
+
+  status = 2
+  half = kpm_idos_grid_half_size(num_moments)
+  if (half == 0) return
+  allocate(grid_idos(0:half), stat=alloc_status)
+  if (alloc_status /= 0) return
+  call kpm_build_idos_grid(num_moments, moments, half, grid_idos, status)
+  if (status /= 0) return
+
+  do i = 1, num_energies
+    idos(i) = kpm_interpolate_idos(half, grid_idos, center, half_width, energies(i))
+  end do
+end function kpm_sample_idos
+
+
+function kpm_spectral_quantiles(num_moments, moments, center, half_width, num_quantiles, &
+    num_gaps, gap_energies, quantiles, masses) result(status) bind(C)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+
+  integer(c_int) :: status
+  integer(c_int), value :: num_moments, num_quantiles, num_gaps
+  real(c_double), value :: center, half_width
+  real(c_double), intent(in) :: moments(0:num_moments - 1), gap_energies(num_gaps)
+  real(c_double), intent(out) :: quantiles(num_quantiles, num_gaps + 1), masses(num_gaps + 1)
+
+  real(c_double), parameter :: pi = acos(-1.0_c_double)
+  integer, external :: kpm_idos_grid_half_size
+  real(c_double), external :: kpm_interpolate_idos
+  real(c_double), allocatable :: idos(:)
+  real(c_double) :: step, fraction, target, lower_mass, upper_mass, angle
+  integer :: half, j, q, interval, alloc_status
+
+  status = 2
+  half = kpm_idos_grid_half_size(num_moments)
+  if (half == 0) return
+  allocate(idos(0:half), stat=alloc_status)
+  if (alloc_status /= 0) return
+  call kpm_build_idos_grid(num_moments, moments, half, idos, status)
+  if (status /= 0) return
+
+  status = 3
+  step = pi / half
+  j = 1
+  lower_mass = 0.0_c_double
+  do interval = 1, num_gaps + 1
+    upper_mass = moments(0)
+    if (interval <= num_gaps) then
+      upper_mass = kpm_interpolate_idos(half, idos, center, half_width, gap_energies(interval))
+    end if
+    masses(interval) = upper_mass - lower_mass
+    if (masses(interval) <= 0.0_c_double) return
+    do q = 1, num_quantiles
+      target = lower_mass + masses(interval) * ((q - 0.5_c_double) / num_quantiles)
+      do while (j < half)
+        if (idos(j) >= target) exit
+        j = j + 1
+      end do
+      fraction = 0.0_c_double
+      if (idos(j) > idos(j - 1)) fraction = (target - idos(j - 1)) / (idos(j) - idos(j - 1))
+      angle = (half - j + 1 - fraction) * step
+      quantiles(q, interval) = center + half_width * cos(angle)
+    end do
+    lower_mass = upper_mass
+  end do
+  if (all(ieee_is_finite(quantiles))) status = 0
+end function kpm_spectral_quantiles
+
+
+subroutine kpm_add_tetrahedron_idos(knots, weight, num_energies, energies, idos) bind(C)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double
+  implicit none
+
+  integer(c_int), value :: num_energies
+  real(c_double), value :: weight
+  real(c_double), intent(in) :: knots(4), energies(num_energies)
+  real(c_double), intent(inout) :: idos(num_energies)
+  real(c_double) :: energy, left_fraction, cdf(4)
+  integer :: i, order, j
+
+  do i = 1, num_energies
+    energy = energies(i)
+    if (energy >= knots(4)) then
+      idos(i:) = idos(i:) + weight
+      exit
+    end if
+    if (energy < knots(1)) cycle
+
+    ! Build the cumulative volume fraction for a linear energy on a
+    ! simplex, starting with step functions at the four sorted knots.
+    cdf = merge(1.0_c_double, 0.0_c_double, energy >= knots)
+    do order = 1, 3
+      do j = 1, 4 - order
+        if (energy >= knots(j + order)) then
+          cdf(j) = 1.0_c_double
+        else if (energy <= knots(j)) then
+          cdf(j) = 0.0_c_double
+        else
+          left_fraction = (energy - knots(j)) / (knots(j + order) - knots(j))
+          cdf(j) = left_fraction * cdf(j) + (1.0_c_double - left_fraction) * cdf(j + 1)
+        end if
+      end do
+    end do
+    idos(i) = idos(i) + weight * cdf(1)
+  end do
+end subroutine kpm_add_tetrahedron_idos
 
 
 subroutine kpm_flush_fortran_output() bind(C)

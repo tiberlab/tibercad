@@ -18,9 +18,9 @@ interface. The provider can be an ``empirical_tb`` simulation or another
 module implementing that interface. KPM reads the lattice vectors and the
 effective periodic directions directly from the device's Atomistic
 structure, including periodic directions set implicitly for 1D and 2D
-meshes. It uses the reduced Brillouin-zone mesh and quadrature weights
-from TiberCAD's k-space integration utility, and requests a Hamiltonian at
-every quadrature point. Run simulations that supply
+meshes. It uses the mesh and quadrature weights from TiberCAD's
+k-space integration utility and requests a Hamiltonian at each distinct
+quadrature point. Run simulations that supply
 inputs such as strain or electrostatic potential before running KPM.
 
 The provider must supply a complete Hermitian matrix in an orthogonal
@@ -54,7 +54,7 @@ named ``bulk`` and a region named ``Quantum``. The simulation named
     hamiltonian = tb_for_dos
     atomistic_structure = bulk
     energy_window = (-2.0, 4.0)
-    k_grid_density = 8
+    number_of_elements = (8, 8, 8)
     num_energy_points = 1501
     num_moments = 2048
     num_random_vectors = 8
@@ -105,20 +105,75 @@ Options
    Random seed, a positive integer.
    Default ``12345``.
 
-``k_grid_density``
-   Positive integer controlling the refinement of the reduced k-space
-   mesh. The default is 4. KPM passes this value to TiberCAD's
-   ``number_of_elements`` option. Densities of 1, 2 and 4 select the
-   initial mesh and its first and second refinement levels. KPM uses
-   trapezoidal quadrature on the mesh vertices, including Gamma. The
-   cell symmetry and refinement level determine the number of distinct
-   vertices. An isolated structure uses the single point at Gamma.
+``number_of_elements``
+   Three positive integers giving the number of equal segments along
+   the reciprocal-coordinate extents of the irreducible wedge. Default
+   ``(4, 4, 4)``. For an Atomistic structure the entries follow the
+   order of the cell vectors, with nonperiodic directions ignored.
+   For continuum models, 1D and 2D calculations use the last one and
+   two entries, respectively.
+
+   Sampling retains the wedge boundary. For non-box wedges, points on
+   the grid that are inside the wedge and samples on its boundary are
+   triangulated together. ``(1, 1, 1)`` uses the original wedge
+   vertices. The number of sampled points therefore depends on the
+   wedge shape. Isolated structures use only Gamma. Periodic calculations
+   require a wedge supported by TiberCAD and the corresponding symmetry
+   of the Hamiltonian spectrum.
+
+Experimental tetrahedron DOS
+----------------------------
+
+Set ``tetrahedron = true`` to
+integrate the full KPM spectrum on a tetrahedral mesh of the 3D
+irreducible k-space wedge. The tetrahedron DOS and Jackson DOS use
+the same Hamiltonians and moments.
+
+KPM reconstructs the integrated DOS at each vertex and samples its
+inverse at equal spectral-weight intervals. The energies at the same
+quantile are interpolated linearly across each tetrahedron. The
+tetrahedron volume and the associated spectral weight determine its
+contribution to each energy bin. This accounts for dispersion inside
+the tetrahedron and preserves the total number of states.
+
+``energy_window`` sets the output limits. KPM searches the full
+spectrum for intervals where the IDOS is nearly constant at every
+vertex. It verifies each candidate with the full Jackson expansion
+and interpolates the spectral groups on either side independently.
+Each group's integrated weight comes from the original IDOS. A gap
+too narrow to resolve in the pilot spectrum can be missed. If the gap
+is known, ``tetrahedron_gap_energy`` can supply a single candidate in
+eV in place of the automatic search. It still has to pass the
+full-moment check.
+
+The former ``tetrahedron_window`` option enables tetrahedron
+integration for compatibility. Use ``tetrahedron = true`` in new
+inputs. Energy limits for plotting are supplied only through
+``energy_window``.
+
+``tetrahedron_quantiles`` controls the number of equal-weight samples
+per spectral interval. The default is four per Hamiltonian state,
+bounded between 128 and 1024. For a very large Hamiltonian, check
+convergence in this parameter when resolving features with small
+spectral weight.
+
+The additional ``kpm_tetrahedron_dos.dat`` file contains energy bin
+midpoints, the tetrahedron DOS and the reference KPM DOS on the same
+bins, and the tetrahedron IDOS at the upper bin edge. The bins are
+defined by adjacent points of the original output energy grid. The
+header reports the number of integrated tetrahedra, the automatic
+or user-supplied split energies, and the total spectral weight before
+the output energy range is applied.
+
+Matching by spectral rank approximates how bands evolve between grid
+points. Grid convergence is particularly important at curved band
+edges or crossings. Flat bands can retain narrow peaks.
 
 Output
 ------
 
-KPM reports the total k-point count once and prints each k-point and
-its index before requesting the Hamiltonian there. The displayed
+KPM reports the total k-point count and the index of each point
+before requesting its Hamiltonian. The displayed
 coordinates are fractional components in the reciprocal-lattice basis.
 For an Atomistic structure, they follow the order of the cell vectors,
 with zero components in nonperiodic directions.
