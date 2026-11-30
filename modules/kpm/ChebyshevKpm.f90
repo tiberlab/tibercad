@@ -1,14 +1,42 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
 
+function kpm_check_cuda(error, error_size) result(status) bind(C)
+  use, intrinsic :: iso_c_binding, only: c_char, c_int
+  implicit none
+
+  integer(c_int) :: status
+  integer(c_int), value :: error_size
+  character(kind=c_char), intent(inout) :: error(*)
+#ifdef KPM_WITH_CUDA
+  interface
+    function kpm_cuda_device(error, error_size) result(status) bind(C)
+      import c_char, c_int
+      integer(c_int) :: status
+      integer(c_int), value :: error_size
+      character(kind=c_char), intent(inout) :: error(*)
+    end function kpm_cuda_device
+  end interface
+
+  status = kpm_cuda_device(error, error_size)
+#else
+  status = 4
+#endif
+end function kpm_check_cuda
+
+
 function kpm_compute_moments(n, nnz, row_ptr, column, values, &
-    num_moments, num_probes, seed, center, half_width, moments) result(status) bind(C)
-  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_double, c_double_complex
+    num_moments, num_probes, seed, center, half_width, moments, use_cuda, error, error_size) result(status) bind(C)
+  use, intrinsic :: iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_double_complex
+#ifdef KPM_WITH_CUDA
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_null_ptr
+#endif
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 !$ use omp_lib, only: omp_get_max_threads, omp_get_thread_num
   implicit none
 
   integer(c_int) :: status
-  integer(c_int), value :: n, nnz, num_moments, num_probes
+  integer(c_int), value :: n, nnz, num_moments, num_probes, use_cuda, error_size
+  character(kind=c_char), intent(inout) :: error(*)
   integer(c_int), intent(inout) :: row_ptr(n + 1), column(nnz)
   complex(c_double_complex), intent(inout) :: values(nnz)
   integer(c_int64_t), intent(inout) :: seed
@@ -22,11 +50,31 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
       (-1.0_c_double, 0.0_c_double), (0.0_c_double, -1.0_c_double)]
   integer :: i, j, entry, probe, alloc_status, read_begin, read_end, write_entry
   integer :: thread_limit, probe_workers, row_workers, block_width, tile_rows, num_tiles, work_tiles
-  integer, allocatable :: mirror_rows(:), mirror_columns(:), mirror_entries(:)
+  integer(c_int), allocatable, target :: mirror_rows(:), mirror_columns(:), mirror_entries(:)
   logical :: has_lower, has_upper, triangular
   real(c_double) :: lower, upper, span, padding, magnitude
   real(c_double), allocatable :: diagonal(:), radius(:), probe_moments(:, :)
   integer(c_int64_t), allocatable :: probe_seeds(:)
+#ifdef KPM_WITH_CUDA
+  type(c_ptr) :: gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries
+
+  interface
+    function kpm_cuda_moments(n, nnz, row_ptr, column, values, diagonal, &
+        mirror_rows, mirror_columns, mirror_entries, num_moments, num_probes, seed, &
+        moments, error, error_size) result(status) bind(C)
+      import c_int, c_double, c_double_complex, c_ptr, c_int64_t, c_char
+      integer(c_int) :: status
+      integer(c_int), value :: n, nnz, num_moments, num_probes, error_size
+      integer(c_int), intent(in) :: row_ptr(*), column(*)
+      complex(c_double_complex), intent(in) :: values(*)
+      real(c_double), intent(in) :: diagonal(*)
+      type(c_ptr), value :: mirror_rows, mirror_columns, mirror_entries
+      integer(c_int64_t), intent(inout) :: seed
+      real(c_double), intent(out) :: moments(*)
+      character(kind=c_char), intent(inout) :: error(*)
+    end function kpm_cuda_moments
+  end interface
+#endif
 
   status = 1
   has_lower = .false.
@@ -91,6 +139,33 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     read_begin = read_end
   end do
   row_ptr(n + 1) = write_entry
+
+  if (use_cuda /= 0) then
+#ifdef KPM_WITH_CUDA
+    gpu_mirror_rows = c_null_ptr
+    gpu_mirror_columns = c_null_ptr
+    gpu_mirror_entries = c_null_ptr
+    if (triangular) then
+      call index_mirror(alloc_status)
+      if (alloc_status /= 0) then
+        status = 2
+        return
+      end if
+      gpu_mirror_rows = c_loc(mirror_rows(1))
+      gpu_mirror_columns = c_loc(mirror_columns(1))
+      gpu_mirror_entries = c_loc(mirror_entries(1))
+    end if
+    status = kpm_cuda_moments(n, write_entry - 1, row_ptr, column, values, diagonal, &
+        gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, num_moments, num_probes, seed, &
+        moments, error, error_size)
+    if (status == 0) then
+      if (.not. all(ieee_is_finite(moments))) status = 3
+    end if
+#else
+    status = 4
+#endif
+    return
+  end if
 
   thread_limit = 1
 !$ thread_limit = omp_get_max_threads()

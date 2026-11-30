@@ -87,6 +87,13 @@ Options
    spectral bounds across all k-points. KPM uses the full Hamiltonian spectrum for its
    Chebyshev rescaling even when the output window is narrow.
 
+``backend``
+   Moment expansion backend. Default ``cpu``. Set ``backend = gpu`` to use
+   an NVIDIA GPU with a TiberCAD build configured with
+   ``--with-cuda=DIR``. The GPU must be visible to the Hamiltonian
+   provider's root MPI rank. Use ``CUDA_VISIBLE_DEVICES`` to select the
+   device. KPM reports an error if the requested CUDA backend is unavailable.
+
 ``num_energy_points``
    Number of equally spaced energy samples, including both endpoints.
    Default ``1001``. Finer sampling does not increase energy resolution.
@@ -214,6 +221,14 @@ matrix values. If the extra workspace cannot be allocated, KPM uses the
 independent matrix-vector products. Both paths use the same random vector
 sequence. Floating-point results may differ in the last digits because
 the block path groups the row sums differently.
+
+The CUDA backend uploads the rescaled CSR for each k-point and keeps
+the Chebyshev recurrence vectors and reductions on the GPU. It processes
+up to eight random vectors together and uses the same random phase
+sequence and spectral bounds as the CPU backend. Moment values may
+differ in the last digits due to floating-point summation order.
+Hamiltonian assembly, DOS reconstruction, and tetrahedron integration
+run on the CPU.
 
 DOS reconstruction and spectral quantiles run across k-points.
 Tetrahedron integration runs across tetrahedra, evaluating the

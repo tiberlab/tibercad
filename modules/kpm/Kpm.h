@@ -65,6 +65,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     int _num_probes = 8;
     int _num_energies = 1001;
     int _seed = 12345;
+    bool _use_gpu = false;
     bool _custom_energy_range = false;
     double _tetrahedron_gap_energy = 0.0;
     int _tetrahedron_quantiles = 0;

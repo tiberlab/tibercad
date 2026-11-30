@@ -44,9 +44,12 @@
 extern "C" {
   void kpm_flush_fortran_output();
 
+  int kpm_check_cuda(char* error, int error_size);
+
   int kpm_compute_moments(int n, int nnz, int* row_ptr, int* column,
       libMesh::Complex* values, int num_moments, int num_probes,
-      std::int64_t* seed, double* center, double* half_width, double* moments);
+      std::int64_t* seed, double* center, double* half_width, double* moments,
+      int use_cuda, char* error, int error_size);
 
   int kpm_reconstruct_dos(int num_moments, const double* moments, double center,
       double half_width, int num_energies, const double* energies, double* dos, double* idos);
@@ -243,6 +246,7 @@ namespace
     {
       case 1: return "the Hamiltonian contains invalid entries or has unusable spectral bounds";
       case 2: return "unable to allocate Fortran work arrays";
+      case 4: return "CUDA moment expansion failed";
       default: return "non-finite result in the Chebyshev expansion or reconstruction";
     }
   }
@@ -258,6 +262,11 @@ Kpm::Kpm(const ModelOptions& options)
 void
 Kpm::do_init()
 {
+  const auto backend = get_option("backend", std::string("cpu"));
+  if (backend != "cpu" && backend != "gpu")
+    throw InitFailedException("KPM backend must be 'cpu' or 'gpu'.");
+  _use_gpu = (backend == "gpu");
+
   const auto provider = get_option("hamiltonian", std::string());
   if (provider.empty())
     throw InitFailedException("KPM requires 'hamiltonian' to name a simulation.");
@@ -535,13 +544,15 @@ Kpm::compute_moments(const libMesh::Point& point, std::int64_t& seed,
       libMesh::Complex unused_value{};
       int unused_column = 1;
       sample.moments.resize(_num_moments);
+      std::array<char, 256> error{};
       const auto start = KpmClock::now();
       const int status = kpm_compute_moments(dimension, nonzeros, rows.data(),
           nonzeros ? columns.data() : &unused_column, nonzeros ? values.data() : &unused_value,
-          _num_moments, _num_probes, &seed, &sample.center, &sample.half_width, sample.moments.data());
+          _num_moments, _num_probes, &seed, &sample.center, &sample.half_width,
+          sample.moments.data(), _use_gpu, error.data(), error.size());
       moment_seconds += elapsed_seconds(start);
       if (status != 0)
-        throw SolveFailedException(kpm_error(status));
+        throw SolveFailedException(error.front() ? std::string(error.data()) : kpm_error(status));
       samples.emplace(point, std::move(sample));
     }
     catch (const std::exception& error)
@@ -559,6 +570,20 @@ Kpm::do_solve()
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
+  if (_use_gpu)
+  {
+    std::string failure;
+    if (root)
+    {
+      std::array<char, 256> error{};
+      if (kpm_check_cuda(error.data(), error.size()) != 0)
+        failure = error.front() ? error.data() : "KPM GPU backend requires a build with --with-cuda=DIR.";
+    }
+    comm.broadcast(failure);
+    if (!failure.empty())
+      throw SolveFailedException(failure);
+  }
+
   MomentCache samples;
   std::vector<Tetrahedron> tetrahedra;
   const auto grid_start = KpmClock::now();
@@ -571,9 +596,12 @@ Kpm::do_solve()
   if (root)
   {
     Messages::info("KPM k-points: " + std::to_string(k_points.size()));
+    Messages::info(_use_gpu ? "KPM moment backend: CUDA" : "KPM moment backend: CPU");
 #ifdef _OPENMP
-    Messages::info("KPM OpenMP worker limits: moments " + std::to_string(omp_get_max_threads()) +
-        ", DOS reconstruction " + std::to_string(worker_count(k_points.size())) +
+    const std::string moment_workers = _use_gpu ? "" :
+        "moments " + std::to_string(omp_get_max_threads()) + ", ";
+    Messages::info("KPM OpenMP worker limits: " + moment_workers +
+        "DOS reconstruction " + std::to_string(worker_count(k_points.size())) +
         ", available logical CPUs " + std::to_string(omp_get_num_procs()));
 #endif
   }
