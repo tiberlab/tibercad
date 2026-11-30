@@ -126,6 +126,20 @@ namespace
     }
   }
 
+  __global__ void project_probes(std::size_t count, int lanes, int probes, const int* group,
+      const cuDoubleComplex* phase, const cuDoubleComplex* reference, cuDoubleComplex* vectors)
+  {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int lane = index % lanes;
+    if (index >= count || lane >= probes)
+      return;
+
+    const auto row = index / lanes;
+    const int channel = group[row];
+    vectors[index] = channel == 0 ? make_cuDoubleComplex(0.0, 0.0) :
+        cuCmul(phase[row], reference[static_cast<std::size_t>(channel - 1) * lanes + lane]);
+  }
+
   __device__ double2 warp_sum(double2 sum)
   {
     for (int offset = warp_size / 2; offset > 0; offset /= 2)
@@ -266,7 +280,7 @@ namespace
   void compute_moments(int n, int nnz, const int* rows, const int* columns, const void* values,
       const double* diagonal, const int* mirror_rows, const int* mirror_columns,
       const int* mirror_entries, int num_moments, int num_probes, std::int64_t* seed,
-      double* moments)
+      double* moments, int groups, const int* group, const void* phase, double trace_weight)
   {
     const Stream stream;
     const auto queue = stream.get();
@@ -289,7 +303,13 @@ namespace
       d_mirror_rows.get(), d_mirror_columns.get(), d_mirror_entries.get()};
 
     const auto max_lanes = static_cast<std::size_t>(probe_lanes(std::min(num_probes, max_probe_lanes)));
-    const int chunks = 1 + (n - 1) / rows_per_seed;
+    const std::size_t projected_rows = groups > 0 ? n : 0;
+    const DeviceArray<int> d_group(projected_rows);
+    const DeviceArray<cuDoubleComplex> d_phase(projected_rows);
+    d_group.upload(group, projected_rows, queue);
+    d_phase.upload(phase, projected_rows, queue);
+    const int random_size = groups > 0 ? groups : n;
+    const int chunks = 1 + (random_size - 1) / rows_per_seed;
     std::vector<std::uint64_t> seeds(chunks * max_lanes);
     const DeviceArray<std::uint64_t> d_seeds(seeds.size());
     const DeviceArray<cuDoubleComplex> current(n * max_lanes), previous(n * max_lanes);
@@ -309,7 +329,7 @@ namespace
         for (int chunk = 0; chunk < chunks; ++chunk)
         {
           seeds[static_cast<std::size_t>(chunk) * lanes + lane] = state;
-          const int rows_in_chunk = std::min(rows_per_seed, n - chunk * rows_per_seed);
+          const int rows_in_chunk = std::min(rows_per_seed, random_size - chunk * rows_per_seed);
           for (int row = 0; row < rows_in_chunk; ++row)
             state = next_random_state(state);
         }
@@ -318,9 +338,17 @@ namespace
       const auto seed_count = static_cast<std::size_t>(chunks) * lanes;
       d_seeds.upload(seeds.data(), seed_count, queue);
       const int init_blocks = 1 + (seed_count - 1) / threads;
-      fill_probes<<<init_blocks, threads, 0, queue>>>(n, lanes, probes, seed_count,
-          d_seeds.get(), current.get());
+      fill_probes<<<init_blocks, threads, 0, queue>>>(random_size, lanes, probes, seed_count,
+          d_seeds.get(), groups > 0 ? previous.get() : current.get());
       check_cuda(cudaGetLastError(), "launch random probe initialization");
+      if (groups > 0)
+      {
+        const auto count = projected_rows * lanes;
+        const int blocks = 1 + (count - 1) / threads;
+        project_probes<<<blocks, threads, 0, queue>>>(count, lanes, probes,
+            d_group.get(), d_phase.get(), previous.get(), current.get());
+        check_cuda(cudaGetLastError(), "launch Bloch projection");
+      }
 
       switch (lanes)
       {
@@ -353,12 +381,12 @@ namespace
 
     // Chebyshev product identities give two moments for each new recurrence vector.
     const double first = moments[1];
-    moments[0] = n;
+    moments[0] = trace_weight;
     moments[1] = first / num_probes;
     const auto moment_count = static_cast<std::size_t>(num_moments);
     for (std::size_t order = 2; order < moment_count; order += 2)
     {
-      moments[order] = 2.0 * (moments[order] / num_probes) - n;
+      moments[order] = 2.0 * (moments[order] / num_probes) - trace_weight;
       if (order + 1 < moment_count)
         moments[order + 1] = (2.0 * moments[order + 1] - first) / num_probes;
     }
@@ -386,12 +414,13 @@ extern "C" int kpm_cuda_device(char* error, int error_size)
 extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* columns,
     const void* values, const double* diagonal, const int* mirror_rows, const int* mirror_columns,
     const int* mirror_entries, int num_moments, int num_probes, std::int64_t* seed,
-    double* moments, char* error, int error_size)
+    double* moments, char* error, int error_size,
+    int groups, const int* group, const void* phase, double trace_weight)
 {
   try
   {
     compute_moments(n, nnz, rows, columns, values, diagonal, mirror_rows, mirror_columns,
-        mirror_entries, num_moments, num_probes, seed, moments);
+        mirror_entries, num_moments, num_probes, seed, moments, groups, group, phase, trace_weight);
     return 0;
   }
   catch (const CudaError& failure)

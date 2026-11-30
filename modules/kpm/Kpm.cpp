@@ -5,14 +5,17 @@
 #include "Kpm.h"
 
 #include "tibercad/atomistic/AtomisticStructure.h"
+#include "tibercad/atomistic/BulkCrystal.h"
 #include "tibercad/base/Device.h"
 #include "tibercad/base/InitFailedException.h"
 #include "tibercad/base/SolveFailedException.h"
 #include "tibercad/io/Messages.h"
+#include "tibercad/kintegration/Kspace.h"
 #include "tibercad/kintegration/KspaceIntegration.h"
 #include "tibercad/module/SimulationEnvironment.h"
 #include "tibercad/module/TiberModule.h"
 #include "tibercad/physics/schroedinger/EigenvalueProblem.h"
+#include "tibercad/utils/Utils.h"
 
 #include "libmesh/mesh_base.h"
 #include "libmesh/parallel.h"
@@ -22,6 +25,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <exception>
 #include <fstream>
@@ -31,7 +35,9 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <set>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <fcntl.h>
@@ -49,7 +55,8 @@ extern "C" {
   int kpm_compute_moments(int n, int nnz, int* row_ptr, int* column,
       libMesh::Complex* values, int num_moments, int num_probes,
       std::int64_t* seed, double* center, double* half_width, double* moments,
-      int use_cuda, char* error, int error_size);
+      int use_cuda, char* error, int error_size, int groups, const int* group,
+      const libMesh::Complex* phase, double norm_squared);
 
   int kpm_reconstruct_dos(int num_moments, const double* moments, double center,
       double half_width, int num_energies, const double* energies, double* dos, double* idos);
@@ -257,6 +264,23 @@ Kpm::Kpm(const ModelOptions& options)
 {
   is_task(true);
   has_solution_vector(false);
+
+  // The base class consumes the plot option before do_init().
+  std::vector<std::string> plots{"dos"};
+  if (get_options().find_option("plot"))
+  {
+    plots.clear();
+    get_options().get_option("plot", plots);
+  }
+  for (const auto& plot : plots)
+  {
+    if (plot == "dos")
+      _plot_dos = true;
+    else if (plot == "spectral_function")
+      _plot_spectral_function = true;
+    else
+      throw InitFailedException("Unknown KPM plot '" + plot + "'. Use dos or spectral_function.");
+  }
 }
 
 void
@@ -303,8 +327,12 @@ Kpm::do_init()
     _energy_max = window[1];
   }
 
+  if (_plot_spectral_function && !get_options().has_submodel("Dispersion"))
+    throw InitFailedException("KPM spectral_function requires a Dispersion block with a k-path.");
+
   // Accept the previous keyword as an opt-in for existing input files.
-  _use_tetrahedra = get_option("tetrahedron", get_options().find_option("tetrahedron_window"));
+  _use_tetrahedra = _plot_dos &&
+      get_option("tetrahedron", get_options().find_option("tetrahedron_window"));
   if (_use_tetrahedra)
   {
 
@@ -335,10 +363,9 @@ Kpm::do_init()
   std::copy(divisions.begin(), divisions.end(), _number_of_elements.begin());
 }
 
-std::vector<Kpm::KPoint>
-Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra)
+ModelOptions
+Kpm::kspace_options(ModelOptions options, std::array<unsigned int, 3>& periodic_axes, bool& atomistic)
 {
-  ModelOptions options;
   const auto* provider_structure = _hamiltonian->get_atomistic_structure();
   const auto* structure = provider_structure;
   if (_hamiltonian->has_environment())
@@ -367,10 +394,10 @@ Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra)
     throw SolveFailedException("KPM cannot look up an Atomistic structure without a device.");
 
   if (_hamiltonian->has_environment() && structure == provider_structure)
-    options = _hamiltonian->parse_kspace_options(ModelOptions());
+    options = _hamiltonian->parse_kspace_options(options);
 
   unsigned int dimension = options.get_option("k_space_dimension", 0u);
-  std::array<unsigned int, 3> periodic_axes{};
+  atomistic = (structure != nullptr);
   if (structure != nullptr)
   {
     unsigned int active_axes = 0;
@@ -392,9 +419,19 @@ Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra)
   }
 
   options.set_option("k_space_dimension", dimension);
+  return options;
+}
+
+std::vector<Kpm::KPoint>
+Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra)
+{
+  std::array<unsigned int, 3> periodic_axes{};
+  bool atomistic = false;
+  auto options = kspace_options(ModelOptions(), periodic_axes, atomistic);
+  const auto dimension = options.get_option("k_space_dimension", 0u);
   std::vector<unsigned int> divisions;
   for (unsigned int i = 0; i < dimension; ++i)
-    divisions.push_back(_number_of_elements[structure != nullptr ? periodic_axes[i] : 3 - dimension + i]);
+    divisions.push_back(_number_of_elements[atomistic ? periodic_axes[i] : 3 - dimension + i]);
   if (divisions.empty())
     divisions.push_back(1u);
   options.set_option("number_of_elements", divisions);
@@ -417,7 +454,7 @@ Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra)
     if (root)
     {
       integration->get_k_space()->inverse_transform(result.scaled);
-      if (structure != nullptr && dimension < 3)
+      if (atomistic && dimension < 3)
       {
         // Kspace stores the active reciprocal coordinates in its last components.
         libMesh::Point fractional;
@@ -496,9 +533,198 @@ Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra)
   return points;
 }
 
+std::vector<Kpm::KPathPoint>
+Kpm::build_k_path()
+{
+  auto& comm = _hamiltonian->get_communicator();
+  libMesh::Parallel::Communicator serial_comm;
+  comm.split(comm.rank(), 0, serial_comm);
+  std::vector<double> coordinates;
+  std::string failure;
+  double cells = 0.0;
+  if (comm.rank() == 0)
+  {
+    try
+    {
+      const auto& dispersion = get_options().submodels_begin("Dispersion")->second;
+      const auto path = dispersion.get_option("k_path", dispersion.get_option("k-path", std::string()));
+      if (path.empty() || path.find('-') == std::string::npos || path.front() == '-' ||
+          path.back() == '-' || path.find("--") != std::string::npos)
+        throw SolveFailedException("KPM Dispersion requires a k-path such as G-X-L.");
+
+      std::array<unsigned int, 3> periodic_axes{};
+      bool atomistic = false;
+      auto options = kspace_options(dispersion, periodic_axes, atomistic);
+      if (options.get_option("k_space_dimension", 0u) == 0)
+        throw SolveFailedException("KPM spectral_function requires a periodic direction.");
+
+      // The supercell reciprocal basis is used to fold each reference-cell k.
+      std::unique_ptr<Kspace> supercell;
+      const auto reference = dispersion.get_option("unfold_to", std::string());
+      if (dispersion.has_submodel("unfold_to"))
+        throw SolveFailedException("Use KPM Dispersion unfold_to = region_name.");
+      if (!reference.empty())
+      {
+        if (_hamiltonian->get_type() != "empirical_tb" || !atomistic ||
+            _hamiltonian->get_atomistic_structure() == nullptr ||
+            options.get_option("k_space_dimension", 0u) != 3 || !_hamiltonian->has_environment())
+          throw SolveFailedException("KPM unfolding requires a 3D periodic empirical_tb Hamiltonian.");
+
+        const auto& device = _hamiltonian->get_environment().get_device();
+        const auto* material = device.get_material(reference);
+        if (material == nullptr)
+          throw SolveFailedException("KPM unfold_to could not find a material for region '" + reference + "'.");
+        std::unique_ptr<BulkCrystal> bulk(BulkCrystal::create(material));
+        if (!bulk)
+          throw SolveFailedException("KPM could not create the unfolding reference crystal.");
+        bulk->init();
+
+        libMesh::RealVectorValue a, b, c;
+        bulk->get_lattice_vectors(a, b, c);
+        a *= 0.1;
+        b *= 0.1;
+        c *= 0.1;
+        const double volume = a * b.cross(c);
+        if (!std::isfinite(volume) || volume == 0.0)
+          throw SolveFailedException("KPM unfolding reference has an invalid cell volume.");
+
+        std::array<libMesh::RealVectorValue, 3> super_vectors;
+        _hamiltonian->get_atomistic_structure()->get_lattice_vectors(
+            super_vectors[0], super_vectors[1], super_vectors[2]);
+        const std::array<libMesh::RealVectorValue, 3> dual{
+          b.cross(c) / volume, c.cross(a) / volume, a.cross(b) / volume};
+        for (auto& vector : super_vectors)
+        {
+          vector *= 0.1;
+          for (const auto& axis : dual)
+          {
+            const double coefficient = vector * axis;
+            if (!std::isfinite(coefficient) || std::abs(coefficient - std::round(coefficient)) > 1e-5)
+              throw SolveFailedException("KPM unfolding requires commensurate supercell and reference lattices.");
+          }
+        }
+        cells = std::round(std::abs((super_vectors[0] * super_vectors[1].cross(super_vectors[2])) / volume));
+        if (!(cells >= 1.0) || !std::isfinite(cells))
+          throw SolveFailedException("KPM unfolding could not determine the number of reference cells.");
+
+        ModelOptions folding;
+        folding.set_option("k_space_dimension", 3u);
+        folding.set_option("number_of_nodes", 2);
+        for (unsigned int i = 0; i < super_vectors.size(); ++i)
+          folding.set_option("r" + std::to_string(i + 1), super_vectors[i]);
+        supercell = std::make_unique<Kspace>(folding, serial_comm);
+
+        options.set_option("r1", a);
+        options.set_option("r2", b);
+        options.set_option("r3", c);
+      }
+
+      // Use TiberCAD's reciprocal lattice and symmetry points. Sample the
+      // segments locally so even a short segment retains both its endpoints.
+      options.delete_option("k-path");
+      options.delete_option("k_path");
+      options.delete_option("k_spacing");
+      options.set_option("k_grid_mode", "legacy");
+      options.set_option("number_of_nodes", 2);
+      const Kspace space(options, serial_comm);
+      const auto record_point = [&](const libMesh::Point& point)
+      {
+        auto folded = point;
+        if (supercell)
+        {
+          supercell->inverse_transform(folded);
+          for (unsigned int axis = 0; axis < 3; ++axis)
+            folded(axis) -= std::round(folded(axis));
+          supercell->transform_point(folded);
+        }
+        auto scaled = point;
+        space.inverse_transform(scaled);
+        for (const auto& k : {point, folded, scaled})
+          for (unsigned int axis = 0; axis < 3; ++axis)
+          {
+            if (!std::isfinite(k(axis)))
+              throw SolveFailedException("KPM Dispersion contains a non-finite k-point.");
+            coordinates.push_back(k(axis));
+          }
+      };
+
+      std::vector<std::string> labels;
+      Utils::tokenize(path, labels, "-");
+      if (labels.size() < 2)
+        throw SolveFailedException("KPM Dispersion requires at least two symmetry points.");
+
+      std::vector<libMesh::Point> vertices;
+      std::vector<double> lengths;
+      double path_length = 0.0;
+      for (const auto& label : labels)
+      {
+        auto point = space.get_symmetry_point(label);
+        space.transform_point(point);
+        if (!vertices.empty())
+        {
+          const double length = (point - vertices.back()).norm();
+          if (!(length > 0.0) || !std::isfinite(length))
+            throw SolveFailedException("KPM Dispersion requires distinct consecutive symmetry points.");
+          lengths.push_back(length);
+          path_length += length;
+        }
+        vertices.push_back(point);
+      }
+      if (!std::isfinite(path_length))
+        throw SolveFailedException("KPM Dispersion requires a finite k-path length.");
+
+      std::vector<int> nodes;
+      dispersion.get_option("number_of_nodes", nodes);
+      if (nodes.size() <= 1 && dispersion.find_option("number_of_nodes_per_segment"))
+        nodes.assign(lengths.size(), dispersion.get_option("number_of_nodes_per_segment", 2));
+      else if (nodes.empty())
+        nodes.push_back(20);
+
+      if (std::any_of(nodes.begin(), nodes.end(), [](int n) { return n < 2; }) ||
+          (nodes.size() != 1 && nodes.size() != lengths.size()))
+        throw SolveFailedException("KPM Dispersion requires at least two nodes per segment.");
+
+      record_point(vertices.front());
+      for (std::size_t i = 0; i < lengths.size(); ++i)
+      {
+        const int subdivisions = nodes.size() == lengths.size() ? nodes[i] - 1 :
+            std::max(1, static_cast<int>(std::round((nodes.front() - 1) * (lengths[i] / path_length))));
+        const auto segment = vertices[i + 1] - vertices[i];
+        for (int j = 1; j < subdivisions; ++j)
+          record_point(vertices[i] + segment * (static_cast<double>(j) / subdivisions));
+        record_point(vertices[i + 1]);
+      }
+    }
+    catch (const std::exception& error)
+    {
+      failure = error.what();
+    }
+  }
+  comm.broadcast(failure);
+  if (!failure.empty())
+    throw SolveFailedException(failure);
+  comm.broadcast(coordinates);
+  comm.broadcast(cells);
+
+  std::vector<KPathPoint> path;
+  path.reserve(coordinates.size() / 9);
+  for (std::size_t i = 0; i < coordinates.size(); i += 9)
+  {
+    const libMesh::Point point(coordinates[i], coordinates[i + 1], coordinates[i + 2]);
+    const double distance = path.empty() ? 0.0 :
+        path.back().distance + (point - path.back().cartesian).norm();
+    if (!std::isfinite(distance) || (!path.empty() && distance <= path.back().distance))
+      throw SolveFailedException("KPM Dispersion requires distinct consecutive k-points.");
+    const libMesh::Point folded(coordinates[i + 3], coordinates[i + 4], coordinates[i + 5]);
+    const libMesh::Point scaled(coordinates[i + 6], coordinates[i + 7], coordinates[i + 8]);
+    path.push_back({point, scaled, folded, distance, cells});
+  }
+  return path;
+}
+
 void
-Kpm::compute_moments(const libMesh::Point& point, std::int64_t& seed,
-    MomentCache& samples, double& moment_seconds)
+Kpm::compute_moments(const libMesh::Point& point, const libMesh::Point& folded, double cells,
+    std::int64_t& seed, MomentCache& samples, double& moment_seconds)
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
@@ -508,7 +734,7 @@ Kpm::compute_moments(const libMesh::Point& point, std::int64_t& seed,
   std::vector<int> rows;
   {
     QuietOutput quiet;
-    _hamiltonian->set_k_point(point);
+    _hamiltonian->set_k_point(folded);
     _hamiltonian->reinit();
     _hamiltonian->assemble();
 
@@ -546,10 +772,50 @@ Kpm::compute_moments(const libMesh::Point& point, std::int64_t& seed,
       sample.moments.resize(_num_moments);
       std::array<char, 256> error{};
       const auto start = KpmClock::now();
+      std::vector<int> group;
+      std::vector<libMesh::Complex> phase;
+      int groups = 0;
+      double norm_squared = dimension;
+      if (cells > 0.0)
+      {
+        const auto* structure = _hamiltonian->get_atomistic_structure();
+        const auto& atoms = structure->get_structure_atoms();
+        if (atoms.empty() || atoms.size() != structure->get_N_without_H() ||
+            static_cast<std::size_t>(dimension) < atoms.size() || dimension % atoms.size() != 0)
+          throw SolveFailedException("KPM unfolding requires a uniform ETB orbital basis without passivation.");
+
+        // ETB stores the spin-orbitals of each atom together. With a
+        // common ordered basis, the row's offset identifies its spin-orbital.
+        const auto orbitals_per_atom = dimension / atoms.size();
+        std::map<Atom::label_t, std::pair<int, std::size_t>> sublattices;
+        const double amplitude = 1.0 / std::sqrt(cells);
+        group.reserve(dimension);
+        phase.reserve(dimension);
+        for (const auto& atom : atoms)
+        {
+          const auto [it, inserted] = sublattices.try_emplace(atom.get_label(), groups, 0);
+          if (inserted)
+            groups += orbitals_per_atom;
+          ++it->second.second;
+          const auto coefficient = std::polar(amplitude, 0.1 * (point * libMesh::Point(atom.get_position())));
+          for (std::size_t orbital = 0; orbital < orbitals_per_atom; ++orbital)
+          {
+            group.push_back(it->second.first + orbital + 1);
+            phase.push_back(coefficient);
+          }
+        }
+
+        for (const auto& entry : sublattices)
+          if (static_cast<double>(entry.second.second) != cells)
+            throw SolveFailedException("KPM unfolding requires one site per sublattice label in the reference cell.");
+        norm_squared = groups;
+      }
+      const int no_group = 0;
       const int status = kpm_compute_moments(dimension, nonzeros, rows.data(),
           nonzeros ? columns.data() : &unused_column, nonzeros ? values.data() : &unused_value,
           _num_moments, _num_probes, &seed, &sample.center, &sample.half_width,
-          sample.moments.data(), _use_gpu, error.data(), error.size());
+          sample.moments.data(), _use_gpu, error.data(), error.size(), groups,
+          groups ? group.data() : &no_group, groups ? phase.data() : &unused_value, norm_squared);
       moment_seconds += elapsed_seconds(start);
       if (status != 0)
         throw SolveFailedException(error.front() ? std::string(error.data()) : kpm_error(status));
@@ -568,6 +834,9 @@ Kpm::compute_moments(const libMesh::Point& point, std::int64_t& seed,
 void
 Kpm::do_solve()
 {
+  if (!_plot_dos && !_plot_spectral_function)
+    return;
+
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
   if (_use_gpu)
@@ -584,142 +853,221 @@ Kpm::do_solve()
       throw SolveFailedException(failure);
   }
 
-  MomentCache samples;
+  const auto start = KpmClock::now();
   std::vector<Tetrahedron> tetrahedra;
-  const auto grid_start = KpmClock::now();
-  const auto k_points = build_k_grid(tetrahedra);
-  const double grid_seconds = elapsed_seconds(grid_start);
-  const auto k_start = KpmClock::now();
-  std::int64_t seed = _seed;
+  const auto grid = _plot_dos ? build_k_grid(tetrahedra) : std::vector<KPoint>();
+  const auto path = _plot_spectral_function ? build_k_path() : std::vector<KPathPoint>();
+  const double grid_seconds = elapsed_seconds(start);
   double moment_seconds = 0.0;
+  double assembly_seconds = 0.0;
+  double output_seconds = 0.0;
 
   if (root)
   {
-    Messages::info("KPM k-points: " + std::to_string(k_points.size()));
     Messages::info(_use_gpu ? "KPM moment backend: CUDA" : "KPM moment backend: CPU");
 #ifdef _OPENMP
     const std::string moment_workers = _use_gpu ? "" :
         "moments " + std::to_string(omp_get_max_threads()) + ", ";
     Messages::info("KPM OpenMP worker limits: " + moment_workers +
-        "DOS reconstruction " + std::to_string(worker_count(k_points.size())) +
+        "spectral reconstruction " + std::to_string(worker_count(std::max(grid.size(), path.size()))) +
         ", available logical CPUs " + std::to_string(omp_get_num_procs()));
 #endif
   }
 
-  for (std::size_t index = 0; index < k_points.size(); ++index)
+  const auto process = [&](const auto& points, const auto& write)
   {
-    const auto& k = k_points[index];
+    MomentCache samples;
+    std::int64_t seed = _seed;
+    const auto compute_start = KpmClock::now();
+    const double prior_moments = moment_seconds;
+    std::set<libMesh::Point> visited;
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+      const auto& k = points[i];
+      if (!visited.insert(k.cartesian).second)
+        continue;
+      if (root)
+        Messages::info(k_point_header(k.scaled, i + 1, points.size()));
+      if constexpr (std::is_same_v<std::decay_t<decltype(k)>, KPathPoint>)
+        compute_moments(k.cartesian, k.folded, k.cells, seed, samples, moment_seconds);
+      else
+        compute_moments(k.cartesian, k.cartesian, 0.0, seed, samples, moment_seconds);
+    }
+    assembly_seconds += std::max(0.0, elapsed_seconds(compute_start) - (moment_seconds - prior_moments));
+
+    std::string failure;
     if (root)
-      Messages::info(k_point_header(k.scaled, index + 1, k_points.size()));
-    compute_moments(k.cartesian, seed, samples, moment_seconds);
-  }
+    {
+      try
+      {
+        const auto output_start = KpmClock::now();
+        write(samples, energy_grid(samples));
+        output_seconds += elapsed_seconds(output_start);
+      }
+      catch (const std::exception& error)
+      {
+        failure = error.what();
+      }
+    }
+    comm.broadcast(failure);
+    if (!failure.empty())
+      throw SolveFailedException(failure);
+  };
 
-  const double assembly_seconds = std::max(0.0, elapsed_seconds(k_start) - moment_seconds);
-  std::string failure;
-  if (root)
+  if (_plot_dos)
   {
-    try
+    if (root)
+      Messages::info("KPM DOS k-points: " + std::to_string(grid.size()));
+    process(grid, [&](const auto& samples, const auto& energies)
     {
-      double lower = _energy_min;
-      double upper = _energy_max;
-      if (!_custom_energy_range)
-      {
-        lower = std::numeric_limits<double>::infinity();
-        upper = -lower;
-        for (const auto& k : k_points)
-        {
-          const auto& sample = samples.at(k.cartesian);
-          lower = std::min(lower, sample.center - sample.half_width);
-          upper = std::max(upper, sample.center + sample.half_width);
-        }
-      }
+      write_dos(grid, tetrahedra, samples, energies);
+    });
+  }
 
-      std::vector<double> energies(_num_energies);
-      for (int i = 0; i < _num_energies; ++i)
-      {
-        const double fraction = double(i) / (_num_energies - 1);
-        energies[i] = (1.0 - fraction) * lower + fraction * upper;
-      }
-
-      const auto reconstruction_start = KpmClock::now();
-      const int workers = worker_count(k_points.size());
-      using EnergyVector = std::vector<double>;
-      std::vector<EnergyVector> dos_partials(workers, EnergyVector(_num_energies));
-      std::vector<EnergyVector> idos_partials(workers, EnergyVector(_num_energies));
-      auto dos_work = dos_partials;
-      auto idos_work = idos_partials;
-      const auto& spectra = samples;
-      parallel_jobs(k_points.size(), workers, [&](std::size_t index, int worker)
-      {
-        const auto& k = k_points[index];
-        const auto& sample = spectra.at(k.cartesian);
-        auto& dos = dos_work[worker];
-        auto& idos = idos_work[worker];
-        const int status = kpm_reconstruct_dos(_num_moments, sample.moments.data(),
-            sample.center, sample.half_width, _num_energies, energies.data(), dos.data(), idos.data());
-        if (status != 0)
-          throw SolveFailedException(kpm_error(status));
-        for (int i = 0; i < _num_energies; ++i)
-        {
-          dos_partials[worker][i] += k.weight * dos[i];
-          idos_partials[worker][i] += k.weight * idos[i];
-        }
-      });
-
-      std::vector<double> dos_sum(_num_energies), idos_sum(_num_energies);
-      for (int worker = 0; worker < workers; ++worker)
-        for (int i = 0; i < _num_energies; ++i)
-        {
-          dos_sum[i] += dos_partials[worker][i];
-          idos_sum[i] += idos_partials[worker][i];
-        }
-      double smallest_width = std::numeric_limits<double>::infinity();
-      double largest_width = 0.0;
-      const double width_factor = std::acos(-1.0) / _num_moments;
-      for (const auto& entry : samples)
-      {
-        const double width = width_factor * entry.second.half_width;
-        smallest_width = std::min(smallest_width, width);
-        largest_width = std::max(largest_width, width);
-      }
-      const double reconstruction_seconds = elapsed_seconds(reconstruction_start);
-      Messages::info("KPM wall times (s): grid " + std::to_string(grid_seconds) +
-          ", assembly/export " + std::to_string(assembly_seconds) +
-          ", moments " + std::to_string(moment_seconds) +
-          ", DOS reconstruction " + std::to_string(reconstruction_seconds));
-
-      const auto filename = get_output_directory() + "/kpm_dos.dat";
-      std::ofstream output(filename);
-      if (!output)
-        throw SolveFailedException("Cannot open '" + filename + "' for writing.");
-      output << std::setprecision(16)
-             << "# Chebyshev KPM with Jackson damping\n"
-             << "# moments " << _num_moments << " probes " << _num_probes << " seed " << _seed
-             << " k_points " << k_points.size() << '\n';
-      output << "# Approximate central Jackson widths over k-points (eV) "
-             << smallest_width << ' ' << largest_width << '\n'
-             << "# Energy (eV)   DOS (states/eV)   IDOS (states)\n";
-      for (int i = 0; i < _num_energies; ++i)
-        output << energies[i] << ' ' << dos_sum[i] << ' ' << idos_sum[i] << '\n';
-      output.close();
-      if (!output)
-        throw SolveFailedException("Cannot finish writing '" + filename + "'.");
-
-      if (_use_tetrahedra)
-      {
-        const auto start = KpmClock::now();
-        write_tetrahedron_dos(k_points, tetrahedra, samples, energies, idos_sum);
-        Messages::info("KPM tetrahedron post-processing (s): " + std::to_string(elapsed_seconds(start)));
-      }
-    }
-    catch (const std::exception& error)
+  if (_plot_spectral_function)
+  {
+    if (root)
+      Messages::info("KPM spectral function k-points: " + std::to_string(path.size()));
+    process(path, [&](const auto& samples, const auto& energies)
     {
-      failure = error.what();
+      write_spectral_function(path, samples, energies);
+    });
+  }
+
+  if (root)
+    Messages::info("KPM wall times (s): k sampling " + std::to_string(grid_seconds) +
+        ", assembly/export " + std::to_string(assembly_seconds) +
+        ", moments " + std::to_string(moment_seconds) +
+        ", output " + std::to_string(output_seconds));
+}
+
+std::vector<double>
+Kpm::energy_grid(const MomentCache& samples) const
+{
+  double lower = _energy_min;
+  double upper = _energy_max;
+  if (!_custom_energy_range)
+  {
+    lower = std::numeric_limits<double>::infinity();
+    upper = -lower;
+    for (const auto& entry : samples)
+    {
+      const auto& sample = entry.second;
+      lower = std::min(lower, sample.center - sample.half_width);
+      upper = std::max(upper, sample.center + sample.half_width);
     }
   }
-  comm.broadcast(failure);
-  if (!failure.empty())
-    throw SolveFailedException(failure);
+
+  std::vector<double> energies(_num_energies);
+  for (int i = 0; i < _num_energies; ++i)
+  {
+    const double fraction = double(i) / (_num_energies - 1);
+    energies[i] = (1.0 - fraction) * lower + fraction * upper;
+    if (!std::isfinite(energies[i]) || (i > 0 &&
+        (!(energies[i] > energies[i - 1]) || !std::isfinite(energies[i] - energies[i - 1]))))
+      throw SolveFailedException("KPM requires distinct, finite energy bins.");
+  }
+  return energies;
+}
+
+void
+Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>& tetrahedra,
+    const MomentCache& samples, const std::vector<double>& energies)
+{
+  const int workers = worker_count(points.size());
+  using EnergyVector = std::vector<double>;
+  std::vector<EnergyVector> idos_partials(workers, EnergyVector(_num_energies));
+  auto dos_work = idos_partials;
+  auto idos_work = idos_partials;
+  parallel_jobs(points.size(), workers, [&](std::size_t index, int worker)
+  {
+    const auto& k = points[index];
+    const auto& sample = samples.at(k.cartesian);
+    auto& dos = dos_work[worker];
+    auto& idos = idos_work[worker];
+    const int status = kpm_reconstruct_dos(_num_moments, sample.moments.data(),
+        sample.center, sample.half_width, _num_energies, energies.data(), dos.data(), idos.data());
+    if (status != 0)
+      throw SolveFailedException(kpm_error(status));
+    for (int i = 0; i < _num_energies; ++i)
+      idos_partials[worker][i] += k.weight * idos[i];
+  });
+
+  std::vector<double> idos_sum(_num_energies);
+  for (int worker = 0; worker < workers; ++worker)
+    for (int i = 0; i < _num_energies; ++i)
+      idos_sum[i] += idos_partials[worker][i];
+
+  if (_use_tetrahedra)
+  {
+    const auto start = KpmClock::now();
+    write_tetrahedron_dos(points, tetrahedra, samples, energies, idos_sum);
+    Messages::info("KPM tetrahedron post-processing (s): " + std::to_string(elapsed_seconds(start)));
+    return;
+  }
+
+  const auto filename = get_output_directory() + "/kpm_dos.dat";
+  std::ofstream output(filename);
+  if (!output)
+    throw SolveFailedException("Cannot open '" + filename + "' for writing.");
+  output << std::setprecision(16)
+         << "# Chebyshev KPM with Jackson damping\n"
+         << "# moments " << _num_moments << " probes " << _num_probes << " seed " << _seed
+         << " k_points " << points.size() << '\n'
+         << "# Energy midpoint (eV)   Jackson DOS (states/eV)\n";
+  for (std::size_t j = 1; j < energies.size(); ++j)
+  {
+    const double width = energies[j] - energies[j - 1];
+    const double dos = std::max(0.0, idos_sum[j] - idos_sum[j - 1]) / width;
+    output << energies[j - 1] + 0.5 * width << ' ' << dos << '\n';
+  }
+  output.close();
+  if (!output)
+    throw SolveFailedException("Cannot finish writing '" + filename + "'.");
+}
+
+void
+Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCache& samples,
+    const std::vector<double>& energies)
+{
+  const auto filename = get_output_directory() + "/kpm_A(k,E).dat";
+  std::ofstream output(filename);
+  if (!output)
+    throw SolveFailedException("Cannot open '" + filename + "' for writing.");
+  output << std::setprecision(16)
+         << (path.front().cells > 0.0 ? "# Unfolded spectral function" : "# Spectral function")
+         << " from Chebyshev KPM with Jackson damping\n"
+         << "# k distance (nm^-1)   Energy (eV)   A(k,E) (states/eV)   kx   ky   kz (nm^-1)\n";
+
+  // Reconstruct bounded batches in parallel and write them in path order.
+  const int workers = worker_count(path.size());
+  std::vector<std::vector<double>> dos(workers, std::vector<double>(_num_energies));
+  auto idos = dos;
+  for (std::size_t first = 0; first < path.size(); )
+  {
+    const auto count = std::min<std::size_t>(workers, path.size() - first);
+    parallel_jobs(count, workers, [&](std::size_t i, int worker)
+    {
+      const auto& sample = samples.at(path[first + i].cartesian);
+      const int status = kpm_reconstruct_dos(_num_moments, sample.moments.data(),
+          sample.center, sample.half_width, _num_energies, energies.data(), dos[i].data(), idos[worker].data());
+      if (status != 0)
+        throw SolveFailedException(kpm_error(status));
+    });
+
+    for (std::size_t i = 0; i < count; ++i)
+    {
+      const auto& point = path[first + i];
+      for (int j = 0; j < _num_energies; ++j)
+        output << point.distance << ' ' << energies[j] << ' ' << dos[i][j] << ' '
+               << point.cartesian(0) << ' ' << point.cartesian(1) << ' ' << point.cartesian(2) << '\n';
+      output << '\n';
+    }
+    first += count;
+  }
+  output.close();
+  if (!output)
+    throw SolveFailedException("Cannot finish writing '" + filename + "'.");
 }
 
 std::vector<double>
@@ -840,13 +1188,6 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
     const std::vector<Tetrahedron>& tetrahedra, const MomentCache& samples,
     const std::vector<double>& energies, const std::vector<double>& reference_idos)
 {
-  for (std::size_t j = 1; j < energies.size(); ++j)
-  {
-    const double width = energies[j] - energies[j - 1];
-    if (!(width > 0.0) || !std::isfinite(width))
-      throw SolveFailedException("KPM tetrahedron DOS requires distinct, finite energy bins.");
-  }
-
   const auto gaps = find_tetrahedron_gaps(points, samples);
   const int num_gaps = static_cast<int>(gaps.size());
   const int num_intervals = num_gaps + 1;
@@ -966,7 +1307,7 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
   }
 
   Messages::info("KPM tetrahedra integrated: " + std::to_string(tetrahedra.size()));
-  const auto filename = get_output_directory() + "/kpm_tetrahedron_dos.dat";
+  const auto filename = get_output_directory() + "/kpm_dos.dat";
   std::ofstream output(filename);
   if (!output)
     throw SolveFailedException("Cannot open '" + filename + "' for writing.");
@@ -979,15 +1320,15 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
   for (const double gap : gaps)
     output << ' ' << gap;
   output << '\n';
-  output << "# Energy midpoint (eV)   Tetrahedron DOS (states/eV)   KPM DOS (states/eV)"
+  output << "# Energy midpoint (eV)   Jackson DOS (states/eV)   Tetrahedron DOS (states/eV)"
          << "   Tetrahedron IDOS at upper bin edge (states)\n";
   for (std::size_t j = 1; j < energies.size(); ++j)
   {
     const double width = energies[j] - energies[j - 1];
     const double tetrahedron_dos = std::max(0.0, tetrahedron_idos[j] - tetrahedron_idos[j - 1]) / width;
     const double reference_dos = std::max(0.0, reference_idos[j] - reference_idos[j - 1]) / width;
-    output << energies[j - 1] + 0.5 * width << ' ' << tetrahedron_dos << ' '
-           << reference_dos << ' ' << below_range + tetrahedron_idos[j] << '\n';
+    output << energies[j - 1] + 0.5 * width << ' ' << reference_dos << ' '
+           << tetrahedron_dos << ' ' << below_range + tetrahedron_idos[j] << '\n';
   }
   output.close();
   if (!output)

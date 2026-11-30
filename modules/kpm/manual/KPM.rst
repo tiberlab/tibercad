@@ -4,7 +4,8 @@ Kernel Polynomial Method
 ========================
 
 The ``kpm`` module calculates the density of states (DOS) and integrated
-density of states (IDOS) of a sparse Hamiltonian. It uses stochastic
+density of states (IDOS) of a sparse Hamiltonian. It can also calculate
+its momentum-resolved spectral function. It uses stochastic
 Chebyshev moments and Jackson damping. The calculation uses matrix–vector
 products and requires no eigenvalues or eigenvectors. See [KPMWeisse]_
 for the expansion and the Jackson kernel.
@@ -69,6 +70,12 @@ named ``bulk`` and a region named ``Quantum``. The simulation named
 Options
 -------
 
+``plot``
+   List of outputs. The default is ``(dos)``. Select
+   ``(spectral_function)`` for a k-path spectrum or
+   ``(dos, spectral_function)`` for both. Only ``dos`` uses the Brillouin-zone
+   integration mesh and the ``tetrahedron`` option.
+
 ``hamiltonian``
    Required name of the Hamiltonian provider simulation.
 
@@ -95,8 +102,10 @@ Options
    device. KPM reports an error if the requested CUDA backend is unavailable.
 
 ``num_energy_points``
-   Number of equally spaced energy samples, including both endpoints.
-   Default ``1001``. Finer sampling does not increase energy resolution.
+   Number of equally spaced energy nodes, including both endpoints.
+   Default ``1001``. The spectral function uses these nodes. The DOS uses
+   the bins between adjacent nodes. Finer sampling does not increase
+   energy resolution.
 
 ``num_moments``
    Number of Chebyshev moments, including order zero. Default ``1024``.
@@ -164,13 +173,9 @@ bounded between 128 and 1024. For a very large Hamiltonian, check
 convergence in this parameter when resolving features with small
 spectral weight.
 
-The additional ``kpm_tetrahedron_dos.dat`` file contains energy bin
-midpoints, the tetrahedron DOS and the reference KPM DOS on the same
-bins, and the tetrahedron IDOS at the upper bin edge. The bins are
-defined by adjacent points of the original output energy grid. The
-header reports the number of integrated tetrahedra, the automatic
-or user-supplied split energies, and the total spectral weight before
-the output energy range is applied.
+With tetrahedron integration, the header of ``kpm_dos.dat`` reports the
+number of integrated tetrahedra, the split energies and the total
+spectral weight before the energy window is applied.
 
 Matching by spectral rank approximates how bands evolve between grid
 points. Grid convergence is particularly important at curved band
@@ -189,13 +194,13 @@ Output written to the terminal's standard output during repeated
 Hamiltonian assembly is suppressed in noninteractive runs. Messages
 from the TiberCAD logger still go to the simulation log.
 
-The module writes ``kpm_dos.dat`` in its simulation output directory.
-The columns are energy in eV, DOS in states/eV and IDOS in states.
-They are normalized to the number of states represented by the
-Hamiltonian. The quadrature weights are normalized to sum to one, and
-all contributions use the same physical energy grid.
-The file header reports the range of estimated Jackson widths across
-the sampled k-points.
+The DOS file ``kpm_dos.dat`` contains the energy bin midpoint in eV
+and the bin-averaged DOS in states/eV. With ``tetrahedron = true``,
+column 2 is the Jackson DOS, column 3 is the tetrahedron DOS,
+and column 4 is the tetrahedron IDOS at the upper bin edge in states.
+With ``tetrahedron = false``, column 2 is the Jackson DOS and the file
+has two columns. The quadrature weights sum to one, and the full DOS
+is normalized to the number of Hamiltonian states.
 
 Check convergence with respect to the k-grid density and the moment
 count. For a disordered system, also vary the number of random vectors
@@ -204,6 +209,41 @@ DOS values near a gap can include weight broadened from the bands by
 the Jackson kernel. The IDOS is the energy integral of the broadened
 DOS from below the spectrum, even if the reported energy window
 starts inside the spectrum.
+
+Spectral function
+-----------------
+
+Select ``plot = (spectral_function)`` and add a ``Dispersion`` block
+inside ``Module kpm``. The block uses the same named k-path and node
+options as the Hamiltonian provider's dispersion. For example, for a
+cubic crystal use ::
+
+  Dispersion
+  {
+    k-path = G-X-L-G
+    number_of_nodes = 100
+  }
+
+By default, :math:`A(\mathbf{k},E)` is the trace of the Jackson-broadened
+spectral density at each point in the simulation cell Brillouin zone.
+For a 3D periodic ETB supercell, set ``unfold_to = region_name`` inside
+``Dispersion`` to sample the Brillouin zone of the material of that
+region. The reference lattice must be commensurate with the supercell.
+Use a common ordered spin-orbital basis on all atoms and an
+unpassivated supercell. Each sublattice label must identify one site
+per reference cell. The Chebyshev moments use probes projected onto
+reference Bloch orbitals, grouped by sublattice and spin-orbital
+offset. The unfolding weights use the same phase and cell-count
+normalization as ETB band unfolding.
+
+``kpm_A(k,E).dat`` contains one scan per k-point, separated by a blank
+line. The first three columns are cumulative k-path distance
+(nm\ :sup:`-1`), energy (eV) and spectral density (states/eV).
+The last three columns give the Cartesian k components (nm\ :sup:`-1`).
+In gnuplot, use ::
+
+  set view map
+  splot 'kpm_A(k,E).dat' using 1:2:3 with pm3d
 
 Parallel execution
 ------------------

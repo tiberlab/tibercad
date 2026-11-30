@@ -25,7 +25,8 @@ end function kpm_check_cuda
 
 
 function kpm_compute_moments(n, nnz, row_ptr, column, values, &
-    num_moments, num_probes, seed, center, half_width, moments, use_cuda, error, error_size) result(status) bind(C)
+    num_moments, num_probes, seed, center, half_width, moments, use_cuda, error, error_size, &
+    groups, group, phase, trace_weight) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_double_complex
 #ifdef KPM_WITH_CUDA
   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_null_ptr
@@ -35,7 +36,10 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   implicit none
 
   integer(c_int) :: status
-  integer(c_int), value :: n, nnz, num_moments, num_probes, use_cuda, error_size
+  integer(c_int), value :: n, nnz, num_moments, num_probes, use_cuda, error_size, groups
+  integer(c_int), intent(in) :: group(*)
+  complex(c_double_complex), intent(in) :: phase(*)
+  real(c_double), value :: trace_weight
   character(kind=c_char), intent(inout) :: error(*)
   integer(c_int), intent(inout) :: row_ptr(n + 1), column(nnz)
   complex(c_double_complex), intent(inout) :: values(nnz)
@@ -61,12 +65,13 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   interface
     function kpm_cuda_moments(n, nnz, row_ptr, column, values, diagonal, &
         mirror_rows, mirror_columns, mirror_entries, num_moments, num_probes, seed, &
-        moments, error, error_size) result(status) bind(C)
+        moments, error, error_size, groups, group, phase, trace_weight) result(status) bind(C)
       import c_int, c_double, c_double_complex, c_ptr, c_int64_t, c_char
       integer(c_int) :: status
-      integer(c_int), value :: n, nnz, num_moments, num_probes, error_size
-      integer(c_int), intent(in) :: row_ptr(*), column(*)
-      complex(c_double_complex), intent(in) :: values(*)
+      integer(c_int), value :: n, nnz, num_moments, num_probes, error_size, groups
+      integer(c_int), intent(in) :: row_ptr(*), column(*), group(*)
+      complex(c_double_complex), intent(in) :: values(*), phase(*)
+      real(c_double), value :: trace_weight
       real(c_double), intent(in) :: diagonal(*)
       type(c_ptr), value :: mirror_rows, mirror_columns, mirror_entries
       integer(c_int64_t), intent(inout) :: seed
@@ -157,7 +162,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     end if
     status = kpm_cuda_moments(n, write_entry - 1, row_ptr, column, values, diagonal, &
         gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, num_moments, num_probes, seed, &
-        moments, error, error_size)
+        moments, error, error_size, groups, group, phase, trace_weight)
     if (status == 0) then
       if (.not. all(ieee_is_finite(moments))) status = 3
     end if
@@ -185,7 +190,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   ! for any OpenMP team size. Advance only the start state of each probe.
   do probe = 1, num_probes
     probe_seeds(probe) = seed
-    do i = 1, n
+    do i = 1, merge(groups, n, groups > 0)
       seed = next_random_state(seed)
     end do
   end do
@@ -211,7 +216,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     moments = moments + probe_moments(:, probe)
   end do
   moments = moments / real(num_probes, c_double)
-  moments(0) = real(n, c_double)
+  moments(0) = trace_weight
   status = 3
   if (all(ieee_is_finite(moments))) status = 0
 
@@ -257,17 +262,29 @@ contains
     current => vectors(:, 2)
     next => vectors(:, 3)
     state = start_seed
-    do row = 1, n
-      state = next_random_state(state)
-      previous(row) = phases(ibits(state, 62, 2))
-    end do
+    if (groups > 0) then
+      ! Generate one random phase per Bloch orbital, then lift it to the supercell.
+      do row = 1, groups
+        state = next_random_state(state)
+        current(row) = phases(ibits(state, 62, 2))
+      end do
+      previous = 0.0_c_double
+      do row = 1, n
+        if (group(row) > 0) previous(row) = phase(row) * current(group(row))
+      end do
+    else
+      do row = 1, n
+        state = next_random_state(state)
+        previous(row) = phases(ibits(state, 62, 2))
+      end do
+    end if
 
     call advance_probe(previous, previous, current, 1.0_c_double, 0.0_c_double, first_moment, norm_squared)
-    result(0) = real(n, c_double)
+    result(0) = trace_weight
     result(1) = first_moment
     ! Chebyshev product identities give two trace moments per new vector.
     do order = 2, num_moments - 1, 2
-      result(order) = 2.0_c_double * norm_squared - n
+      result(order) = 2.0_c_double * norm_squared - trace_weight
       if (order == num_moments - 1) exit
       call advance_probe(current, previous, next, 2.0_c_double, -1.0_c_double, inner_product, norm_squared)
       result(order + 1) = 2.0_c_double * inner_product - first_moment
@@ -389,18 +406,25 @@ contains
     real(c_double) :: inner_product(width, num_tiles, 2), norm_squared(width, num_tiles, 2)
 
     states(1:width) = start_seeds
-    do row = 1, n
+    do row = 1, merge(groups, n, groups > 0)
       do lane = 1, width
         states(lane) = next_random_state(states(lane))
         vectors(lane, row, 1) = phases(ibits(states(lane), 62, 2))
       end do
     end do
-    result(0, :) = real(n, c_double)
+    if (groups > 0) then
+      vectors(1:width, 1:groups, 2) = vectors(1:width, 1:groups, 1)
+      vectors(1:width, :, 1) = 0.0_c_double
+      do row = 1, n
+        if (group(row) > 0) vectors(1:width, row, 1) = phase(row) * vectors(1:width, group(row), 2)
+      end do
+    end if
+    result(0, :) = trace_weight
 
     ! Use one team per block. Double-buffer the tile sums so the primary
     ! thread can reduce one order while its peers start the next multiply.
 !$omp parallel default(none) shared(vectors, result, inner_product, norm_squared, &
-!$omp     n, width, num_moments, num_tiles, tile_rows, row_workers) &
+!$omp     n, width, num_moments, num_tiles, tile_rows, row_workers, trace_weight) &
 !$omp     private(step, tile, first_row, last_row, lane, slot, previous, current, next, spare, alpha, beta) &
 !$omp     num_threads(row_workers) if(row_workers > 1)
     previous = 1
@@ -429,7 +453,7 @@ contains
           result(2 * step - 1, lane) = 2.0_c_double * sum(inner_product(lane, :, slot)) - result(1, lane)
         end if
         if (step <= (num_moments - 1) / 2) &
-            result(2 * step, lane) = 2.0_c_double * sum(norm_squared(lane, :, slot)) - n
+            result(2 * step, lane) = 2.0_c_double * sum(norm_squared(lane, :, slot)) - trace_weight
       end do
 !$omp end master
 
