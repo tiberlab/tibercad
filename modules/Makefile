@@ -7,6 +7,7 @@ topdir := ../
 subdirs += common signals
 subdirs += thermal drift-diffusion elasticity
 subdirs += vff etb efa
+subdirs += kpm
 subdirs += dd_generic
 subdirs += quantumespresso
 subdirs += data_importer
