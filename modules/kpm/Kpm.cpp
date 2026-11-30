@@ -56,7 +56,8 @@ extern "C" {
       libMesh::Complex* values, int num_moments, int num_probes,
       std::int64_t* seed, double* center, double* half_width, double* moments,
       int use_cuda, char* error, int error_size, int groups, const int* group,
-      const libMesh::Complex* phase, double norm_squared);
+      const libMesh::Complex* phase, double norm_squared, int lanczos_steps,
+      int color_period, const int* color, int block_size);
 
   int kpm_reconstruct_dos(int num_moments, const double* moments, double center,
       double half_width, int num_energies, const double* energies, double* dos, double* idos);
@@ -247,6 +248,46 @@ namespace
     return nonzeros;
   }
 
+  // Greedy distance-one coloring of the orbital adjacency graph.
+  int color_orbitals(const std::vector<int>& rows, const std::vector<int>& columns,
+      const std::vector<libMesh::Complex>& values, std::vector<int>& colors)
+  {
+    const int n = static_cast<int>(rows.size() - 1);
+    bool has_lower = false;
+    bool has_upper = false;
+    for (int row = 0; row < n; ++row)
+      for (int i = rows[row] - 1; i < rows[row + 1] - 1; ++i)
+      {
+        if (values[i] == libMesh::Complex{})
+          continue;
+        has_lower |= columns[i] - 1 < row;
+        has_upper |= columns[i] - 1 > row;
+      }
+
+    // Visit columns first for an upper-triangular export. For a full
+    // Hermitian export the earlier neighbors are already present in each row.
+    const bool backwards = has_upper && !has_lower;
+    colors.assign(n, -1);
+    std::vector<int> forbidden(n, -1);
+    int color_count = 0;
+    for (int order = 0; order < n; ++order)
+    {
+      const int row = backwards ? n - 1 - order : order;
+      for (int i = rows[row] - 1; i < rows[row + 1] - 1; ++i)
+      {
+        const int neighbor = colors[columns[i] - 1];
+        if (neighbor >= 0 && values[i] != libMesh::Complex{})
+          forbidden[neighbor] = order;
+      }
+      int color = 0;
+      while (color < color_count && forbidden[color] == order)
+        ++color;
+      colors[row] = color;
+      color_count = std::max(color_count, color + 1);
+    }
+    return color_count;
+  }
+
   const char* kpm_error(int status)
   {
     switch (status)
@@ -290,6 +331,29 @@ Kpm::do_init()
   if (backend != "cpu" && backend != "gpu")
     throw InitFailedException("KPM backend must be 'cpu' or 'gpu'.");
   _use_gpu = (backend == "gpu");
+
+  const auto sparse_format = get_option("gpu_sparse_format", std::string("csr"));
+  if (sparse_format != "csr" && sparse_format != "bsr")
+    throw InitFailedException("KPM gpu_sparse_format must be 'csr' or 'bsr'.");
+  _use_bsr = (sparse_format == "bsr");
+  if (_use_bsr && !_use_gpu)
+    throw InitFailedException("KPM gpu_sparse_format = bsr requires backend = gpu.");
+
+  const auto bounds = get_option("spectral_bounds", std::string("gershgorin"));
+  if (bounds != "gershgorin" && bounds != "lanczos")
+    throw InitFailedException("KPM spectral_bounds must be 'gershgorin' or 'lanczos'.");
+  _lanczos_steps = 0;
+  if (bounds == "lanczos")
+  {
+    _lanczos_steps = get_option("lanczos_steps", 32);
+    if (_lanczos_steps < 2)
+      throw InitFailedException("KPM lanczos_steps must be at least two.");
+  }
+
+  const auto probes = get_option("probe_mode", std::string("random"));
+  if (probes != "random" && probes != "colored")
+    throw InitFailedException("KPM probe_mode must be 'random' or 'colored'.");
+  _colored_probes = (probes == "colored");
 
   const auto provider = get_option("hamiltonian", std::string());
   if (provider.empty())
@@ -810,12 +874,37 @@ Kpm::compute_moments(const libMesh::Point& point, const libMesh::Point& folded, 
             throw SolveFailedException("KPM unfolding requires one site per sublattice label in the reference cell.");
         norm_squared = groups;
       }
+      int color_period = 1;
+      int num_probes = _num_probes;
+      std::vector<int> color;
+      if (_colored_probes && groups == 0)
+      {
+        const int color_count = color_orbitals(rows, columns, values, color);
+        std::int64_t period = 1;
+        while (period < color_count)
+          period *= 2;
+        const auto count = (1 + (_num_probes - 1) / period) * period;
+        if (count > std::numeric_limits<int>::max())
+          throw SolveFailedException("KPM colored probe count exceeds the supported range.");
+        color_period = static_cast<int>(period);
+        num_probes = static_cast<int>(count);
+      }
+
+      int block_size = 1;
+      if (_use_bsr && _hamiltonian->get_type() == "empirical_tb")
+      {
+        const auto* structure = _hamiltonian->get_atomistic_structure();
+        const auto atoms = structure ? structure->get_N_atoms() : 0u;
+        if (atoms > 0 && dimension % atoms == 0)
+          block_size = dimension / atoms;
+      }
       const int no_group = 0;
       const int status = kpm_compute_moments(dimension, nonzeros, rows.data(),
           nonzeros ? columns.data() : &unused_column, nonzeros ? values.data() : &unused_value,
-          _num_moments, _num_probes, &seed, &sample.center, &sample.half_width,
+          _num_moments, num_probes, &seed, &sample.center, &sample.half_width,
           sample.moments.data(), _use_gpu, error.data(), error.size(), groups,
-          groups ? group.data() : &no_group, groups ? phase.data() : &unused_value, norm_squared);
+          groups ? group.data() : &no_group, groups ? phase.data() : &unused_value, norm_squared,
+          _lanczos_steps, color_period, color_period > 1 ? color.data() : &no_group, block_size);
       moment_seconds += elapsed_seconds(start);
       if (status != 0)
         throw SolveFailedException(error.front() ? std::string(error.data()) : kpm_error(status));
@@ -1012,7 +1101,8 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
     throw SolveFailedException("Cannot open '" + filename + "' for writing.");
   output << std::setprecision(16)
          << "# Chebyshev KPM with Jackson damping\n"
-         << "# moments " << _num_moments << " probes " << _num_probes << " seed " << _seed
+         << "# moments " << _num_moments << (_colored_probes ? " minimum_probes " : " probes ")
+         << _num_probes << " seed " << _seed
          << " k_points " << points.size() << '\n'
          << "# Energy midpoint (eV)   Jackson DOS (states/eV)\n";
   for (std::size_t j = 1; j < energies.size(); ++j)

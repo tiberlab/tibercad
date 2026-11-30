@@ -26,7 +26,7 @@ end function kpm_check_cuda
 
 function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     num_moments, num_probes, seed, center, half_width, moments, use_cuda, error, error_size, &
-    groups, group, phase, trace_weight) result(status) bind(C)
+    groups, group, phase, trace_weight, lanczos_steps, color_period, color, block_size) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_double_complex
 #ifdef KPM_WITH_CUDA
   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_null_ptr
@@ -36,8 +36,9 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   implicit none
 
   integer(c_int) :: status
-  integer(c_int), value :: n, nnz, num_moments, num_probes, use_cuda, error_size, groups
-  integer(c_int), intent(in) :: group(*)
+  integer(c_int), value :: n, nnz, num_moments, num_probes, use_cuda, error_size, groups, lanczos_steps
+  integer(c_int), value :: color_period, block_size
+  integer(c_int), intent(in) :: group(*), color(*)
   complex(c_double_complex), intent(in) :: phase(*)
   real(c_double), value :: trace_weight
   character(kind=c_char), intent(inout) :: error(*)
@@ -57,6 +58,8 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   integer(c_int), allocatable, target :: mirror_rows(:), mirror_columns(:), mirror_entries(:)
   logical :: has_lower, has_upper, triangular
   real(c_double) :: lower, upper, span, padding, magnitude
+  real(c_double) :: safe_center, safe_width, trial_center, trial_width
+  integer(c_int64_t) :: initial_seed
   real(c_double), allocatable :: diagonal(:), radius(:), probe_moments(:, :)
   integer(c_int64_t), allocatable :: probe_seeds(:)
 #ifdef KPM_WITH_CUDA
@@ -65,11 +68,12 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   interface
     function kpm_cuda_moments(n, nnz, row_ptr, column, values, diagonal, &
         mirror_rows, mirror_columns, mirror_entries, num_moments, num_probes, seed, &
-        moments, error, error_size, groups, group, phase, trace_weight) result(status) bind(C)
+        moments, error, error_size, groups, group, phase, trace_weight, color_period, color, block_size) result(status) bind(C)
       import c_int, c_double, c_double_complex, c_ptr, c_int64_t, c_char
       integer(c_int) :: status
       integer(c_int), value :: n, nnz, num_moments, num_probes, error_size, groups
-      integer(c_int), intent(in) :: row_ptr(*), column(*), group(*)
+      integer(c_int), value :: color_period, block_size
+      integer(c_int), intent(in) :: row_ptr(*), column(*), group(*), color(*)
       complex(c_double_complex), intent(in) :: values(*), phase(*)
       real(c_double), value :: trace_weight
       real(c_double), intent(in) :: diagonal(*)
@@ -145,82 +149,215 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   end do
   row_ptr(n + 1) = write_entry
 
-  if (use_cuda /= 0) then
-#ifdef KPM_WITH_CUDA
-    gpu_mirror_rows = c_null_ptr
-    gpu_mirror_columns = c_null_ptr
-    gpu_mirror_entries = c_null_ptr
-    if (triangular) then
-      call index_mirror(alloc_status)
-      if (alloc_status /= 0) then
-        status = 2
-        return
-      end if
-      gpu_mirror_rows = c_loc(mirror_rows(1))
-      gpu_mirror_columns = c_loc(mirror_columns(1))
-      gpu_mirror_entries = c_loc(mirror_entries(1))
-    end if
-    status = kpm_cuda_moments(n, write_entry - 1, row_ptr, column, values, diagonal, &
-        gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, num_moments, num_probes, seed, &
-        moments, error, error_size, groups, group, phase, trace_weight)
-    if (status == 0) then
-      if (.not. all(ieee_is_finite(moments))) status = 3
-    end if
-#else
-    status = 4
-#endif
+  trial_width = 1.0_c_double
+  if (lanczos_steps > 0) call lanczos_bounds(trial_center, trial_width)
+  if (trial_width >= 1.0_c_double .or. half_width * trial_width <= tiny(half_width)) then
+    call run_expansion()
     return
   end if
 
-  thread_limit = 1
-!$ thread_limit = omp_get_max_threads()
-  probe_workers = min(thread_limit, num_probes)
-  tile_rows = max(min_tile_rows, 1 + (n - 1) / max_tiles)
-  num_tiles = 1 + (n - 1) / tile_rows
-  work_tiles = min(num_tiles, max(n, write_entry - 1) / min_entries_per_tile)
-  row_workers = max(1, min(thread_limit, work_tiles))
-
-  allocate(probe_moments(0:num_moments - 1, num_probes), probe_seeds(num_probes), stat=alloc_status)
-  if (alloc_status /= 0) then
-    status = 2
+  safe_center = center
+  safe_width = half_width
+  initial_seed = seed
+  diagonal = (diagonal - trial_center) / trial_width
+  values(1:write_entry - 1) = values(1:write_entry - 1) / trial_width
+  center = safe_center + safe_width * trial_center
+  half_width = safe_width * trial_width
+  call run_expansion()
+  if (status == 0) then
+    ! For a spectrum in [-1, 1], every trace moment has magnitude <= mu_0.
+    if (all(abs(moments) <= 1.001_c_double * trace_weight)) return
+  else if (status /= 3) then
     return
   end if
 
-  ! Preserve the serial seed stream and reduce probes in the same order
-  ! for any OpenMP team size. Advance only the start state of each probe.
-  do probe = 1, num_probes
-    probe_seeds(probe) = seed
-    do i = 1, merge(groups, n, groups > 0)
-      seed = next_random_state(seed)
-    end do
-  end do
-
-  ! Use blocks only when there are multiple probes to reuse each CSR pass
-  ! and the row decomposition can employ as many workers as independent SpMV.
-  if (num_probes > 1 .and. work_tiles > 1 .and. row_workers >= probe_workers) then
-    call compute_blocks(alloc_status)
-    if (allocated(mirror_rows)) deallocate(mirror_rows)
-    if (allocated(mirror_columns)) deallocate(mirror_columns)
-    if (allocated(mirror_entries)) deallocate(mirror_entries)
-    if (alloc_status /= 0) call compute_probes(alloc_status)
-  else
-    call compute_probes(alloc_status)
-  end if
-  if (alloc_status /= 0) then
-    status = 2
-    return
-  end if
-
-  moments = 0.0_c_double
-  do probe = 1, num_probes
-    moments = moments + probe_moments(:, probe)
-  end do
-  moments = moments / real(num_probes, c_double)
-  moments(0) = trace_weight
-  status = 3
-  if (all(ieee_is_finite(moments))) status = 0
+  ! Retry with the enclosing Gershgorin interval and the same probes.
+  diagonal = diagonal * trial_width + trial_center
+  values(1:write_entry - 1) = values(1:write_entry - 1) * trial_width
+  center = safe_center
+  half_width = safe_width
+  seed = initial_seed
+  if (allocated(mirror_rows)) deallocate(mirror_rows)
+  if (allocated(mirror_columns)) deallocate(mirror_columns)
+  if (allocated(mirror_entries)) deallocate(mirror_entries)
+  if (allocated(probe_moments)) deallocate(probe_moments)
+  if (allocated(probe_seeds)) deallocate(probe_seeds)
+  call run_expansion()
 
 contains
+
+  subroutine run_expansion()
+    if (use_cuda /= 0) then
+#ifdef KPM_WITH_CUDA
+      gpu_mirror_rows = c_null_ptr
+      gpu_mirror_columns = c_null_ptr
+      gpu_mirror_entries = c_null_ptr
+      if (triangular) then
+        call index_mirror(alloc_status)
+        if (alloc_status /= 0) then
+          status = 2
+          return
+        end if
+        gpu_mirror_rows = c_loc(mirror_rows(1))
+        gpu_mirror_columns = c_loc(mirror_columns(1))
+        gpu_mirror_entries = c_loc(mirror_entries(1))
+      end if
+      status = kpm_cuda_moments(n, write_entry - 1, row_ptr, column, values, diagonal, &
+          gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, num_moments, num_probes, seed, &
+          moments, error, error_size, groups, group, phase, trace_weight, color_period, color, block_size)
+      if (status == 0) then
+        if (.not. all(ieee_is_finite(moments))) status = 3
+      end if
+#else
+      status = 4
+#endif
+      return
+    end if
+
+    thread_limit = 1
+!$ thread_limit = omp_get_max_threads()
+    probe_workers = min(thread_limit, num_probes)
+    tile_rows = max(min_tile_rows, 1 + (n - 1) / max_tiles)
+    num_tiles = 1 + (n - 1) / tile_rows
+    work_tiles = min(num_tiles, max(n, write_entry - 1) / min_entries_per_tile)
+    row_workers = max(1, min(thread_limit, work_tiles))
+
+    allocate(probe_moments(0:num_moments - 1, num_probes), probe_seeds(num_probes), stat=alloc_status)
+    if (alloc_status /= 0) then
+      status = 2
+      return
+    end if
+
+    ! Preserve the serial seed stream and reduce probes in the same order
+    ! for any OpenMP team size. Advance only the start state of each probe.
+    do probe = 1, num_probes
+      if (mod(probe - 1, color_period) == 0) then
+        probe_seeds(probe) = seed
+        do i = 1, merge(groups, n, groups > 0)
+          seed = next_random_state(seed)
+        end do
+      else
+        probe_seeds(probe) = probe_seeds(probe - 1)
+      end if
+    end do
+
+    ! Use blocks only when there are multiple probes to reuse each CSR pass
+    ! and the row decomposition can employ as many workers as independent SpMV.
+    if (num_probes > 1 .and. work_tiles > 1 .and. row_workers >= probe_workers) then
+      call compute_blocks(alloc_status)
+      if (allocated(mirror_rows)) deallocate(mirror_rows)
+      if (allocated(mirror_columns)) deallocate(mirror_columns)
+      if (allocated(mirror_entries)) deallocate(mirror_entries)
+      if (alloc_status /= 0) call compute_probes(alloc_status)
+    else
+      call compute_probes(alloc_status)
+    end if
+    if (alloc_status /= 0) then
+      status = 2
+      return
+    end if
+
+    moments = 0.0_c_double
+    do probe = 1, num_probes
+      moments = moments + probe_moments(:, probe)
+    end do
+    moments = moments / real(num_probes, c_double)
+    moments(0) = trace_weight
+    status = 3
+    if (all(ieee_is_finite(moments))) status = 0
+  end subroutine run_expansion
+
+  subroutine lanczos_bounds(shift, scale)
+    real(c_double), intent(out) :: shift, scale
+    complex(c_double_complex), allocatable, target :: work(:, :)
+    complex(c_double_complex), pointer, contiguous :: prev(:), curr(:), next(:), spare(:)
+    real(c_double), allocatable :: alpha(:), beta(:)
+    real(c_double) :: lo, hi, old_lo, old_hi, margin, unused_norm, span
+    integer :: m, step, row, allocation_status
+    integer(c_int64_t) :: state
+
+    shift = 0.0_c_double
+    scale = 1.0_c_double
+    m = min(n, lanczos_steps)
+    if (m < 2) return
+    allocate(work(n, 3), alpha(m), beta(0:m), stat=allocation_status)
+    if (allocation_status /= 0) return
+    prev => work(:, 1)
+    curr => work(:, 2)
+    next => work(:, 3)
+    prev = 0.0_c_double
+    ! Separate stream from the probes used to estimate the trace.
+    state = not(seed)
+    if (state == 0) state = 1
+    do row = 1, n
+      state = next_random_state(state)
+      curr(row) = phases(ibits(state, 62, 2)) / sqrt(real(n, c_double))
+    end do
+
+    beta(0) = 0.0_c_double
+    do step = 1, m
+      call advance_probe(curr, prev, next, 1.0_c_double, -beta(step - 1), alpha(step), unused_norm)
+      if (.not. ieee_is_finite(alpha(step))) return
+      next = next - alpha(step) * curr
+      beta(step) = norm2(real(next, c_double))
+      beta(step) = hypot(beta(step), norm2(aimag(next)))
+      if (.not. ieee_is_finite(beta(step))) return
+      if (beta(step) <= 64.0_c_double * epsilon(scale) .or. step == m) exit
+      next = next / beta(step)
+      spare => prev
+      prev => curr
+      curr => next
+      next => spare
+    end do
+    if (step < 2) return
+
+    lo = tridiagonal_edge(alpha(1:step), beta(1:step - 1), 1)
+    hi = tridiagonal_edge(alpha(1:step), beta(1:step - 1), step)
+    old_lo = tridiagonal_edge(alpha(1:step - 1), beta(1:step - 2), 1)
+    old_hi = tridiagonal_edge(alpha(1:step - 1), beta(1:step - 2), step - 1)
+    span = 0.5_c_double * (hi - lo)
+    margin = max(0.02_c_double * span, 4.0_c_double * max(old_lo - lo, hi - old_hi), 1.0e-8_c_double)
+    ! Keep both edges inside the known interval, with the original padding.
+    lo = max(-1.0_c_double, lo - margin)
+    hi = min( 1.0_c_double, hi + margin)
+    if (hi <= lo) return
+    shift = 0.5_c_double * (hi + lo)
+    scale = 0.5_c_double * (hi - lo)
+  end subroutine lanczos_bounds
+
+  ! Sturm bisection on the small real Lanczos tridiagonal.
+  real(c_double) function tridiagonal_edge(alpha, beta, rank) result(edge)
+    real(c_double), intent(in) :: alpha(:), beta(:)
+    integer, intent(in) :: rank
+    real(c_double), parameter :: pivot_min = sqrt(tiny(1.0_c_double))
+    real(c_double) :: lo, hi, mid, pivot
+    integer :: i, iter, count
+
+    if (size(alpha) == 1) then
+      edge = alpha(1)
+      return
+    end if
+    lo = minval(alpha) - 2.0_c_double * maxval(abs(beta)) - epsilon(lo)
+    hi = maxval(alpha) + 2.0_c_double * maxval(abs(beta)) + epsilon(hi)
+    do iter = 1, 56
+      mid = 0.5_c_double * (lo + hi)
+      pivot = alpha(1) - mid
+      if (abs(pivot) < pivot_min) pivot = -pivot_min
+      count = merge(1, 0, pivot < 0.0_c_double)
+      do i = 2, size(alpha)
+        pivot = alpha(i) - mid - beta(i - 1)**2 / pivot
+        if (abs(pivot) < pivot_min) pivot = -pivot_min
+        if (pivot < 0.0_c_double) count = count + 1
+      end do
+      if (count < rank) then
+        lo = mid
+      else
+        hi = mid
+      end if
+    end do
+    edge = 0.5_c_double * (lo + hi)
+  end function tridiagonal_edge
+
 
   pure function next_random_state(state) result(next_state)
     integer(c_int64_t), intent(in) :: state
@@ -244,12 +381,13 @@ contains
     do probe = 1, num_probes
       worker = 1
 !$    worker = omp_get_thread_num() + 1
-      call compute_probe(probe_seeds(probe), work(:, :, worker), probe_moments(:, probe))
+      call compute_probe(probe, probe_seeds(probe), work(:, :, worker), probe_moments(:, probe))
     end do
 !$omp end parallel do
   end subroutine compute_probes
 
-  recursive subroutine compute_probe(start_seed, vectors, result)
+  recursive subroutine compute_probe(probe, start_seed, vectors, result)
+    integer, intent(in) :: probe
     integer(c_int64_t), intent(in) :: start_seed
     complex(c_double_complex), intent(inout), target :: vectors(n, 3)
     real(c_double), intent(out) :: result(0:num_moments - 1)
@@ -276,6 +414,12 @@ contains
       do row = 1, n
         state = next_random_state(state)
         previous(row) = phases(ibits(state, 62, 2))
+      end do
+    end if
+
+    if (color_period > 1) then
+      do row = 1, n
+        if (poppar(iand(color(row), mod(probe - 1, color_period))) /= 0) previous(row) = -previous(row)
       end do
     end if
 
@@ -356,7 +500,7 @@ contains
     do block = 1, num_blocks
       first_probe = (block - 1) * probes_per_block + min(block - 1, extra_probes) + 1
       last_probe = block * probes_per_block + min(block, extra_probes)
-      call compute_block(last_probe - first_probe + 1, probe_seeds(first_probe:last_probe), &
+      call compute_block(first_probe, last_probe - first_probe + 1, probe_seeds(first_probe:last_probe), &
           work, probe_moments(:, first_probe:last_probe))
     end do
   end subroutine compute_blocks
@@ -395,8 +539,8 @@ contains
     mirror_rows(1) = 1
   end subroutine index_mirror
 
-  recursive subroutine compute_block(width, start_seeds, vectors, result)
-    integer, intent(in) :: width
+  recursive subroutine compute_block(first_probe, width, start_seeds, vectors, result)
+    integer, intent(in) :: first_probe, width
     integer(c_int64_t), intent(in) :: start_seeds(width)
     complex(c_double_complex), intent(inout) :: vectors(block_width, n, 3)
     real(c_double), intent(out) :: result(0:num_moments - 1, width)
@@ -417,6 +561,14 @@ contains
       vectors(1:width, :, 1) = 0.0_c_double
       do row = 1, n
         if (group(row) > 0) vectors(1:width, row, 1) = phase(row) * vectors(1:width, group(row), 2)
+      end do
+    end if
+    if (color_period > 1) then
+      do row = 1, n
+        do lane = 1, width
+          if (poppar(iand(color(row), mod((first_probe - 1) + (lane - 1), color_period))) /= 0) &
+              vectors(lane, row, 1) = -vectors(lane, row, 1)
+        end do
       end do
     end if
     result(0, :) = trace_weight

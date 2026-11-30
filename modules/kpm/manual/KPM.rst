@@ -117,6 +117,38 @@ Options
    Number of random-phase vectors for the stochastic trace per k-point.
    Default ``8``. Increase it to reduce trace sampling error.
 
+``spectral_bounds``
+   ``gershgorin`` (default) or ``lanczos``. Lanczos runs a short CPU
+   pilot for each Hamiltonian and uses padded Ritz estimates if they
+   tighten the Gershgorin interval. It uses the same Chebyshev–Jackson
+   reconstruction. The Ritz interval can miss eigenvalues. If the
+   moments are non-finite or exceed the bound implied by
+   :math:`|T_m(x)| \leq 1` (up to numerical tolerance), the expansion
+   repeats with the Gershgorin interval and the same random probes.
+   The moment check cannot certify the interval. Use Gershgorin when
+   weak spectral tails or isolated states are important.
+
+``lanczos_steps``
+   Maximum pilot iterations with ``spectral_bounds = lanczos``. Default
+   ``32``, minimum ``2``.
+
+``probe_mode``
+   ``random`` (default) or ``colored``. Colored probing greedily
+   assigns different colors to directly coupled orbitals at each k-point.
+   It multiplies one random phase vector per cycle by orthogonal
+   Hadamard sign patterns. A full cycle cancels cross-color terms in
+   the trace estimator. Its length is the next power of two greater
+   than or equal to the number of colors. KPM rounds
+   ``num_random_vectors`` up to a whole number of cycles, so the cost
+   can increase. Unfolded spectra retain the projected random probes.
+
+``gpu_sparse_format``
+   ``csr`` (default) or ``bsr`` with ``backend = gpu``. The BSR path
+   groups consecutive ETB rows into orbital blocks using the matrix
+   dimension and atom count. If the dimensions do not give an integer
+   block size greater than one or the packed blocks would contain more
+   than twice as many entries as the full CSR, KPM uses CSR.
+
 ``seed``
    Random seed, a positive integer.
    Default ``12345``.
@@ -287,6 +319,12 @@ strategy in [KPMKreutzer]_. GPU implementations and their memory access
 costs are discussed in [KPMZhang]_. Spectrum-adaptive Lanczos [KPMChen]_
 and Jacobi kernels [KPMRaikov]_ change spectral approximation choices.
 The implementation here retains the Chebyshev basis and Jackson kernel.
+Colored trace probes follow the grouped-probing idea in [KPMWang]_.
+
+.. [KPMWang] Z. Wang, G.-W. Chern, C. D. Batista and K. Barros,
+   *Gradient-based stochastic estimation of the density matrix*,
+   J. Chem. Phys. 148, 094107 (2018).
+   https://doi.org/10.1063/1.5017741
 
 .. [KPMWeisse] A. Weiße, G. Wellein, A. Alvermann and H. Fehske,
    *The kernel polynomial method*, Rev. Mod. Phys. 78, 275–306 (2006).

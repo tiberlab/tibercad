@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -85,7 +86,7 @@ namespace
       T* _data = nullptr;
   };
 
-  struct Csr
+  struct SparseMatrix
   {
     const int* rows;
     const int* columns;
@@ -94,7 +95,100 @@ namespace
     const int* mirror_rows;
     const int* mirror_columns;
     const int* mirror_entries;
+    int block_size;
   };
+
+  struct BlockCsr
+  {
+    std::vector<int> rows, columns;
+    std::vector<cuDoubleComplex> values;
+  };
+
+  template <typename Visit>
+  void visit_csr_row(int row, const int* rows, const int* columns, const int* mirror_rows,
+      const int* mirror_columns, const int* mirror_entries, const Visit& visit)
+  {
+    visit(row, -1, false);
+    for (int i = rows[row] - 1; i < rows[row + 1] - 1; ++i)
+      visit(columns[i] - 1, i, false);
+    if (mirror_rows)
+      for (int i = mirror_rows[row] - 1; i < mirror_rows[row + 1] - 1; ++i)
+        visit(mirror_columns[i] - 1, mirror_entries[i] - 1, true);
+  }
+
+  BlockCsr pack_blocks(int n, int block_size, int nnz, const int* rows, const int* columns,
+      const void* values, const double* diagonal, const int* mirror_rows,
+      const int* mirror_columns, const int* mirror_entries)
+  {
+    if (block_size <= 1 || n % block_size != 0)
+      return {};
+
+    const int block_rows = n / block_size;
+    const auto block_area = static_cast<std::size_t>(block_size) * block_size;
+    const auto entries = (mirror_rows ? 2u : 1u) * static_cast<std::size_t>(nnz) + n;
+    // At least the diagonal blocks are needed. Skip formats with over 50% padding.
+    if (block_area > 2 * entries / block_rows)
+      return {};
+
+    BlockCsr bsr;
+    bsr.rows.push_back(0);
+    std::vector<int> block_slot(block_rows, -1);
+
+    const auto max_packed_blocks = std::min(2 * entries / block_area,
+        static_cast<std::size_t>(std::numeric_limits<int>::max()));
+
+    for (int block = 0; block < block_rows; ++block)
+    {
+      const auto first_slot = bsr.rows.back();
+      bool excess_padding = false;
+      const auto add_column = [&](int column, int, bool)
+      {
+        auto& slot = block_slot[column / block_size];
+        if (slot >= first_slot)
+          return;
+        if (bsr.columns.size() >= max_packed_blocks)
+        {
+          excess_padding = true;
+          return;
+        }
+        slot = static_cast<int>(bsr.columns.size());
+        bsr.columns.push_back(column / block_size);
+      };
+      for (int row = block * block_size; row < (block + 1) * block_size; ++row)
+        visit_csr_row(row, rows, columns, mirror_rows, mirror_columns, mirror_entries, add_column);
+      if (excess_padding)
+        return {};
+      bsr.rows.push_back(static_cast<int>(bsr.columns.size()));
+    }
+
+    bsr.values.assign(bsr.columns.size() * block_area, make_cuDoubleComplex(0.0, 0.0));
+    const auto* raw = static_cast<const unsigned char*>(values);
+    for (int block = 0; block < block_rows; ++block)
+    {
+      for (int i = bsr.rows[block]; i < bsr.rows[block + 1]; ++i)
+        block_slot[bsr.columns[i]] = i;
+
+      for (int row = block * block_size; row < (block + 1) * block_size; ++row)
+      {
+        const auto pack_entry = [&](int column, int entry, bool conjugate)
+        {
+          auto value = make_cuDoubleComplex(diagonal[row], 0.0);
+          if (entry >= 0)
+          {
+            std::memcpy(&value, raw + static_cast<std::size_t>(entry) * sizeof(value), sizeof(value));
+            if (conjugate)
+              value = cuConj(value);
+          }
+          const auto slot = static_cast<std::size_t>(block_slot[column / block_size]);
+          const auto offset = static_cast<std::size_t>(row % block_size) * block_size + column % block_size;
+          auto& destination = bsr.values[slot * block_area + offset];
+          destination = cuCadd(destination, value);
+        };
+        visit_csr_row(row, rows, columns, mirror_rows, mirror_columns, mirror_entries, pack_entry);
+      }
+    }
+    return bsr;
+  }
 
   __host__ __device__ std::uint64_t next_random_state(std::uint64_t state)
   {
@@ -105,7 +199,8 @@ namespace
   }
 
   __global__ void fill_probes(int n, int lanes, int probes, std::size_t seed_count,
-      const std::uint64_t* seeds, cuDoubleComplex* vectors)
+      const std::uint64_t* seeds, cuDoubleComplex* vectors, const int* colors,
+      int color_period, int first_probe)
   {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int lane = index % lanes;
@@ -120,8 +215,10 @@ namespace
     {
       state = next_random_state(state);
       const unsigned int phase = state >> 62;
-      const double real = (phase == 0) - (phase == 2);
-      const double imag = (phase == 1) - (phase == 3);
+      const bool negative = colors && (__popc(colors[row] & ((first_probe + lane) % color_period)) & 1);
+      const double sign = negative ? -1.0 : 1.0;
+      const double real = sign * ((phase == 0) - (phase == 2));
+      const double imag = sign * ((phase == 1) - (phase == 3));
       vectors[row * lanes + lane] = make_cuDoubleComplex(real, imag);
     }
   }
@@ -172,7 +269,7 @@ namespace
   }
 
   template <int Lanes>
-  __global__ void advance_probes(Csr matrix, int n, int probes, bool first_step,
+  __global__ void advance_probes(SparseMatrix matrix, int n, int probes, bool first_step,
       const cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial)
   {
     double2 products = make_double2(0.0, 0.0);
@@ -187,20 +284,37 @@ namespace
       {
         const auto index = row * Lanes + lane;
         const auto input = current[index];
-        auto sum = make_cuDoubleComplex(matrix.diagonal[row] * input.x, matrix.diagonal[row] * input.y);
-        // The compacted CSR, including the optional Hermitian mirror, is one-based.
-        for (int entry = matrix.rows[row] - 1; entry < matrix.rows[row + 1] - 1; ++entry)
+        auto sum = make_cuDoubleComplex(0.0, 0.0);
+        if (matrix.block_size > 1)
         {
-          const std::size_t col = matrix.columns[entry] - 1;
-          sum = cuCadd(sum, cuCmul(matrix.values[entry], current[col * Lanes + lane]));
-        }
-        if (matrix.mirror_rows)
-        {
-          for (int entry = matrix.mirror_rows[row] - 1; entry < matrix.mirror_rows[row + 1] - 1; ++entry)
+          const auto size = static_cast<std::size_t>(matrix.block_size);
+          const auto block = row / size;
+          const auto row_offset = (row % size) * size;
+          for (int entry = matrix.rows[block]; entry < matrix.rows[block + 1]; ++entry)
           {
-            const std::size_t col = matrix.mirror_columns[entry] - 1;
-            const auto value = cuConj(matrix.values[matrix.mirror_entries[entry] - 1]);
-            sum = cuCadd(sum, cuCmul(value, current[col * Lanes + lane]));
+            const auto col = static_cast<std::size_t>(matrix.columns[entry]) * size;
+            const auto* block_row = matrix.values + static_cast<std::size_t>(entry) * size * size + row_offset;
+            for (std::size_t j = 0; j < size; ++j)
+              sum = cuCadd(sum, cuCmul(block_row[j], current[(col + j) * Lanes + lane]));
+          }
+        }
+        else
+        {
+          sum = make_cuDoubleComplex(matrix.diagonal[row] * input.x, matrix.diagonal[row] * input.y);
+          // The compacted CSR, including the optional Hermitian mirror, is one-based.
+          for (int entry = matrix.rows[row] - 1; entry < matrix.rows[row + 1] - 1; ++entry)
+          {
+            const std::size_t col = matrix.columns[entry] - 1;
+            sum = cuCadd(sum, cuCmul(matrix.values[entry], current[col * Lanes + lane]));
+          }
+          if (matrix.mirror_rows)
+          {
+            for (int entry = matrix.mirror_rows[row] - 1; entry < matrix.mirror_rows[row + 1] - 1; ++entry)
+            {
+              const std::size_t col = matrix.mirror_columns[entry] - 1;
+              const auto value = cuConj(matrix.values[matrix.mirror_entries[entry] - 1]);
+              sum = cuCadd(sum, cuCmul(value, current[col * Lanes + lane]));
+            }
           }
         }
 
@@ -244,7 +358,7 @@ namespace
   }
 
   template <int Lanes>
-  void compute_batch(const Csr& matrix, int n, int probes, int num_moments,
+  void compute_batch(const SparseMatrix& matrix, int n, int probes, int num_moments,
       cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial,
       double* products, cudaStream_t stream)
   {
@@ -280,27 +394,34 @@ namespace
   void compute_moments(int n, int nnz, const int* rows, const int* columns, const void* values,
       const double* diagonal, const int* mirror_rows, const int* mirror_columns,
       const int* mirror_entries, int num_moments, int num_probes, std::int64_t* seed,
-      double* moments, int groups, const int* group, const void* phase, double trace_weight)
+      double* moments, int groups, const int* group, const void* phase, double trace_weight,
+      int color_period, const int* color, int block_size)
   {
     const Stream stream;
     const auto queue = stream.get();
-    const std::size_t row_count = static_cast<std::size_t>(n) + 1;
-    const std::size_t mirror_size = mirror_rows ? nnz : 0;
-    const std::size_t mirror_row_count = mirror_rows ? row_count : 0;
-    const DeviceArray<int> d_rows(row_count), d_columns(nnz);
-    const DeviceArray<cuDoubleComplex> d_values(nnz);
-    const DeviceArray<double> d_diagonal(n);
+    const auto bsr = pack_blocks(n, block_size, nnz, rows, columns, values, diagonal,
+        mirror_rows, mirror_columns, mirror_entries);
+    const bool use_blocks = !bsr.rows.empty();
+    const auto row_count = use_blocks ? bsr.rows.size() : static_cast<std::size_t>(n) + 1;
+    const auto column_count = use_blocks ? bsr.columns.size() : static_cast<std::size_t>(nnz);
+    const auto value_count = use_blocks ? bsr.values.size() : static_cast<std::size_t>(nnz);
+    const std::size_t diagonal_count = use_blocks ? 0 : n;
+    const std::size_t mirror_size = !use_blocks && mirror_rows ? nnz : 0;
+    const std::size_t mirror_row_count = mirror_size > 0 ? row_count : 0;
+    const DeviceArray<int> d_rows(row_count), d_columns(column_count);
+    const DeviceArray<cuDoubleComplex> d_values(value_count);
+    const DeviceArray<double> d_diagonal(diagonal_count);
     const DeviceArray<int> d_mirror_rows(mirror_row_count);
     const DeviceArray<int> d_mirror_columns(mirror_size), d_mirror_entries(mirror_size);
-    d_rows.upload(rows, row_count, queue);
-    d_columns.upload(columns, nnz, queue);
-    d_values.upload(values, nnz, queue);
-    d_diagonal.upload(diagonal, n, queue);
+    d_rows.upload(use_blocks ? bsr.rows.data() : rows, row_count, queue);
+    d_columns.upload(use_blocks ? bsr.columns.data() : columns, column_count, queue);
+    d_values.upload(use_blocks ? static_cast<const void*>(bsr.values.data()) : values, value_count, queue);
+    d_diagonal.upload(diagonal, diagonal_count, queue);
     d_mirror_rows.upload(mirror_rows, mirror_row_count, queue);
     d_mirror_columns.upload(mirror_columns, mirror_size, queue);
     d_mirror_entries.upload(mirror_entries, mirror_size, queue);
-    const Csr matrix{d_rows.get(), d_columns.get(), d_values.get(), d_diagonal.get(),
-      d_mirror_rows.get(), d_mirror_columns.get(), d_mirror_entries.get()};
+    const SparseMatrix matrix{d_rows.get(), d_columns.get(), d_values.get(), d_diagonal.get(),
+      d_mirror_rows.get(), d_mirror_columns.get(), d_mirror_entries.get(), use_blocks ? block_size : 1};
 
     const auto max_lanes = static_cast<std::size_t>(probe_lanes(std::min(num_probes, max_probe_lanes)));
     const std::size_t projected_rows = groups > 0 ? n : 0;
@@ -308,6 +429,9 @@ namespace
     const DeviceArray<cuDoubleComplex> d_phase(projected_rows);
     d_group.upload(group, projected_rows, queue);
     d_phase.upload(phase, projected_rows, queue);
+    const std::size_t colored_rows = color_period > 1 ? n : 0;
+    const DeviceArray<int> d_color(colored_rows);
+    d_color.upload(color, colored_rows, queue);
     const int random_size = groups > 0 ? groups : n;
     const int chunks = 1 + (random_size - 1) / rows_per_seed;
     std::vector<std::uint64_t> seeds(chunks * max_lanes);
@@ -319,6 +443,7 @@ namespace
     check_cuda(cudaMemsetAsync(products.get(), 0, moment_bytes, queue), "clear moment sums");
 
     auto state = static_cast<std::uint64_t>(*seed);
+    auto cycle_seed = state;
     for (int first_probe = 0; first_probe < num_probes; )
     {
       const int probes = std::min(max_probe_lanes, num_probes - first_probe);
@@ -326,20 +451,26 @@ namespace
       // Save chunk starts in CPU probe order so seeds match across backends and k-points.
       for (int lane = 0; lane < probes; ++lane)
       {
+        const bool new_cycle = (first_probe + lane) % color_period == 0;
+        if (new_cycle)
+          cycle_seed = state;
+        auto lane_state = cycle_seed;
         for (int chunk = 0; chunk < chunks; ++chunk)
         {
-          seeds[static_cast<std::size_t>(chunk) * lanes + lane] = state;
+          seeds[static_cast<std::size_t>(chunk) * lanes + lane] = lane_state;
           const int rows_in_chunk = std::min(rows_per_seed, random_size - chunk * rows_per_seed);
           for (int row = 0; row < rows_in_chunk; ++row)
-            state = next_random_state(state);
+            lane_state = next_random_state(lane_state);
         }
+        if (new_cycle)
+          state = lane_state;
       }
 
       const auto seed_count = static_cast<std::size_t>(chunks) * lanes;
       d_seeds.upload(seeds.data(), seed_count, queue);
       const int init_blocks = 1 + (seed_count - 1) / threads;
       fill_probes<<<init_blocks, threads, 0, queue>>>(random_size, lanes, probes, seed_count,
-          d_seeds.get(), groups > 0 ? previous.get() : current.get());
+          d_seeds.get(), groups > 0 ? previous.get() : current.get(), d_color.get(), color_period, first_probe);
       check_cuda(cudaGetLastError(), "launch random probe initialization");
       if (groups > 0)
       {
@@ -415,12 +546,14 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
     const void* values, const double* diagonal, const int* mirror_rows, const int* mirror_columns,
     const int* mirror_entries, int num_moments, int num_probes, std::int64_t* seed,
     double* moments, char* error, int error_size,
-    int groups, const int* group, const void* phase, double trace_weight)
+    int groups, const int* group, const void* phase, double trace_weight,
+    int color_period, const int* color, int block_size)
 {
   try
   {
     compute_moments(n, nnz, rows, columns, values, diagonal, mirror_rows, mirror_columns,
-        mirror_entries, num_moments, num_probes, seed, moments, groups, group, phase, trace_weight);
+        mirror_entries, num_moments, num_probes, seed, moments, groups, group, phase, trace_weight,
+        color_period, color, block_size);
     return 0;
   }
   catch (const CudaError& failure)
