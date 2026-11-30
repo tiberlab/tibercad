@@ -495,9 +495,22 @@ DEC::get_hodge(libMesh::DenseMatrix<double>& hodge,
       // Also, there is no need to use a mimetic Hodge.
       for (unsigned int e = 0; e < _primal.size(); ++e)
       {
-        // we use the midpoint of the dual edge segment as integration point
-        Point q_point = 0.5 * (_midpoints[e] + center);
+        // We evaluate the Whitney forms at the dual segment's own midpoint
+        // (not the primal edge's midpoint): since each w_i is affine over
+        // the triangle, this is the exact single-point quadrature rule for
+        // the flux of w_i through that segment. The choice only matters for
+        // off-diagonal entries used in an asymmetric contraction (e.g. the
+        // SG/mobility-weighted current terms, where the per-edge weight
+        // varies across the triangle); for the symmetric D0^T*H*D0
+        // contraction used in the Poisson assembly it is provably
+        // irrelevant -- Sum_i D0(i,k)*w_i(x) = grad(lambda_k) is constant
+        // over the triangle, so the result reduces to the exact P1-FEM
+        // (cotangent-Laplacian) stiffness matrix regardless of which point
+        // along the primal-midpoint-to-center segment is used here, for
+        // both the circumcentric and barycentric dual.
+        Point q_point = _midpoints[e];
         RealGradient dual = center - _midpoints[e];
+        q_point = q_point + 0.5 * dual; // move to the midpoint of the dual segment
 
         Point tmp = _primal[e].cross(dual);
 
@@ -621,7 +634,7 @@ DEC::get_center(const libMesh::Elem& elem) const
       else
       {
         center = circumcenter(elem);
-        if ((_dual_constr == MIXED) && !elem.contains_point(_center))
+        if ((_dual_constr == MIXED) && !elem.contains_point(center))
           center = elem.vertex_average();
       }
     }
@@ -641,7 +654,7 @@ DEC::get_center(const libMesh::Elem& elem) const
       else
       {
         center = circumcenter(elem);
-        if ((_dual_constr == MIXED) && !elem.contains_point(_center))
+        if ((_dual_constr == MIXED) && !elem.contains_point(center))
           center = elem.vertex_average();
       }
     }
