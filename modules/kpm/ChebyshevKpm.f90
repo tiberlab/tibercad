@@ -4,21 +4,29 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     num_moments, num_probes, seed, center, half_width, moments) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_double, c_double_complex
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+!$ use omp_lib, only: omp_get_max_threads, omp_get_thread_num
   implicit none
 
   integer(c_int) :: status
   integer(c_int), value :: n, nnz, num_moments, num_probes
-  integer(c_int), intent(in) :: row_ptr(n + 1), column(nnz)
-  complex(c_double_complex), intent(in) :: values(nnz)
+  integer(c_int), intent(inout) :: row_ptr(n + 1), column(nnz)
+  complex(c_double_complex), intent(inout) :: values(nnz)
   integer(c_int64_t), intent(inout) :: seed
   real(c_double), intent(out) :: center, half_width, moments(0:num_moments - 1)
 
-  integer :: i, j, entry, order, probe, alloc_status
+  ! Keep the probe lane contiguous for SIMD and cap the number of work vectors.
+  integer, parameter :: max_block_width = 8, min_tile_rows = 512, max_tiles = 128
+  integer, parameter :: min_entries_per_tile = 4096
+  complex(c_double_complex), parameter :: phases(0:3) = [ &
+      (1.0_c_double, 0.0_c_double), (0.0_c_double, 1.0_c_double), &
+      (-1.0_c_double, 0.0_c_double), (0.0_c_double, -1.0_c_double)]
+  integer :: i, j, entry, probe, alloc_status, read_begin, read_end, write_entry
+  integer :: thread_limit, probe_workers, row_workers, block_width, tile_rows, num_tiles, work_tiles
+  integer, allocatable :: mirror_rows(:), mirror_columns(:), mirror_entries(:)
   logical :: has_lower, has_upper, triangular
-  real(c_double) :: lower, upper, span, padding, magnitude, first_moment
-  real(c_double), allocatable :: diagonal(:), radius(:)
-  complex(c_double_complex), allocatable, target :: work(:, :)
-  complex(c_double_complex), pointer, contiguous :: previous(:), current(:), next(:), spare(:)
+  real(c_double) :: lower, upper, span, padding, magnitude
+  real(c_double), allocatable :: diagonal(:), radius(:), probe_moments(:, :)
+  integer(c_int64_t), allocatable :: probe_seeds(:)
 
   status = 1
   has_lower = .false.
@@ -56,7 +64,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
 
   lower = minval(diagonal - radius)
   upper = maxval(diagonal + radius)
-  deallocate(diagonal, radius)
+  deallocate(radius)
   if (.not. ieee_is_finite(lower) .or. .not. ieee_is_finite(upper)) return
   center = 0.5_c_double * lower + 0.5_c_double * upper
   span = 0.5_c_double * upper - 0.5_c_double * lower
@@ -66,52 +74,67 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   half_width = span + padding
   if (.not. ieee_is_finite(half_width) .or. .not. ieee_is_finite(abs(center) + half_width)) return
 
-  allocate(work(n, 3), stat=alloc_status)
+  ! Precompute the shifted diagonal to avoid subtracting the spectral
+  ! centre in every multiply. Compact off-diagonals in the private CSR copy.
+  diagonal = (diagonal - center) / half_width
+  read_begin = 1
+  write_entry = 1
+  do i = 1, n
+    read_end = row_ptr(i + 1)
+    row_ptr(i) = write_entry
+    do entry = read_begin, read_end - 1
+      if (column(entry) == i) cycle
+      column(write_entry) = column(entry)
+      values(write_entry) = values(entry) / half_width
+      write_entry = write_entry + 1
+    end do
+    read_begin = read_end
+  end do
+  row_ptr(n + 1) = write_entry
+
+  thread_limit = 1
+!$ thread_limit = omp_get_max_threads()
+  probe_workers = min(thread_limit, num_probes)
+  tile_rows = max(min_tile_rows, 1 + (n - 1) / max_tiles)
+  num_tiles = 1 + (n - 1) / tile_rows
+  work_tiles = min(num_tiles, max(n, write_entry - 1) / min_entries_per_tile)
+  row_workers = max(1, min(thread_limit, work_tiles))
+
+  allocate(probe_moments(0:num_moments - 1, num_probes), probe_seeds(num_probes), stat=alloc_status)
   if (alloc_status /= 0) then
     status = 2
     return
   end if
-  moments = 0.0_c_double
 
+  ! Preserve the serial seed stream and reduce probes in the same order
+  ! for any OpenMP team size. Advance only the start state of each probe.
   do probe = 1, num_probes
-    previous => work(:, 1)
-    current => work(:, 2)
-    next => work(:, 3)
+    probe_seeds(probe) = seed
     do i = 1, n
-      ! Xorshift64 uses only bit operations and yields four unit phases.
-      seed = ieor(seed, ishft(seed, 13))
-      seed = ieor(seed, ishft(seed, -7))
-      seed = ieor(seed, ishft(seed, 17))
-      select case (ibits(seed, 62, 2))
-      case (0)
-        previous(i) = cmplx(1.0_c_double, 0.0_c_double, kind=c_double)
-      case (1)
-        previous(i) = cmplx(0.0_c_double, 1.0_c_double, kind=c_double)
-      case (2)
-        previous(i) = cmplx(-1.0_c_double, 0.0_c_double, kind=c_double)
-      case (3)
-        previous(i) = cmplx(0.0_c_double, -1.0_c_double, kind=c_double)
-      end select
-    end do
-
-    call apply_scaled(previous, current)
-    first_moment = real(dot_product(previous, current), c_double)
-    moments(1) = moments(1) + first_moment
-
-    ! Chebyshev product identities give two trace moments per new vector.
-    do order = 2, num_moments - 1, 2
-      moments(order) = moments(order) + 2.0_c_double * real(dot_product(current, current), c_double) - n
-      if (order == num_moments - 1) exit
-      call apply_scaled(current, next)
-      next = 2.0_c_double * next - previous
-      moments(order + 1) = moments(order + 1) + 2.0_c_double * real(dot_product(current, next), c_double) - first_moment
-      spare => previous
-      previous => current
-      current => next
-      next => spare
+      seed = next_random_state(seed)
     end do
   end do
 
+  ! Use blocks only when there are multiple probes to reuse each CSR pass
+  ! and the row decomposition can employ as many workers as independent SpMV.
+  if (num_probes > 1 .and. work_tiles > 1 .and. row_workers >= probe_workers) then
+    call compute_blocks(alloc_status)
+    if (allocated(mirror_rows)) deallocate(mirror_rows)
+    if (allocated(mirror_columns)) deallocate(mirror_columns)
+    if (allocated(mirror_entries)) deallocate(mirror_entries)
+    if (alloc_status /= 0) call compute_probes(alloc_status)
+  else
+    call compute_probes(alloc_status)
+  end if
+  if (alloc_status /= 0) then
+    status = 2
+    return
+  end if
+
+  moments = 0.0_c_double
+  do probe = 1, num_probes
+    moments = moments + probe_moments(:, probe)
+  end do
   moments = moments / real(num_probes, c_double)
   moments(0) = real(n, c_double)
   status = 3
@@ -119,41 +142,279 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
 
 contains
 
-  subroutine apply_scaled(input, output)
-    complex(c_double_complex), intent(in) :: input(n)
+  pure function next_random_state(state) result(next_state)
+    integer(c_int64_t), intent(in) :: state
+    integer(c_int64_t) :: next_state
+
+    next_state = ieor(state, ishft(state, 13))
+    next_state = ieor(next_state, ishft(next_state, -7))
+    next_state = ieor(next_state, ishft(next_state, 17))
+  end function next_random_state
+
+  subroutine compute_probes(allocation_status)
+    integer, intent(out) :: allocation_status
+    integer :: worker, probe
+    complex(c_double_complex), allocatable :: work(:, :, :)
+
+    allocate(work(n, 3, probe_workers), stat=allocation_status)
+    if (allocation_status /= 0) return
+
+!$omp parallel do default(none) shared(work, probe_seeds, probe_moments, num_probes, probe_workers) &
+!$omp private(worker) schedule(static) num_threads(probe_workers) if(probe_workers > 1)
+    do probe = 1, num_probes
+      worker = 1
+!$    worker = omp_get_thread_num() + 1
+      call compute_probe(probe_seeds(probe), work(:, :, worker), probe_moments(:, probe))
+    end do
+!$omp end parallel do
+  end subroutine compute_probes
+
+  recursive subroutine compute_probe(start_seed, vectors, result)
+    integer(c_int64_t), intent(in) :: start_seed
+    complex(c_double_complex), intent(inout), target :: vectors(n, 3)
+    real(c_double), intent(out) :: result(0:num_moments - 1)
+    complex(c_double_complex), pointer, contiguous :: previous(:), current(:), next(:), spare(:)
+    integer(c_int64_t) :: state
+    integer :: row, order
+    real(c_double) :: first_moment, inner_product, norm_squared
+
+    previous => vectors(:, 1)
+    current => vectors(:, 2)
+    next => vectors(:, 3)
+    state = start_seed
+    do row = 1, n
+      state = next_random_state(state)
+      previous(row) = phases(ibits(state, 62, 2))
+    end do
+
+    call advance_probe(previous, previous, current, 1.0_c_double, 0.0_c_double, first_moment, norm_squared)
+    result(0) = real(n, c_double)
+    result(1) = first_moment
+    ! Chebyshev product identities give two trace moments per new vector.
+    do order = 2, num_moments - 1, 2
+      result(order) = 2.0_c_double * norm_squared - n
+      if (order == num_moments - 1) exit
+      call advance_probe(current, previous, next, 2.0_c_double, -1.0_c_double, inner_product, norm_squared)
+      result(order + 1) = 2.0_c_double * inner_product - first_moment
+      spare => previous
+      previous => current
+      current => next
+      next => spare
+    end do
+  end subroutine compute_probe
+
+  recursive subroutine advance_probe(input, previous, output, alpha, beta, inner_product, norm_squared)
+    complex(c_double_complex), intent(in) :: input(n), previous(n)
     complex(c_double_complex), intent(out) :: output(n)
-    complex(c_double_complex) :: sum_row
+    real(c_double), intent(in) :: alpha, beta
+    real(c_double), intent(out) :: inner_product, norm_squared
+    complex(c_double_complex) :: sum_row, updated
     integer :: row, col, idx
 
+    inner_product = 0.0_c_double
+    norm_squared = 0.0_c_double
     if (triangular) then
-      output = -center * input
+      output = diagonal * input
       do row = 1, n
+        sum_row = output(row)
         do idx = row_ptr(row), row_ptr(row + 1) - 1
           col = column(idx)
-          if (col == row) then
-            output(row) = output(row) + real(values(idx), c_double) * input(row)
-          else
-            output(row) = output(row) + values(idx) * input(col)
-            output(col) = output(col) + conjg(values(idx)) * input(row)
-          end if
-        end do
-      end do
-    else
-      do row = 1, n
-        sum_row = -center * input(row)
-        do idx = row_ptr(row), row_ptr(row + 1) - 1
-          col = column(idx)
-          if (col == row) then
-            sum_row = sum_row + real(values(idx), c_double) * input(row)
-          else
-            sum_row = sum_row + values(idx) * input(col)
-          end if
+          sum_row = sum_row + values(idx) * input(col)
+          output(col) = output(col) + conjg(values(idx)) * input(row)
         end do
         output(row) = sum_row
       end do
+      do row = 1, n
+        updated = alpha * output(row) + beta * previous(row)
+        output(row) = updated
+        inner_product = inner_product + real(conjg(input(row)) * updated, c_double)
+        norm_squared = norm_squared + real(conjg(updated) * updated, c_double)
+      end do
+    else
+      ! Merge SpMV, the recurrence, and both inner products in a row pass.
+      do row = 1, n
+        sum_row = diagonal(row) * input(row)
+        do idx = row_ptr(row), row_ptr(row + 1) - 1
+          sum_row = sum_row + values(idx) * input(column(idx))
+        end do
+        updated = alpha * sum_row + beta * previous(row)
+        output(row) = updated
+        inner_product = inner_product + real(conjg(input(row)) * updated, c_double)
+        norm_squared = norm_squared + real(conjg(updated) * updated, c_double)
+      end do
     end if
-    output = output / half_width
-  end subroutine apply_scaled
+  end subroutine advance_probe
+
+  subroutine compute_blocks(allocation_status)
+    integer, intent(out) :: allocation_status
+    integer :: num_blocks, probes_per_block, extra_probes, block, first_probe, last_probe
+    complex(c_double_complex), allocatable :: work(:, :, :)
+
+    if (triangular) then
+      call index_mirror(allocation_status)
+      if (allocation_status /= 0) return
+    end if
+    num_blocks = 1 + (num_probes - 1) / max_block_width
+    probes_per_block = num_probes / num_blocks
+    extra_probes = mod(num_probes, num_blocks)
+    block_width = 1 + (num_probes - 1) / num_blocks
+    allocate(work(block_width, n, 3), stat=allocation_status)
+    if (allocation_status /= 0) return
+
+    do block = 1, num_blocks
+      first_probe = (block - 1) * probes_per_block + min(block - 1, extra_probes) + 1
+      last_probe = block * probes_per_block + min(block, extra_probes)
+      call compute_block(last_probe - first_probe + 1, probe_seeds(first_probe:last_probe), &
+          work, probe_moments(:, first_probe:last_probe))
+    end do
+  end subroutine compute_blocks
+
+  ! Index the implicit Hermitian rows without copying complex values.
+  subroutine index_mirror(allocation_status)
+    integer, intent(out) :: allocation_status
+    integer :: row, col, idx, slot, offdiagonal
+
+    offdiagonal = row_ptr(n + 1) - 1
+    allocate(mirror_rows(n + 1), mirror_columns(offdiagonal), mirror_entries(offdiagonal), stat=allocation_status)
+    if (allocation_status /= 0) return
+
+    mirror_rows = 0
+    do idx = 1, offdiagonal
+      col = column(idx)
+      mirror_rows(col + 1) = mirror_rows(col + 1) + 1
+    end do
+    mirror_rows(1) = 1
+    do row = 1, n
+      mirror_rows(row + 1) = mirror_rows(row + 1) + mirror_rows(row)
+    end do
+    do row = 1, n
+      do idx = row_ptr(row), row_ptr(row + 1) - 1
+        col = column(idx)
+        slot = mirror_rows(col)
+        mirror_columns(slot) = row
+        mirror_entries(slot) = idx
+        mirror_rows(col) = slot + 1
+      end do
+    end do
+    ! Insertion advanced each start offset to the end of its row.
+    do row = n, 1, -1
+      mirror_rows(row + 1) = mirror_rows(row)
+    end do
+    mirror_rows(1) = 1
+  end subroutine index_mirror
+
+  recursive subroutine compute_block(width, start_seeds, vectors, result)
+    integer, intent(in) :: width
+    integer(c_int64_t), intent(in) :: start_seeds(width)
+    complex(c_double_complex), intent(inout) :: vectors(block_width, n, 3)
+    real(c_double), intent(out) :: result(0:num_moments - 1, width)
+    integer(c_int64_t) :: states(max_block_width)
+    integer :: row, lane, step, tile, first_row, last_row, slot, previous, current, next, spare
+    real(c_double) :: alpha, beta
+    real(c_double) :: inner_product(width, num_tiles, 2), norm_squared(width, num_tiles, 2)
+
+    states(1:width) = start_seeds
+    do row = 1, n
+      do lane = 1, width
+        states(lane) = next_random_state(states(lane))
+        vectors(lane, row, 1) = phases(ibits(states(lane), 62, 2))
+      end do
+    end do
+    result(0, :) = real(n, c_double)
+
+    ! Use one team per block. Double-buffer the tile sums so the primary
+    ! thread can reduce one order while its peers start the next multiply.
+!$omp parallel default(none) shared(vectors, result, inner_product, norm_squared, &
+!$omp     n, width, num_moments, num_tiles, tile_rows, row_workers) &
+!$omp     private(step, tile, first_row, last_row, lane, slot, previous, current, next, spare, alpha, beta) &
+!$omp     num_threads(row_workers) if(row_workers > 1)
+    previous = 1
+    current = 1
+    next = 2
+    slot = 1
+    alpha = 1.0_c_double
+    beta = 0.0_c_double
+    do step = 1, num_moments / 2
+!$omp do schedule(static)
+      do tile = 1, num_tiles
+        first_row = 1 + (tile - 1) * tile_rows
+        last_row = first_row + min(tile_rows - 1, n - first_row)
+        call advance_rows(width, first_row, last_row, vectors(:, :, current), vectors(:, :, previous), &
+            vectors(:, :, next), alpha, beta, inner_product(:, tile, slot), norm_squared(:, tile, slot))
+      end do
+!$omp end do
+
+      ! Chebyshev product identities give two trace moments per new block.
+      ! The tile boundaries and the reduction order do not depend on the team.
+!$omp master
+      do lane = 1, width
+        if (step == 1) then
+          result(1, lane) = sum(inner_product(lane, :, slot))
+        else
+          result(2 * step - 1, lane) = 2.0_c_double * sum(inner_product(lane, :, slot)) - result(1, lane)
+        end if
+        if (step <= (num_moments - 1) / 2) &
+            result(2 * step, lane) = 2.0_c_double * sum(norm_squared(lane, :, slot)) - n
+      end do
+!$omp end master
+
+      spare = previous
+      previous = current
+      current = next
+      next = spare
+      ! The first multiply used the same buffer for input and previous.
+      if (step == 1) next = 3
+      slot = 3 - slot
+      alpha = 2.0_c_double
+      beta = -1.0_c_double
+    end do
+!$omp end parallel
+  end subroutine compute_block
+
+  recursive subroutine advance_rows(width, first_row, last_row, input, previous, output, &
+      alpha, beta, inner_product, norm_squared)
+    integer, intent(in) :: width, first_row, last_row
+    complex(c_double_complex), intent(in) :: input(block_width, n), previous(block_width, n)
+    complex(c_double_complex), intent(inout) :: output(block_width, n)
+    real(c_double), intent(in) :: alpha, beta
+    real(c_double), intent(out) :: inner_product(width), norm_squared(width)
+    complex(c_double_complex) :: sum_row(max_block_width), value, updated
+    integer :: row, col, idx, lane
+
+    inner_product = 0.0_c_double
+    norm_squared = 0.0_c_double
+    do row = first_row, last_row
+      sum_row(1:width) = diagonal(row) * input(1:width, row)
+      do idx = row_ptr(row), row_ptr(row + 1) - 1
+        col = column(idx)
+        value = values(idx)
+!$omp simd
+        do lane = 1, width
+          sum_row(lane) = sum_row(lane) + value * input(lane, col)
+        end do
+      end do
+      if (triangular) then
+        do idx = mirror_rows(row), mirror_rows(row + 1) - 1
+          col = mirror_columns(idx)
+          value = conjg(values(mirror_entries(idx)))
+!$omp simd
+          do lane = 1, width
+            sum_row(lane) = sum_row(lane) + value * input(lane, col)
+          end do
+        end do
+      end if
+
+      ! Fuse the recurrence and both inner products while the updated row
+      ! is in registers. Each lane reduces only its own random vector.
+!$omp simd private(updated)
+      do lane = 1, width
+        updated = alpha * sum_row(lane) + beta * previous(lane, row)
+        output(lane, row) = updated
+        inner_product(lane) = inner_product(lane) + real(conjg(input(lane, row)) * updated, c_double)
+        norm_squared(lane) = norm_squared(lane) + real(conjg(updated) * updated, c_double)
+      end do
+    end do
+  end subroutine advance_rows
 end function kpm_compute_moments
 
 
@@ -172,14 +433,17 @@ function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
   real(c_double), parameter :: pi = acos(-1.0_c_double)
   real(c_double) :: x, sin_theta
   real(c_double) :: dos_next, dos_after, idos_next, idos_after, term
-  real(c_double), allocatable :: coefficients(:)
+  real(c_double), allocatable :: coefficients(:), integrated_coefficients(:)
   integer :: order, i, alloc_status
 
   status = 2
-  allocate(coefficients(1:num_moments - 1), stat=alloc_status)
+  allocate(coefficients(1:num_moments - 1), integrated_coefficients(1:num_moments - 1), stat=alloc_status)
   if (alloc_status /= 0) return
 
   call kpm_jackson_coefficients(num_moments, moments, coefficients)
+  do order = 1, num_moments - 1
+    integrated_coefficients(order) = coefficients(order) / order
+  end do
 
   do i = 1, num_energies
     dos(i) = 0.0_c_double
@@ -208,7 +472,7 @@ function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
       term = coefficients(order) + 2.0_c_double * x * dos_next - dos_after
       dos_after = dos_next
       dos_next = term
-      term = coefficients(order) / order + 2.0_c_double * x * idos_next - idos_after
+      term = integrated_coefficients(order) + 2.0_c_double * x * idos_next - idos_after
       idos_after = idos_next
       idos_next = term
     end do

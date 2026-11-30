@@ -55,7 +55,8 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     void write_tetrahedron_dos(const std::vector<KPoint>& points,
         const std::vector<Tetrahedron>& tetrahedra, const MomentCache& samples,
         const std::vector<double>& energies, const std::vector<double>& reference_idos);
-    void compute_moments(const libMesh::Point& k, std::int64_t& seed, MomentCache& samples);
+    void compute_moments(const libMesh::Point& k, std::int64_t& seed,
+        MomentCache& samples, double& moment_seconds);
 
     EigenvalueProblem* _hamiltonian = nullptr;
     std::string _atomistic_name;

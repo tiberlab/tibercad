@@ -198,6 +198,58 @@ the Jackson kernel. The IDOS is the energy integral of the broadened
 DOS from below the spectrum, even if the reported energy window
 starts inside the spectrum.
 
+Parallel execution
+------------------
+
+Set ``OMP_NUM_THREADS`` before launching TiberCAD to control CPU
+parallelism. The CSR export follows the Hamiltonian provider's MPI
+communicator. On its root rank the Chebyshev expansion uses independent
+sparse matrix-vector products for small matrices and runs different random
+vectors on different OpenMP workers. For larger matrices with multiple
+random vectors, KPM can apply CSR to blocks of up to eight vectors. It
+selects the block path when there are enough rows and entries to keep at
+least as many workers active as the independent products. For triangular CSR
+the block path indexes the implied conjugate entries without copying the
+matrix values. If the extra workspace cannot be allocated, KPM uses the
+independent matrix-vector products. Both paths use the same random vector
+sequence. Floating-point results may differ in the last digits because
+the block path groups the row sums differently.
+
+DOS reconstruction and spectral quantiles run across k-points.
+Tetrahedron integration runs across tetrahedra, evaluating the
+cumulative contribution only over the energy bins where it varies.
+Floating-point reduction in post-processing can change the last
+digits with thread count. The log reports separate wall times for
+mesh generation, Hamiltonian assembly and export, moments, DOS
+reconstruction, and optional tetrahedron post-processing. It also reports
+the worker limits and the number of logical CPUs visible to OpenMP.
+With Open MPI, use ``mpiexec --report-bindings`` to check rank binding and
+``--bind-to none`` to allow a single rank to use the available CPUs.
+
+The Chebyshev product identities and stochastic trace follow
+[KPMWeisse]_. The block sparse multiplication follows the data reuse
+strategy in [KPMKreutzer]_. GPU implementations and their memory access
+costs are discussed in [KPMZhang]_. Spectrum-adaptive Lanczos [KPMChen]_
+and Jacobi kernels [KPMRaikov]_ change spectral approximation choices.
+The implementation here retains the Chebyshev basis and Jackson kernel.
+
 .. [KPMWeisse] A. Weiße, G. Wellein, A. Alvermann and H. Fehske,
    *The kernel polynomial method*, Rev. Mod. Phys. 78, 275–306 (2006).
    https://doi.org/10.1103/RevModPhys.78.275
+
+
+.. [KPMZhang] S. Zhang et al., *Kernel Polynomial Method on GPU*,
+   Int. J. Parallel Prog. 41, 59–88 (2013).
+   https://doi.org/10.1007/s10766-012-0204-y
+
+.. [KPMKreutzer] M. Kreutzer et al., *Performance Engineering of the
+   Kernel Polynomial Method on Large-Scale CPU-GPU Systems*.
+   https://arxiv.org/abs/1410.5242
+
+.. [KPMChen] T. Chen, *A spectrum adaptive kernel polynomial method*,
+   J. Chem. Phys. 159, 114101 (2023).
+   https://doi.org/10.1063/5.0166678
+
+.. [KPMRaikov] I. O. Raikov and Y. M. Beltukov, *The kernel polynomial
+   method based on Jacobi polynomials*, Appl. Math. Comput. 490,
+   129207 (2025). https://doi.org/10.1016/j.amc.2024.129207

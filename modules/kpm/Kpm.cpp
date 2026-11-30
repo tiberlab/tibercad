@@ -20,8 +20,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -35,11 +37,15 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 extern "C" {
   void kpm_flush_fortran_output();
 
-  int kpm_compute_moments(int n, int nnz, const int* row_ptr, const int* column,
-      const libMesh::Complex* values, int num_moments, int num_probes,
+  int kpm_compute_moments(int n, int nnz, int* row_ptr, int* column,
+      libMesh::Complex* values, int num_moments, int num_probes,
       std::int64_t* seed, double* center, double* half_width, double* moments);
 
   int kpm_reconstruct_dos(int num_moments, const double* moments, double center,
@@ -57,6 +63,52 @@ extern "C" {
 
 namespace
 {
+  using KpmClock = std::chrono::steady_clock;
+
+  double elapsed_seconds(KpmClock::time_point start)
+  {
+    return std::chrono::duration<double>(KpmClock::now() - start).count();
+  }
+
+  int worker_count(std::size_t jobs)
+  {
+#ifdef _OPENMP
+    return static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(jobs, omp_get_max_threads())));
+#else
+    (void)jobs;
+    return 1;
+#endif
+  }
+
+  // Jobs are independent. Propagate worker exceptions outside the OpenMP team.
+  template <typename Operation>
+  void parallel_jobs(std::size_t count, int workers, const Operation& operation)
+  {
+    std::exception_ptr failure;
+#pragma omp parallel for schedule(static) num_threads(workers) if(workers > 1)
+    for (std::size_t i = 0; i < count; ++i)
+    {
+      try
+      {
+        int worker = 0;
+#ifdef _OPENMP
+        worker = omp_get_thread_num();
+#endif
+        operation(i, worker);
+      }
+      catch (...)
+      {
+#pragma omp critical(kpm_worker_exception)
+        {
+          if (!failure)
+            failure = std::current_exception();
+        }
+      }
+    }
+    if (failure)
+      std::rethrow_exception(failure);
+  }
+
   // Assembly calls can write directly to stdout from C++ and Fortran.
   class QuietOutput
   {
@@ -436,7 +488,8 @@ Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra)
 }
 
 void
-Kpm::compute_moments(const libMesh::Point& point, std::int64_t& seed, MomentCache& samples)
+Kpm::compute_moments(const libMesh::Point& point, std::int64_t& seed,
+    MomentCache& samples, double& moment_seconds)
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
@@ -479,12 +532,14 @@ Kpm::compute_moments(const libMesh::Point& point, std::int64_t& seed, MomentCach
     {
       SpectrumMoments sample;
       const int nonzeros = prepare_csr(dimension, rows, columns, values);
-      const libMesh::Complex unused_value{};
-      const int unused_column = 1;
+      libMesh::Complex unused_value{};
+      int unused_column = 1;
       sample.moments.resize(_num_moments);
+      const auto start = KpmClock::now();
       const int status = kpm_compute_moments(dimension, nonzeros, rows.data(),
           nonzeros ? columns.data() : &unused_column, nonzeros ? values.data() : &unused_value,
           _num_moments, _num_probes, &seed, &sample.center, &sample.half_width, sample.moments.data());
+      moment_seconds += elapsed_seconds(start);
       if (status != 0)
         throw SolveFailedException(kpm_error(status));
       samples.emplace(point, std::move(sample));
@@ -506,20 +561,32 @@ Kpm::do_solve()
   const bool root = (comm.rank() == 0);
   MomentCache samples;
   std::vector<Tetrahedron> tetrahedra;
+  const auto grid_start = KpmClock::now();
   const auto k_points = build_k_grid(tetrahedra);
+  const double grid_seconds = elapsed_seconds(grid_start);
+  const auto k_start = KpmClock::now();
   std::int64_t seed = _seed;
+  double moment_seconds = 0.0;
 
   if (root)
+  {
     Messages::info("KPM k-points: " + std::to_string(k_points.size()));
+#ifdef _OPENMP
+    Messages::info("KPM OpenMP worker limits: moments " + std::to_string(omp_get_max_threads()) +
+        ", DOS reconstruction " + std::to_string(worker_count(k_points.size())) +
+        ", available logical CPUs " + std::to_string(omp_get_num_procs()));
+#endif
+  }
 
   for (std::size_t index = 0; index < k_points.size(); ++index)
   {
     const auto& k = k_points[index];
     if (root)
       Messages::info(k_point_header(k.scaled, index + 1, k_points.size()));
-    compute_moments(k.cartesian, seed, samples);
+    compute_moments(k.cartesian, seed, samples, moment_seconds);
   }
 
+  const double assembly_seconds = std::max(0.0, elapsed_seconds(k_start) - moment_seconds);
   std::string failure;
   if (root)
   {
@@ -546,27 +613,52 @@ Kpm::do_solve()
         energies[i] = (1.0 - fraction) * lower + fraction * upper;
       }
 
-      std::vector<double> dos_sum(_num_energies), idos_sum(_num_energies);
-      std::vector<double> dos(_num_energies), idos(_num_energies);
-      double smallest_width = std::numeric_limits<double>::infinity();
-      double largest_width = 0.0;
-      for (const auto& k : k_points)
+      const auto reconstruction_start = KpmClock::now();
+      const int workers = worker_count(k_points.size());
+      using EnergyVector = std::vector<double>;
+      std::vector<EnergyVector> dos_partials(workers, EnergyVector(_num_energies));
+      std::vector<EnergyVector> idos_partials(workers, EnergyVector(_num_energies));
+      auto dos_work = dos_partials;
+      auto idos_work = idos_partials;
+      const auto& spectra = samples;
+      parallel_jobs(k_points.size(), workers, [&](std::size_t index, int worker)
       {
-        const auto& sample = samples.at(k.cartesian);
+        const auto& k = k_points[index];
+        const auto& sample = spectra.at(k.cartesian);
+        auto& dos = dos_work[worker];
+        auto& idos = idos_work[worker];
         const int status = kpm_reconstruct_dos(_num_moments, sample.moments.data(),
             sample.center, sample.half_width, _num_energies, energies.data(), dos.data(), idos.data());
         if (status != 0)
           throw SolveFailedException(kpm_error(status));
-
-        const double width = std::acos(-1.0) * (sample.half_width / _num_moments);
-        smallest_width = std::min(smallest_width, width);
-        largest_width = std::max(largest_width, width);
         for (int i = 0; i < _num_energies; ++i)
         {
-          dos_sum[i] += k.weight * dos[i];
-          idos_sum[i] += k.weight * idos[i];
+          dos_partials[worker][i] += k.weight * dos[i];
+          idos_partials[worker][i] += k.weight * idos[i];
         }
+      });
+
+      std::vector<double> dos_sum(_num_energies), idos_sum(_num_energies);
+      for (int worker = 0; worker < workers; ++worker)
+        for (int i = 0; i < _num_energies; ++i)
+        {
+          dos_sum[i] += dos_partials[worker][i];
+          idos_sum[i] += idos_partials[worker][i];
+        }
+      double smallest_width = std::numeric_limits<double>::infinity();
+      double largest_width = 0.0;
+      const double width_factor = std::acos(-1.0) / _num_moments;
+      for (const auto& entry : samples)
+      {
+        const double width = width_factor * entry.second.half_width;
+        smallest_width = std::min(smallest_width, width);
+        largest_width = std::max(largest_width, width);
       }
+      const double reconstruction_seconds = elapsed_seconds(reconstruction_start);
+      Messages::info("KPM wall times (s): grid " + std::to_string(grid_seconds) +
+          ", assembly/export " + std::to_string(assembly_seconds) +
+          ", moments " + std::to_string(moment_seconds) +
+          ", DOS reconstruction " + std::to_string(reconstruction_seconds));
 
       const auto filename = get_output_directory() + "/kpm_dos.dat";
       std::ofstream output(filename);
@@ -586,7 +678,11 @@ Kpm::do_solve()
         throw SolveFailedException("Cannot finish writing '" + filename + "'.");
 
       if (_use_tetrahedra)
+      {
+        const auto start = KpmClock::now();
         write_tetrahedron_dos(k_points, tetrahedra, samples, energies, idos_sum);
+        Messages::info("KPM tetrahedron post-processing (s): " + std::to_string(elapsed_seconds(start)));
+      }
     }
     catch (const std::exception& error)
     {
@@ -630,31 +726,45 @@ Kpm::find_tetrahedron_gaps(const std::vector<KPoint>& points, const MomentCache&
       energies[i] = (1.0 - fraction) * lower + fraction * upper;
     }
 
-    std::vector<double> smallest_left_mass(grid_size, std::numeric_limits<double>::infinity());
-    std::vector<double> smallest_right_mass(smallest_left_mass);
-    std::vector<double> largest_bin_mass(grid_size - 1, 0.0);
-    std::vector<double> idos(grid_size);
-    for (const auto& point : points)
+    const int workers = worker_count(points.size());
+    struct GapScan
     {
-      const auto& sample = samples.at(point.cartesian);
+      std::vector<double> left, right, bin_mass, idos;
+    };
+    const std::vector<double> infinite(grid_size - 1, std::numeric_limits<double>::infinity());
+    std::vector<GapScan> scans(workers, {infinite, infinite,
+        std::vector<double>(grid_size - 1), std::vector<double>(grid_size)});
+    parallel_jobs(points.size(), workers, [&](std::size_t index, int worker)
+    {
+      const auto& sample = samples.at(points[index].cartesian);
+      auto& scan = scans[worker];
       const int status = kpm_sample_idos(pilot_moments, sample.moments.data(),
-          sample.center, sample.half_width, grid_size, energies.data(), idos.data());
+          sample.center, sample.half_width, grid_size, energies.data(), scan.idos.data());
       if (status != 0)
         throw SolveFailedException(kpm_error(status));
 
       for (int i = 0; i < grid_size - 1; ++i)
       {
-        smallest_left_mass[i] = std::min(smallest_left_mass[i], idos[i]);
-        smallest_right_mass[i] = std::min(smallest_right_mass[i], sample.moments.front() - idos[i + 1]);
-        largest_bin_mass[i] = std::max(largest_bin_mass[i], idos[i + 1] - idos[i]);
+        scan.left[i] = std::min(scan.left[i], scan.idos[i]);
+        scan.right[i] = std::min(scan.right[i], sample.moments.front() - scan.idos[i + 1]);
+        scan.bin_mass[i] = std::max(scan.bin_mass[i], scan.idos[i + 1] - scan.idos[i]);
       }
-    }
+    });
+
+    auto& combined = scans.front();
+    for (int worker = 1; worker < workers; ++worker)
+      for (int i = 0; i < grid_size - 1; ++i)
+      {
+        combined.left[i] = std::min(combined.left[i], scans[worker].left[i]);
+        combined.right[i] = std::min(combined.right[i], scans[worker].right[i]);
+        combined.bin_mass[i] = std::max(combined.bin_mass[i], scans[worker].bin_mass[i]);
+      }
 
     int start = 0;
     for (int i = 0; i < grid_size; ++i)
     {
-      if (i < grid_size - 1 && largest_bin_mass[i] <= mass_floor &&
-          smallest_left_mass[i] >= min_group_mass && smallest_right_mass[i] >= min_group_mass)
+      if (i < grid_size - 1 && combined.bin_mass[i] <= mass_floor &&
+          combined.left[i] >= min_group_mass && combined.right[i] >= min_group_mass)
         continue;
 
       if (i > start && energies[i] - energies[start] >= 2.0 * largest_width)
@@ -721,12 +831,16 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
     std::vector<double> quantiles;
     std::vector<double> masses;
   };
-  std::map<libMesh::Point, VertexSpectrum> spectra;
+  std::vector<VertexSpectrum> spectra(points.size());
+  std::map<libMesh::Point, std::size_t> point_indices;
+  for (std::size_t i = 0; i < points.size(); ++i)
+    point_indices.emplace(points[i].cartesian, i);
+
   const double unused_gap = 0.0;
-  for (const auto& point : points)
+  parallel_jobs(points.size(), worker_count(points.size()), [&](std::size_t i, int)
   {
-    const auto& sample = samples.at(point.cartesian);
-    auto& spectrum = spectra[point.cartesian];
+    const auto& sample = samples.at(points[i].cartesian);
+    auto& spectrum = spectra[i];
     spectrum.quantiles.resize(static_cast<std::size_t>(num_quantiles) * num_intervals);
     spectrum.masses.resize(num_intervals);
     const int status = kpm_spectral_quantiles(_num_moments, sample.moments.data(),
@@ -734,7 +848,7 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
         spectrum.quantiles.data(), spectrum.masses.data());
     if (status != 0)
       throw SolveFailedException(kpm_error(status));
-  }
+  });
 
   double volume = 0.0;
   for (const auto& tetrahedron : tetrahedra)
@@ -742,18 +856,27 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
   if (!(volume > 0.0) || !std::isfinite(volume))
     throw SolveFailedException("Invalid total volume of KPM k-space tetrahedra.");
 
-  std::vector<double> tetrahedron_idos(energies.size(), 0.0);
-  double below_range = 0.0;
-  double total_weight = 0.0;
-  for (const auto& tetrahedron : tetrahedra)
+  struct TetrahedronPartial
   {
+    std::vector<double> idos, tail;
+    double below_range = 0.0;
+    double total_weight = 0.0;
+  };
+  const int workers = worker_count(tetrahedra.size());
+  const std::vector<double> zeros(energies.size());
+  std::vector<TetrahedronPartial> partials(workers, {zeros, zeros});
+  const auto& indices = point_indices;
+  parallel_jobs(tetrahedra.size(), workers, [&](std::size_t index, int worker)
+  {
+    const auto& tetrahedron = tetrahedra[index];
+    auto& partial = partials[worker];
     std::array<const VertexSpectrum*, 4> vertices;
     for (std::size_t v = 0; v < vertices.size(); ++v)
     {
-      const auto it = spectra.find(tetrahedron.vertices[v]);
-      if (it == spectra.end())
+      const auto it = indices.find(tetrahedron.vertices[v]);
+      if (it == indices.end())
         throw SolveFailedException("A tetrahedron vertex is missing from the KPM quadrature.");
-      vertices[v] = &it->second;
+      vertices[v] = &spectra[it->second];
     }
 
     const double vertex_weight = 0.25 * (tetrahedron.volume / volume);
@@ -762,7 +885,7 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
       double mass = 0.0;
       for (const auto* vertex : vertices)
         mass += vertex_weight * vertex->masses[interval];
-      total_weight += mass;
+      partial.total_weight += mass;
       const double weight = mass / num_quantiles;
       const auto first = static_cast<std::size_t>(interval) * num_quantiles;
       for (int rank = 0; rank < num_quantiles; ++rank)
@@ -772,12 +895,46 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
             vertices[2]->quantiles[q], vertices[3]->quantiles[q]};
         std::sort(knots.begin(), knots.end());
         if (knots.back() <= energies.front())
-          below_range += weight;
-        else if (knots.front() <= energies.back())
-          kpm_add_tetrahedron_idos(knots.data(), weight,
-              _num_energies, energies.data(), tetrahedron_idos.data());
+        {
+          partial.below_range += weight;
+          continue;
+        }
+        if (knots.front() > energies.back())
+          continue;
+
+        // Evaluate only the changing part. Add constant tails with a
+        // single prefix sum after integrating all tetrahedra.
+        const auto begin = std::lower_bound(energies.begin(), energies.end(), knots.front());
+        const auto end = std::lower_bound(begin, energies.end(), knots.back());
+        const auto offset = begin - energies.begin();
+        if (begin != end)
+          kpm_add_tetrahedron_idos(knots.data(), weight, static_cast<int>(end - begin),
+              energies.data() + offset, partial.idos.data() + offset);
+        if (end != energies.end())
+          partial.tail[end - energies.begin()] += weight;
       }
     }
+  });
+
+  std::vector<double> tetrahedron_idos(energies.size());
+  std::vector<double> tails(energies.size());
+  double below_range = 0.0;
+  double total_weight = 0.0;
+  for (const auto& partial : partials)
+  {
+    below_range += partial.below_range;
+    total_weight += partial.total_weight;
+    for (std::size_t i = 0; i < energies.size(); ++i)
+    {
+      tetrahedron_idos[i] += partial.idos[i];
+      tails[i] += partial.tail[i];
+    }
+  }
+  double tail = 0.0;
+  for (std::size_t i = 0; i < energies.size(); ++i)
+  {
+    tail += tails[i];
+    tetrahedron_idos[i] += tail;
   }
 
   Messages::info("KPM tetrahedra integrated: " + std::to_string(tetrahedra.size()));
