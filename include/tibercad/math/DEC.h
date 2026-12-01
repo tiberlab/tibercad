@@ -201,6 +201,17 @@ class DEC
     const std::vector<libMesh::Point>& get_midpoints(void) const { return _midpoints; }
 
     /*!
+     * \brief Retrieve the logical simplicial subdivision of the element
+     *
+     * Each entry lists the local node indices of one sub-simplex (a single
+     * entry for a simplex element). Valid after init(). The Whitney 1-forms
+     * returned by reinit_forms() are smooth on each sub-simplex, but not
+     * across them, so integrals of 1-form reconstructions should be computed
+     * sub-simplex by sub-simplex.
+     */
+    const std::vector<std::vector<unsigned int>>& get_sub_simplices(void) const { return _sub_simplices; }
+
+    /*!
      * \brief Get the Hodge star, possibly including a metric factor
       * \param hodge The Hodge star matrix to be filled
       * \param metric The metric matrix to be used, if any
