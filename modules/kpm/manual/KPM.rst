@@ -19,9 +19,8 @@ interface. The provider can be an ``empirical_tb`` simulation or another
 module implementing that interface. KPM reads the lattice vectors and the
 effective periodic directions directly from the device's Atomistic
 structure, including periodic directions set implicitly for 1D and 2D
-meshes. It uses the mesh and quadrature weights from TiberCAD's
-k-space integration utility and requests a Hamiltonian at each distinct
-quadrature point. Run simulations that supply
+meshes. The DOS is integrated using the selected k-sampling method.
+KPM requests a Hamiltonian at each representative point. Run simulations that supply
 inputs such as strain or electrostatic potential before running KPM.
 
 The provider must supply a complete Hermitian matrix in an orthogonal
@@ -53,12 +52,17 @@ named ``bulk`` and a region named ``Quantum``. The simulation named
   {
     name = spectrum
     hamiltonian = tb_for_dos
-    atomistic_structure = bulk
     energy_window = (-2.0, 4.0)
-    number_of_elements = (8, 8, 8)
     num_energy_points = 1501
     num_moments = 2048
     num_random_vectors = 8
+
+    k-sampling
+    {
+      atomistic_structure = bulk
+      method = wedge
+      number_of_elements = (8, 8, 8)
+    }
   }
 
   Simulation
@@ -79,14 +83,33 @@ Options
 ``hamiltonian``
    Required name of the Hamiltonian provider simulation.
 
-``atomistic_structure``
-   Name of the Atomistic structure used for the k-grid. By default KPM
-   uses the structure attached to the Hamiltonian provider. If the
-   provider has no attached structure, KPM selects the device's sole
-   Atomistic structure. Specify its name when the device has several
-   structures and the provider has no attached structure.
-   With a continuum provider and no Atomistic structure, KPM uses the
-   standard continuum k-space setup and accepts a single grid density.
+``save_cache``
+   Controls writing ``kpm_cache.bin`` in the output directory.
+
+   * ``none`` (default) does not write a cache.
+   * ``overwrite`` writes a cache for the k-points used in the current run.
+   * ``append`` creates the cache if it is missing. Otherwise it loads
+     the existing output cache and adds only new k-point and projection
+     entries after checking compatibility. An incompatible cache is
+     left intact and the log explains why append was skipped.
+
+``load_cache_from``
+   String, default empty. Path to an additional input cache. Matching
+   k-points reuse their moments. When both an append target and an
+   additional input cache have a point, the append target takes precedence.
+
+KPM compares metadata for the Hamiltonian provider, structure, spectral
+bounds and probe settings, moment and probe counts, and backend. It
+assembles the Hamiltonian at one randomly selected k-point per input
+cache and verifies its dimension and matrix fingerprint. Output energy
+settings and k-grids can change independently. Older caches remain
+readable with matching settings. For older files a shared k-point helps
+recover the original validation coordinates.
+
+
+DOS and the unprojected spectral function share moments at matching
+k-points. Unfolded projections use their own moment sets. KPM writes
+whichever output needs the fewest outstanding moment sets first.
 
 ``energy_window``
    Pair of lower and upper limits of the output grid, in eV, given as
@@ -153,29 +176,101 @@ Options
    Random seed, a positive integer.
    Default ``12345``.
 
-``number_of_elements``
-   Three positive integers giving the number of equal segments along
-   the reciprocal-coordinate extents of the irreducible wedge. Default
-   ``(4, 4, 4)``. For an Atomistic structure the entries follow the
-   order of the cell vectors, with nonperiodic directions ignored.
-   For continuum models, 1D and 2D calculations use the last one and
-   two entries, respectively.
+K-space sampling
+----------------
 
-   Sampling retains the wedge boundary. For non-box wedges, points on
-   the grid that are inside the wedge and samples on its boundary are
-   triangulated together. ``(1, 1, 1)`` uses the original wedge
-   vertices. The number of sampled points therefore depends on the
-   wedge shape. Isolated structures use only Gamma. Periodic calculations
-   require a wedge supported by TiberCAD and the corresponding symmetry
-   of the Hamiltonian spectrum.
+Use the ``k-sampling`` block inside ``Module kpm``. Existing module-level
+sampling options and ``Dispersion`` blocks are still accepted. Values
+in the nested block take precedence.
+
+``method``
+   ``wedge`` (default) or ``gmp``. Wedge sampling uses TiberCAD's
+   k-space integration over the irreducible wedge. GMP generates a
+   periodic generalized Monkhorst–Pack grid for the Jackson DOS of a
+   fully periodic 3D Atomistic structure.
+
+``atomistic_structure``
+   Name of the structure used for the sampling cell. KPM defaults to the
+   provider's structure, or the sole Atomistic structure in the device
+   when the provider has none. With no Atomistic structure, the wedge
+   method uses the continuum k-space setup.
+
+``number_of_elements``
+   Three positive integers for ``method = wedge``. Default ``(4, 4, 4)``.
+   They divide the reciprocal-coordinate extents of the wedge along
+   each axis. Nonperiodic axes of an Atomistic structure are ignored.
+   Continuum calculations use the last one or two entries in 1D and
+   2D. Isolated structures use Gamma. The wedge mesh retains boundary
+   samples, and ``(1, 1, 1)`` uses the original wedge vertices.
+
+``write_k_mesh``
+   Boolean, default ``false``. Writes ``kpm_k_mesh.msh`` in the KPM
+   output directory with Cartesian reciprocal coordinates (nm\ :sup:`-1`).
+   The wedge method exports the mesh. GMP exports the full periodic
+   point set with the integration weight on each representative.
+   Export also works when ``dos`` is omitted from ``plot``.
+
+``tetrahedron``
+   Boolean. Set to ``true`` to add the tetrahedron DOS with either
+   ``method = wedge`` or ``method = gmp`` in 3D.
+
+Generalized Monkhorst–Pack grids
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For example, for a nonmagnetic bulk crystal with the same spatial
+symmetry in its Hamiltonian and Atomistic structure ::
+
+  k-sampling
+  {
+    method = gmp
+    min_distance = 15.0
+    min_total_kpoints = 64
+    shift = gamma
+    symmetry = crystal_and_time_reversal
+    tetrahedron = true
+    write_k_mesh = true
+  }
+
+The example distance is a starting point for a convergence study.
+GMP follows Wang et al. [KPMWang]_ and selects a grid locally. It
+minimizes the number of symmetry representatives, subject to the
+minimum point count and periodic distance.
+
+``min_distance``
+   Nonnegative lower bound on the shortest vector of the corresponding
+   real-space sampling superlattice, in angstroms. Default ``0``.
+
+``min_total_kpoints``
+   Positive lower bound on the number of points in the full periodic
+   grid, before symmetry reduction. Default ``1``. Specify at least one
+   of this option and ``min_distance``.
+
+``shift``
+   ``gamma`` (default) includes Gamma. ``auto`` also considers
+   symmetry-preserving half-grid shifts.
+
+``symmetry``
+   ``none`` (default) uses all grid points. ``time_reversal`` identifies
+   opposite k-points. ``crystal`` finds spatial symmetries of the
+   decorated periodic atomic structure, respecting species, site type,
+   label and region. ``crystal_and_time_reversal`` enables both.
+   Select only symmetries of the Hamiltonian, including applied fields
+   and other inputs to the Hamiltonian.
+
+``symmetry_tolerance``
+   Positive Cartesian distance tolerance for detecting structural
+   symmetries, in angstroms. Default ``1e-5``.
+
 
 Experimental tetrahedron DOS
 ----------------------------
 
-Set ``tetrahedron = true`` to
-integrate the full KPM spectrum on a tetrahedral mesh of the 3D
-irreducible k-space wedge. The tetrahedron DOS and Jackson DOS use
-the same Hamiltonians and moments.
+Set ``tetrahedron = true`` to integrate the full KPM spectrum on a
+3D tetrahedral mesh. The wedge method uses its existing irreducible
+mesh. GMP splits each periodic grid cell into six tetrahedra along its
+shortest body diagonal. The full reciprocal cell is integrated using
+the spectrum of the symmetry representative at each vertex. Both DOS
+columns use the same Hamiltonians and moments.
 
 KPM reconstructs the integrated DOS at each vertex and samples its
 inverse at equal spectral-weight intervals. The energies at the same
@@ -185,14 +280,15 @@ contribution to each energy bin. This accounts for dispersion inside
 the tetrahedron and preserves the total number of states.
 
 ``energy_window`` sets the output limits. KPM searches the full
-spectrum for intervals where the IDOS is nearly constant at every
-vertex. It verifies each candidate with the full Jackson expansion
-and interpolates the spectral groups on either side independently.
-Each group's integrated weight comes from the original IDOS. A gap
-too narrow to resolve in the pilot spectrum can be missed. If the gap
-is known, ``tetrahedron_gap_energy`` can supply a single candidate in
-eV in place of the automatic search. It still has to pass the
-full-moment check.
+spectrum at a resolution based on ``num_moments``. It uses all moments
+to locate and verify intervals where the IDOS is nearly constant at
+every vertex. The spectral groups on either side are interpolated
+independently, with quantiles outside the verified interval and weights
+from the original IDOS. Increase ``num_moments`` if Jackson broadening
+still covers a narrow gap. Increase ``num_energy_points`` if the gap
+is smaller than an output bin. If the gap is known,
+``tetrahedron_gap_energy`` can supply a single candidate in eV in place
+of the automatic search. It still has to pass the full-moment check.
 
 The former ``tetrahedron_window`` option enables tetrahedron
 integration for compatibility. Use ``tetrahedron = true`` in new
@@ -206,8 +302,8 @@ convergence in this parameter when resolving features with small
 spectral weight.
 
 With tetrahedron integration, the header of ``kpm_dos.dat`` reports the
-number of integrated tetrahedra, the split energies and the total
-spectral weight before the energy window is applied.
+number of integrated tetrahedra, the split energies, the verified gap
+intervals and the total spectral weight before applying the energy window.
 
 Matching by spectral rank approximates how bands evolve between grid
 points. Grid convergence is particularly important at curved band
@@ -246,14 +342,16 @@ Spectral function
 -----------------
 
 Select ``plot = (spectral_function)`` and add a ``Dispersion`` block
-inside ``Module kpm``. The block uses the same named k-path and node
-options as the Hamiltonian provider's dispersion. For example, for a
-cubic crystal use ::
+inside ``k-sampling``. The block uses the same named k-path and node
+options as the Hamiltonian provider's dispersion. For example ::
 
-  Dispersion
+  k-sampling
   {
-    k-path = G-X-L-G
-    number_of_nodes = 100
+    Dispersion
+    {
+      k-path = G-X-L-G
+      number_of_nodes = 100
+    }
   }
 
 By default, :math:`A(\mathbf{k},E)` is the trace of the Jackson-broadened
@@ -325,6 +423,9 @@ Colored trace probes follow the grouped-probing idea in [KPMWang]_.
    *Gradient-based stochastic estimation of the density matrix*,
    J. Chem. Phys. 148, 094107 (2018).
    https://doi.org/10.1063/1.5017741
+
+.. [KPMWang] Y. Wang et al., Computational Materials Science **187**, 110100 (2021).
+   https://doi.org/10.1016/j.commatsci.2020.110100
 
 .. [KPMWeisse] A. Weiße, G. Wellein, A. Alvermann and H. Fehske,
    *The kernel polynomial method*, Rev. Mod. Phys. 78, 275–306 (2006).

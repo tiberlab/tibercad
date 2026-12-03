@@ -50,11 +50,12 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   ! Keep the probe lane contiguous for SIMD and cap the number of work vectors.
   integer, parameter :: max_block_width = 8, min_tile_rows = 512, max_tiles = 128
   integer, parameter :: min_entries_per_tile = 4096
+  integer(c_int64_t), parameter :: cpu_workspace_bytes = 256_c_int64_t * 1024 * 1024
   complex(c_double_complex), parameter :: phases(0:3) = [ &
       (1.0_c_double, 0.0_c_double), (0.0_c_double, 1.0_c_double), &
       (-1.0_c_double, 0.0_c_double), (0.0_c_double, -1.0_c_double)]
   integer :: i, j, entry, probe, alloc_status, read_begin, read_end, write_entry
-  integer :: thread_limit, probe_workers, row_workers, block_width, tile_rows, num_tiles, work_tiles
+  integer :: thread_limit, probe_workers, row_workers, block_width, tile_rows, num_tiles, work_tiles, workspace_lanes
   integer(c_int), allocatable, target :: mirror_rows(:), mirror_columns(:), mirror_entries(:)
   logical :: has_lower, has_upper, triangular
   real(c_double) :: lower, upper, span, padding, magnitude
@@ -205,6 +206,7 @@ contains
       status = kpm_cuda_moments(n, write_entry - 1, row_ptr, column, values, diagonal, &
           gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, num_moments, num_probes, seed, &
           moments, error, error_size, groups, group, phase, trace_weight, color_period, color, block_size)
+      if (allocated(mirror_rows)) deallocate(mirror_rows, mirror_columns, mirror_entries)
       if (status == 0) then
         if (.not. all(ieee_is_finite(moments))) status = 3
       end if
@@ -216,7 +218,9 @@ contains
 
     thread_limit = 1
 !$ thread_limit = omp_get_max_threads()
-    probe_workers = min(thread_limit, num_probes)
+    ! Reuse a bounded set of recurrence vectors even for many probes or threads.
+    workspace_lanes = int(max(1_c_int64_t, cpu_workspace_bytes / (48_c_int64_t * n)))
+    probe_workers = min(thread_limit, num_probes, workspace_lanes)
     tile_rows = max(min_tile_rows, 1 + (n - 1) / max_tiles)
     num_tiles = 1 + (n - 1) / tile_rows
     work_tiles = min(num_tiles, max(n, write_entry - 1) / min_entries_per_tile)
@@ -243,7 +247,7 @@ contains
 
     ! Use blocks only when there are multiple probes to reuse each CSR pass
     ! and the row decomposition can employ as many workers as independent SpMV.
-    if (num_probes > 1 .and. work_tiles > 1 .and. row_workers >= probe_workers) then
+    if (num_probes > 1 .and. workspace_lanes > 1 .and. work_tiles > 1 .and. row_workers >= probe_workers) then
       call compute_blocks(alloc_status)
       if (allocated(mirror_rows)) deallocate(mirror_rows)
       if (allocated(mirror_columns)) deallocate(mirror_columns)
@@ -490,7 +494,7 @@ contains
       call index_mirror(allocation_status)
       if (allocation_status /= 0) return
     end if
-    num_blocks = 1 + (num_probes - 1) / max_block_width
+    num_blocks = 1 + (num_probes - 1) / min(max_block_width, workspace_lanes)
     probes_per_block = num_probes / num_blocks
     extra_probes = mod(num_probes, num_blocks)
     block_width = 1 + (num_probes - 1) / num_blocks
@@ -920,7 +924,7 @@ end function kpm_sample_idos
 
 
 function kpm_spectral_quantiles(num_moments, moments, center, half_width, num_quantiles, &
-    num_gaps, gap_energies, quantiles, masses) result(status) bind(C)
+    num_gaps, gap_lower, gap_upper, quantiles, masses) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_int, c_double
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
@@ -928,14 +932,15 @@ function kpm_spectral_quantiles(num_moments, moments, center, half_width, num_qu
   integer(c_int) :: status
   integer(c_int), value :: num_moments, num_quantiles, num_gaps
   real(c_double), value :: center, half_width
-  real(c_double), intent(in) :: moments(0:num_moments - 1), gap_energies(num_gaps)
+  real(c_double), intent(in) :: moments(0:num_moments - 1), gap_lower(num_gaps), gap_upper(num_gaps)
   real(c_double), intent(out) :: quantiles(num_quantiles, num_gaps + 1), masses(num_gaps + 1)
 
   real(c_double), parameter :: pi = acos(-1.0_c_double)
   integer, external :: kpm_idos_grid_half_size
   real(c_double), external :: kpm_interpolate_idos
   real(c_double), allocatable :: idos(:)
-  real(c_double) :: step, fraction, target, lower_mass, upper_mass, angle
+  real(c_double) :: step, fraction, target, lower_mass, upper_mass, angle, split
+  real(c_double) :: first_energy, last_energy, first_mass, last_mass
   integer :: half, j, q, interval, alloc_status
 
   status = 2
@@ -951,14 +956,26 @@ function kpm_spectral_quantiles(num_moments, moments, center, half_width, num_qu
   j = 1
   lower_mass = 0.0_c_double
   do interval = 1, num_gaps + 1
+    ! Assign weight at the gap midpoint, but sample only outside resolved gaps.
+    first_energy = center - half_width
+    last_energy = center + half_width
+    first_mass = 0.0_c_double
+    last_mass = moments(0)
     upper_mass = moments(0)
+    if (interval > 1) then
+      first_energy = gap_upper(interval - 1)
+      first_mass = kpm_interpolate_idos(half, idos, center, half_width, first_energy)
+    end if
     if (interval <= num_gaps) then
-      upper_mass = kpm_interpolate_idos(half, idos, center, half_width, gap_energies(interval))
+      last_energy = gap_lower(interval)
+      last_mass = kpm_interpolate_idos(half, idos, center, half_width, last_energy)
+      split = 0.5_c_double * last_energy + 0.5_c_double * gap_upper(interval)
+      upper_mass = kpm_interpolate_idos(half, idos, center, half_width, split)
     end if
     masses(interval) = upper_mass - lower_mass
-    if (masses(interval) <= 0.0_c_double) return
+    if (masses(interval) <= 0.0_c_double .or. last_mass <= first_mass) return
     do q = 1, num_quantiles
-      target = lower_mass + masses(interval) * ((q - 0.5_c_double) / num_quantiles)
+      target = first_mass + (last_mass - first_mass) * ((q - 0.5_c_double) / num_quantiles)
       do while (j < half)
         if (idos(j) >= target) exit
         j = j + 1
@@ -966,7 +983,7 @@ function kpm_spectral_quantiles(num_moments, moments, center, half_width, num_qu
       fraction = 0.0_c_double
       if (idos(j) > idos(j - 1)) fraction = (target - idos(j - 1)) / (idos(j) - idos(j - 1))
       angle = (half - j + 1 - fraction) * step
-      quantiles(q, interval) = center + half_width * cos(angle)
+      quantiles(q, interval) = max(first_energy, min(last_energy, center + half_width * cos(angle)))
     end do
     lower_mass = upper_mass
   end do

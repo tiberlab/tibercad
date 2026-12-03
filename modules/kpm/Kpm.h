@@ -3,16 +3,20 @@
 #ifndef TC_KPM_H
 #define TC_KPM_H
 
+#include "GmpKGrid.h"
+#include "KpmMomentFile.h"
 #include "tibercad/module/SimulationInterface.h"
 
 #include "libmesh/point.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
+class AtomisticStructure;
 class EigenvalueProblem;
 
 class TC_DLLOCAL Kpm : public SimulationInterface
@@ -41,12 +45,19 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       std::vector<double> moments;
     };
 
-    using MomentCache = std::map<libMesh::Point, SpectrumMoments>;
+    using MomentCache = std::map<libMesh::Point, const SpectrumMoments*>;
 
     struct Tetrahedron
     {
       std::array<libMesh::Point, 4> vertices;
       double volume;
+      std::size_t multiplicity = 1;
+    };
+
+    struct GapInterval
+    {
+      double lower;
+      double upper;
     };
 
     struct KPathPoint
@@ -58,6 +69,10 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       double cells;
     };
 
+    const AtomisticStructure* kspace_structure();
+    const ModelOptions& sampling_options() const;
+    const ModelOptions& dispersion_options() const;
+    std::vector<KPoint> build_gmp_grid(std::vector<Tetrahedron>& tetrahedra);
     ModelOptions kspace_options(ModelOptions options, std::array<unsigned int, 3>& periodic_axes,
         bool& atomistic);
     std::vector<KPathPoint> build_k_path();
@@ -67,24 +82,32 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     void write_spectral_function(const std::vector<KPathPoint>& path, const MomentCache& samples,
         const std::vector<double>& energies);
     std::vector<KPoint> build_k_grid(std::vector<Tetrahedron>& tetrahedra);
-    std::vector<double> find_tetrahedron_gaps(const std::vector<KPoint>& points,
+    std::vector<GapInterval> find_tetrahedron_gaps(const std::vector<KPoint>& points,
         const MomentCache& samples) const;
     void write_tetrahedron_dos(const std::vector<KPoint>& points,
         const std::vector<Tetrahedron>& tetrahedra, const MomentCache& samples,
         const std::vector<double>& energies, const std::vector<double>& reference_idos);
-    void compute_moments(const libMesh::Point& k, const libMesh::Point& folded, double cells,
-        std::int64_t& seed, MomentCache& samples, double& moment_seconds);
+    std::string compute_moments(const libMesh::Point& k, const libMesh::Point& folded, double cells,
+        std::int64_t seed, SpectrumMoments& sample, kpm::MomentFileRecord& record,
+        double& moment_seconds, const kpm::MomentFileRecord* validate = nullptr);
 
     EigenvalueProblem* _hamiltonian = nullptr;
     std::string _atomistic_name;
+    std::string _load_cache_from;
     std::array<unsigned int, 3> _number_of_elements{};
     int _num_moments = 1024;
     int _num_probes = 8;
     int _num_energies = 1001;
     int _seed = 12345;
     int _lanczos_steps = 0;
+    enum class CacheSaveMode { none, overwrite, append };
+    CacheSaveMode _save_cache = CacheSaveMode::none;
+    bool _spectral_first = false;
     bool _plot_dos = false;
     bool _plot_spectral_function = false;
+    kpm::GmpOptions _gmp_options;
+    bool _gmp_sampling = false;
+    bool _write_k_mesh = false;
     bool _use_gpu = false;
     bool _use_bsr = false;
     bool _colored_probes = false;

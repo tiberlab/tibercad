@@ -382,6 +382,21 @@ namespace
     }
   }
 
+  void normalize_products(double* moments, int num_moments, int num_probes, double trace_weight)
+  {
+    // Chebyshev product identities give two moments for each new recurrence vector.
+    const double first = moments[1];
+    moments[0] = trace_weight;
+    moments[1] = first / num_probes;
+    const auto moment_count = static_cast<std::size_t>(num_moments);
+    for (std::size_t order = 2; order < moment_count; order += 2)
+    {
+      moments[order] = 2.0 * (moments[order] / num_probes) - trace_weight;
+      if (order + 1 < moment_count)
+        moments[order + 1] = (2.0 * moments[order + 1] - first) / num_probes;
+    }
+  }
+
   int probe_lanes(int probes)
   {
     if (probes > 4)
@@ -399,7 +414,7 @@ namespace
   {
     const Stream stream;
     const auto queue = stream.get();
-    const auto bsr = pack_blocks(n, block_size, nnz, rows, columns, values, diagonal,
+    auto bsr = pack_blocks(n, block_size, nnz, rows, columns, values, diagonal,
         mirror_rows, mirror_columns, mirror_entries);
     const bool use_blocks = !bsr.rows.empty();
     const auto row_count = use_blocks ? bsr.rows.size() : static_cast<std::size_t>(n) + 1;
@@ -423,7 +438,12 @@ namespace
     const SparseMatrix matrix{d_rows.get(), d_columns.get(), d_values.get(), d_diagonal.get(),
       d_mirror_rows.get(), d_mirror_columns.get(), d_mirror_entries.get(), use_blocks ? block_size : 1};
 
-    const auto max_lanes = static_cast<std::size_t>(probe_lanes(std::min(num_probes, max_probe_lanes)));
+    if (use_blocks)
+    {
+      check_cuda(cudaStreamSynchronize(queue), "finish sparse matrix upload");
+      bsr = {};
+    }
+
     const std::size_t projected_rows = groups > 0 ? n : 0;
     const DeviceArray<int> d_group(projected_rows);
     const DeviceArray<cuDoubleComplex> d_phase(projected_rows);
@@ -434,6 +454,16 @@ namespace
     d_color.upload(color, colored_rows, queue);
     const int random_size = groups > 0 ? groups : n;
     const int chunks = 1 + (random_size - 1) / rows_per_seed;
+    std::size_t free_device_bytes, total_device_bytes;
+    check_cuda(cudaMemGetInfo(&free_device_bytes, &total_device_bytes), "query device memory");
+    const auto lane_bytes = 2 * static_cast<std::size_t>(n) * sizeof(cuDoubleComplex) +
+        static_cast<std::size_t>(chunks) * sizeof(std::uint64_t) +
+        static_cast<std::size_t>(num_moments) * sizeof(double) + steps_per_reduction * max_blocks * sizeof(double2);
+    int batch_limit = max_probe_lanes;
+    while (batch_limit > 1 &&
+        static_cast<std::size_t>(probe_lanes(std::min(num_probes, batch_limit))) > free_device_bytes / lane_bytes)
+      batch_limit /= 2;
+    const auto max_lanes = static_cast<std::size_t>(probe_lanes(std::min(num_probes, batch_limit)));
     std::vector<std::uint64_t> seeds(chunks * max_lanes);
     const DeviceArray<std::uint64_t> d_seeds(seeds.size());
     const DeviceArray<cuDoubleComplex> current(n * max_lanes), previous(n * max_lanes);
@@ -446,7 +476,7 @@ namespace
     auto cycle_seed = state;
     for (int first_probe = 0; first_probe < num_probes; )
     {
-      const int probes = std::min(max_probe_lanes, num_probes - first_probe);
+      const int probes = std::min(batch_limit, num_probes - first_probe);
       const int lanes = probe_lanes(probes);
       // Save chunk starts in CPU probe order so seeds match across backends and k-points.
       for (int lane = 0; lane < probes; ++lane)
@@ -509,18 +539,7 @@ namespace
     check_cuda(cudaMemcpyAsync(moments, products.get(), moment_bytes, cudaMemcpyDeviceToHost, queue),
         "copy moment sums to host");
     check_cuda(cudaStreamSynchronize(queue), "finish moment expansion");
-
-    // Chebyshev product identities give two moments for each new recurrence vector.
-    const double first = moments[1];
-    moments[0] = trace_weight;
-    moments[1] = first / num_probes;
-    const auto moment_count = static_cast<std::size_t>(num_moments);
-    for (std::size_t order = 2; order < moment_count; order += 2)
-    {
-      moments[order] = 2.0 * (moments[order] / num_probes) - trace_weight;
-      if (order + 1 < moment_count)
-        moments[order + 1] = (2.0 * moments[order + 1] - first) / num_probes;
-    }
+    normalize_products(moments, num_moments, num_probes, trace_weight);
     std::memcpy(seed, &state, sizeof(state));
   }
 }
