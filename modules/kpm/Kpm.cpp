@@ -40,6 +40,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <set>
 #include <stdexcept>
@@ -298,8 +299,10 @@ namespace
   }
 
   constexpr double moment_key_scale = 1e10;
+  constexpr double unfolding_coordinate_tolerance = 1e-10;
 
-  kpm::MomentKey moment_key(const libMesh::Point& point, const libMesh::Point& folded, double cells)
+  kpm::MomentKey moment_key(const libMesh::Point& point, const libMesh::Point& folded,
+      double cells, bool time_reversed)
   {
     // All coordinates are Cartesian in nm^-1. Round only to remove grid/path roundoff.
     kpm::MomentKey key{};
@@ -308,7 +311,8 @@ namespace
       key[axis] = std::llround(moment_key_scale * point(axis));
       key[axis + 3] = std::llround(moment_key_scale * folded(axis));
     }
-    key[6] = std::llround(cells);
+    // Keep distinct cache entries and probe streams for opposite projector phases.
+    key[6] = std::llround(time_reversed ? -cells : cells);
     return key;
   }
 
@@ -434,6 +438,252 @@ namespace
       if (!duplicate[i])
         result.push_back(vectors[i]);
     return result;
+  }
+
+  // If q is the smallest positive integer with q * displacement integral,
+  // write q * displacement = p * u where u is a primitive integer vector.
+  // On a segment with n intervals, the first repeating node is q*n/gcd(p,n)
+  // intervals away. Thus q > n cannot give a repeat within the segment.
+  std::int64_t unfolding_period_numerator(const libMesh::Point& displacement, int max_intervals)
+  {
+    for (std::int64_t denominator = 1; denominator <= max_intervals; ++denominator)
+    {
+      std::int64_t numerator = 0;
+      bool commensurate = true;
+      for (unsigned int axis = 0; axis < 3; ++axis)
+      {
+        const double scaled = displacement(axis) * denominator;
+        const double rounded = std::round(scaled);
+        if (!std::isfinite(rounded) || std::abs(rounded) >= std::numeric_limits<std::int64_t>::max() ||
+            std::abs(scaled - rounded) > 1e-8 * denominator)
+        {
+          commensurate = false;
+          break;
+        }
+        numerator = std::gcd(numerator, static_cast<std::int64_t>(rounded));
+      }
+      if (commensurate)
+        return numerator;
+    }
+    return 0;
+  }
+
+  struct UnfoldingCoverage
+  {
+    std::vector<libMesh::Point> endpoints;
+    std::int64_t intervals = 1;
+  };
+
+  // Continued fractions recover a uniform-grid denominator without a linear
+  // scan up to the number of requested nodes.
+  std::int64_t unfolding_endpoint_denominator(double parameter, double tolerance)
+  {
+    const std::int64_t limit = std::numeric_limits<int>::max() - 1;
+    std::int64_t previous_numerator = 0, numerator = 1;
+    std::int64_t previous_denominator = 1, denominator = 0;
+    double remainder = parameter;
+    for (unsigned int step = 0; step < 64; ++step)
+    {
+      const double integer = std::floor(remainder);
+      if (!std::isfinite(integer) || integer > limit ||
+          (denominator > 0 && integer > (limit - previous_denominator) / denominator))
+        return 0;
+      const auto coefficient = static_cast<std::int64_t>(integer);
+      const auto next_numerator = coefficient * numerator + previous_numerator;
+      const auto next_denominator = coefficient * denominator + previous_denominator;
+      if (std::abs(parameter - static_cast<double>(next_numerator) / next_denominator) <= tolerance)
+        return next_denominator;
+      previous_numerator = numerator;
+      numerator = next_numerator;
+      previous_denominator = denominator;
+      denominator = next_denominator;
+      const double fraction = remainder - integer;
+      if (!(fraction > 0.0))
+        return 0;
+      remainder = 1.0 / fraction;
+    }
+    return 0;
+  }
+
+  UnfoldingCoverage unfolding_segment_coverage(Kspace& space, const libMesh::Point& first,
+      const libMesh::Point& last, const std::vector<libMesh::Point>& translations)
+  {
+    const libMesh::Point direction = last - first;
+    auto fractional_direction = direction;
+    space.inverse_transform(fractional_direction);
+    struct Image
+    {
+      libMesh::Point translation;
+      double slope, intercept;
+      double begin = -std::numeric_limits<double>::infinity();
+    };
+
+    // |first+t*direction-G|^2 has a common quadratic term for all G.
+    // The lower envelope of the remaining lines gives every change of
+    // reciprocal image, including BZ boundary crossings, in O(N log N).
+    std::vector<Image> images;
+    images.reserve(translations.size());
+    for (const auto& g : translations)
+    {
+      const libMesh::Point offset = first - g;
+      images.push_back({g, 2.0 * (offset * direction), offset * offset});
+    }
+    std::sort(images.begin(), images.end(), [](const auto& a, const auto& b)
+    {
+      if (a.slope != b.slope)
+        return a.slope > b.slope;
+      return a.intercept < b.intercept;
+    });
+
+    std::vector<Image> envelope;
+    for (auto image : images)
+    {
+      bool discard = false;
+      while (!envelope.empty())
+      {
+        const auto& previous = envelope.back();
+        const double slope_tolerance = 64.0 * std::numeric_limits<double>::epsilon() *
+            std::max({1.0, std::abs(image.slope), std::abs(previous.slope)});
+        if (std::abs(previous.slope - image.slope) <= slope_tolerance)
+        {
+          if (image.intercept >= previous.intercept)
+          {
+            discard = true;
+            break;
+          }
+          envelope.pop_back();
+          continue;
+        }
+        image.begin = (image.intercept - previous.intercept) / (previous.slope - image.slope);
+        if (image.begin > previous.begin)
+          break;
+        envelope.pop_back();
+      }
+      if (discard)
+        continue;
+      if (envelope.empty())
+        image.begin = -std::numeric_limits<double>::infinity();
+      envelope.push_back(image);
+    }
+
+    std::vector<double> parameters{0.0, 1.0};
+    for (std::size_t i = 0; i < envelope.size(); ++i)
+    {
+      const auto& image = envelope[i];
+      const double lower = std::max(0.0, image.begin);
+      const double upper = i + 1 == envelope.size() ? 1.0 : std::min(1.0, envelope[i + 1].begin);
+      if (lower > upper)
+        continue;
+      parameters.push_back(lower);
+      parameters.push_back(upper);
+
+      // Include a change of time-reversal representative between BZ
+      // crossings. On a radial segment this is the passage through Gamma.
+      libMesh::Point offset = first - image.translation;
+      space.inverse_transform(offset);
+      for (unsigned int axis = 3 - space.dimension(); axis < 3; ++axis)
+      {
+        const double component = fractional_direction(axis);
+        if (std::abs(offset(axis)) <= unfolding_coordinate_tolerance &&
+            std::abs(component) <= unfolding_coordinate_tolerance)
+          continue;
+        if (std::abs(component) > unfolding_coordinate_tolerance)
+        {
+          const double crossing = -offset(axis) / component;
+          if (crossing >= lower && crossing <= upper)
+            parameters.push_back(crossing);
+        }
+        break;
+      }
+    }
+
+    const double parameter_tolerance = unfolding_coordinate_tolerance /
+        std::max(1.0, fractional_direction.norm());
+    const auto equivalent = [&](libMesh::Point difference)
+    {
+      for (unsigned int axis = 3 - space.dimension(); axis < 3; ++axis)
+        difference(axis) -= std::round(difference(axis));
+      return difference.absolute_fuzzy_equals(libMesh::Point(), unfolding_coordinate_tolerance);
+    };
+
+    UnfoldingCoverage coverage;
+    for (const auto parameter : parameters)
+    {
+      libMesh::Point endpoint = first + direction * parameter;
+      space.inverse_transform(endpoint);
+      if (std::any_of(coverage.endpoints.begin(), coverage.endpoints.end(), [&](const auto& point)
+          { return equivalent(endpoint - point) || equivalent(endpoint + point); }))
+        continue;
+
+      const auto denominator = unfolding_endpoint_denominator(parameter, parameter_tolerance);
+      const auto factor = denominator > 0 ? denominator / std::gcd(coverage.intervals, denominator) : 0;
+      if (factor == 0 || coverage.intervals > (std::numeric_limits<int>::max() - 1) / factor)
+        throw SolveFailedException("KPM cannot include all folded segment endpoints in a supported uniform k-grid.");
+      coverage.intervals *= factor;
+      coverage.endpoints.push_back(endpoint);
+    }
+    return coverage;
+  }
+
+  // Order proposals by family, then by change from the requested resolution.
+  // Each trial is checked for folded endpoint coverage before cost and reuse.
+  using UnfoldingNodeChoices = std::set<std::tuple<bool, int, int>>;
+
+  UnfoldingNodeChoices unfolding_node_candidates(const libMesh::Point& displacement, int requested,
+      std::int64_t coverage_intervals)
+  {
+    const std::int64_t target = requested - 1;
+    auto upper = std::min<std::int64_t>(2 * target, std::numeric_limits<int>::max() - 1);
+    auto numerator = unfolding_period_numerator(displacement, static_cast<int>(upper));
+    numerator = std::max<std::int64_t>(1, numerator);
+    const auto factor = coverage_intervals / std::gcd(numerator, coverage_intervals);
+    if (numerator > (std::numeric_limits<int>::max() - 1) / factor)
+      throw SolveFailedException("KPM folded endpoint coverage exceeds the supported uniform k-grid size.");
+    numerator *= factor;
+    upper = std::max(upper, numerator);
+    std::map<int, bool> fallback_by_nodes;
+    const auto add = [&](std::int64_t intervals, bool fallback)
+    {
+      if (intervals < (target + 1) / 2 || intervals > upper || (fallback && intervals == target))
+        return;
+      const int count = static_cast<int>(intervals + 1);
+      const auto inserted = fallback_by_nodes.emplace(count, fallback);
+      if (!fallback)
+        inserted.first->second = false;
+    };
+
+    // The base interval count aligns both the reciprocal period and the
+    // folded branch endpoints. Bisection preserves all those endpoints.
+    for (std::int64_t n = 1; n <= upper; n *= 2)
+      add(n, true);
+    for (auto n = numerator; n > 0 && n <= upper; n *= 2)
+      add(n, false);
+
+    // Coarse divisors and nearby aligned multiples also support odd repeat
+    // counts and segments that span only part of a reciprocal period.
+    const auto add_divisor = [&](std::int64_t divisor)
+    {
+      if (divisor > upper)
+        return;
+      add(divisor, false);
+      const auto lower = (target - 1) / divisor * divisor;
+      const auto higher = (target / divisor + 1) * divisor;
+      add(lower, true);
+      add(higher, true);
+    };
+    for (std::int64_t divisor = 1; divisor <= upper && divisor <= numerator / divisor; ++divisor)
+      if (numerator % divisor == 0)
+      {
+        add_divisor(divisor);
+        add_divisor(numerator / divisor);
+      }
+    add(target - 1, true);
+    add(target + 1, true);
+
+    UnfoldingNodeChoices choices;
+    for (const auto& [count, fallback] : fallback_by_nodes)
+      choices.emplace(fallback, std::abs(count - requested), count);
+    return choices;
   }
 
   const char* kpm_error(int status)
@@ -986,6 +1236,7 @@ Kpm::build_k_path()
   auto& comm = _hamiltonian->get_communicator();
   libMesh::Parallel::Communicator serial_comm;
   comm.split(comm.rank(), 0, serial_comm);
+  constexpr std::size_t path_stride = 10;
   std::vector<double> coordinates;
   std::string failure;
   double cells = 0.0;
@@ -1030,6 +1281,8 @@ Kpm::build_k_path()
 
         auto options = dispersion;
         options.delete_option("unfold_to");
+        if (!options.find_option("k-path"))
+          options.set_option("k-path", path);
         Kspace supercell(_hamiltonian->parse_kspace_options(
             unfolding_mesh_options(options, "write_SC_mesh")), serial_comm);
         std::unique_ptr<BulkCrystal> bulk(BulkCrystal::create(material));
@@ -1047,6 +1300,7 @@ Kpm::build_k_path()
         options.set_option("r2", b);
         options.set_option("r3", c);
 
+        const bool optimize_nodes = dispersion.get_option("optimize_unfolding_nodes", false);
         using libMesh::RealTensor;
         const RealTensor primitive = RealTensor(a, b, c).transpose();
         if (!std::isfinite(primitive.det()) || primitive.det() == 0.0)
@@ -1064,42 +1318,386 @@ Kpm::build_k_path()
         if (!std::isfinite(cell.det()) || cell.det() == 0.0 ||
             !std::isfinite(integer_cell.det()) || integer_cell.det() == 0.0)
           throw SolveFailedException("KPM could not determine the supercell transformation for unfolding.");
-        const RealTensor transform = integer_cell * cell.inverse();
+        RealTensor transform = integer_cell * cell.inverse();
 
-        // ETB builds the path in the reference crystal before applying strain.
-        const Kspace unfolded_path(_hamiltonian->parse_kspace_options(options), serial_comm);
         Kspace primitive_zone(_hamiltonian->parse_kspace_options(
             unfolding_mesh_options(options, "write_PC_mesh")), serial_comm);
+        if (optimize_nodes && supercell.dimension() == 3)
+        {
+          // Kspace reads its basis through ModelOptions. Form the reciprocal
+          // map from those same bases, so k = B_SC * M * k_PC is commensurate
+          // with the provider even after strain or option-string roundoff.
+          supercell.get_basis(a, b, c);
+          const RealTensor reciprocal_supercell = RealTensor(a, b, c).transpose();
+          primitive_zone.get_basis(a, b, c);
+          const RealTensor reciprocal_primitive = RealTensor(a, b, c).transpose();
+          transform = reciprocal_supercell * integer_cell * reciprocal_primitive.inverse();
+        }
         const auto translations = unfolding_vectors(supercell, primitive_zone, transform.inverse());
         if (translations.empty())
           throw SolveFailedException("KPM could not determine unfolding reciprocal translations.");
         cells = static_cast<double>(translations.size());
         UnfoldingZone supercell_zone(supercell);
-        std::vector<libMesh::Point> folded_points;
-        const auto& mesh = *unfolded_path.get_k_mesh();
-        for (unsigned int i = 0; i < mesh.n_nodes(); ++i)
+
+        struct FoldedPath
         {
-          auto scaled = mesh.point(i);
-          const libMesh::Point point(transform * scaled);
-          unfolded_path.inverse_transform(scaled);
+          std::vector<double> coordinates;
+          std::vector<libMesh::Point> supercell_points;
+          std::vector<std::size_t> groups;
+          std::vector<libMesh::Point> fractional_points;
+        };
 
-          const auto translation = std::find_if(translations.begin(), translations.end(),
-              [&](const libMesh::Point& g) { return supercell_zone.contains_equivalent(point - g); });
-          if (translation == translations.end())
-            throw SolveFailedException("KPM could not fold reference k-point " + moment_point_name(point) + ".");
-          const libMesh::Point candidate = point - *translation;
-          auto representative = std::find_if(folded_points.begin(), folded_points.end(),
-              [&](const libMesh::Point& k) { return k.absolute_fuzzy_equals(candidate, 1e-3); });
-          if (representative == folded_points.end())
+        const auto same_modulo_reciprocal = [&](libMesh::Point difference)
+        {
+          for (unsigned int axis = 3 - supercell.dimension(); axis < 3; ++axis)
+            difference(axis) -= std::round(difference(axis));
+          // Compare fractional coordinates, so a large supercell cannot
+          // merge distinct K samples just because its reciprocal vectors shrink.
+          return difference.absolute_fuzzy_equals(libMesh::Point(), unfolding_coordinate_tolerance);
+        };
+
+        struct FoldedPoint
+        {
+          libMesh::Point point;
+          bool time_reversed = false;
+        };
+
+        // Choose one member of a time-reversal pair using supercell fractional
+        // coordinates. Along a Gamma-to-boundary line this is the positive
+        // segment. The spin-summed projector must reverse with the Hamiltonian.
+        const auto orient_point = [&](FoldedPoint& folded)
+        {
+          auto fractional = folded.point;
+          supercell.inverse_transform(fractional);
+          const double tolerance = unfolding_coordinate_tolerance * std::max(1.0, fractional.norm());
+          for (unsigned int axis = 3 - supercell.dimension(); axis < 3; ++axis)
           {
-            folded_points.push_back(candidate);
-            representative = std::prev(folded_points.end());
+            if (std::abs(fractional(axis)) <= tolerance)
+              continue;
+            if (fractional(axis) < 0.0)
+            {
+              folded.point *= -1.0;
+              folded.time_reversed = true;
+            }
+            return;
           }
-          for (const auto& k : {point, *representative, scaled})
-            for (unsigned int axis = 0; axis < 3; ++axis)
-              coordinates.push_back(k(axis));
-        }
+          // Remove only arithmetic roundoff at Gamma.
+          if (fractional.norm() <= tolerance)
+            folded.point = libMesh::Point();
+        };
 
+        // Cache folds of identical Cartesian points across path trials.
+        // Every trial still builds its own K-to-k table.
+        std::map<std::array<double, 3>, FoldedPoint> trial_folds;
+        const auto fold_point = [&](const libMesh::Point& point, FoldedPoint& folded)
+        {
+          const std::array<double, 3> key{point(0), point(1), point(2)};
+          if (optimize_nodes)
+          {
+            const auto found = trial_folds.find(key);
+            if (found != trial_folds.end())
+            {
+              folded = found->second;
+              return true;
+            }
+          }
+          bool found = false;
+          std::array<double, 3> best_coordinates{};
+          double best_norm = 0.0;
+          for (const auto& g : translations)
+          {
+            FoldedPoint candidate{point - g};
+            const double norm = candidate.point * candidate.point;
+            const double tolerance = 128.0 * std::numeric_limits<double>::epsilon() *
+                std::max(1.0, best_norm);
+            if (found && norm > best_norm + tolerance)
+              continue;
+            if (!supercell_zone.contains_equivalent(candidate.point))
+              continue;
+            if (!optimize_nodes)
+            {
+              folded = candidate;
+              return true;
+            }
+
+            orient_point(candidate);
+            auto fractional = candidate.point;
+            supercell.inverse_transform(fractional);
+            const std::array<double, 3> relative{fractional(0), fractional(1), fractional(2)};
+            // Equal-norm boundary images are resolved deterministically.
+            // Point-group rotations are used only by the BZ membership test.
+            if (!found || norm < best_norm - tolerance || relative < best_coordinates)
+            {
+              folded = candidate;
+              best_norm = norm;
+              best_coordinates = relative;
+              found = true;
+            }
+          }
+          if (found)
+            trial_folds.emplace(key, folded);
+          return found;
+        };
+
+        // Build in the reference crystal before applying strain. Use the same
+        // representatives in the optimizer and in the Hamiltonian job list.
+        const auto fold_path = [&](const ModelOptions& path_options, bool trial)
+        {
+          const Kspace unfolded_path(_hamiltonian->parse_kspace_options(path_options), serial_comm);
+          const auto& mesh = *unfolded_path.get_k_mesh();
+          FoldedPath result;
+          result.coordinates.reserve(static_cast<std::size_t>(mesh.n_nodes()) * path_stride);
+          auto& fractional_representatives = result.fractional_points;
+          if (optimize_nodes)
+            result.groups.reserve(mesh.n_nodes());
+          for (unsigned int i = 0; i < mesh.n_nodes(); ++i)
+          {
+            auto scaled = mesh.point(i);
+            const libMesh::Point point(transform * scaled);
+            unfolded_path.inverse_transform(scaled);
+
+            FoldedPoint candidate;
+            if (!fold_point(point, candidate))
+            {
+              if (trial)
+                return FoldedPath{};
+              throw SolveFailedException("KPM could not fold reference k-point " + moment_point_name(point) + ".");
+            }
+            auto& folded = result.supercell_points;
+            std::size_t index = 0;
+            bool time_reversed = candidate.time_reversed;
+            if (optimize_nodes)
+            {
+              libMesh::Point fractional = candidate.point;
+              supercell.inverse_transform(fractional);
+              const auto end = fractional_representatives.end();
+              auto match = std::find_if(fractional_representatives.begin(), end,
+                  [&](const auto& k) { return same_modulo_reciprocal(fractional - k); });
+              if (match == end)
+              {
+                // In nonmagnetic ETB, time reversal transforms both the
+                // Hamiltonian and the spin-summed primitive projector.
+                match = std::find_if(fractional_representatives.begin(), end,
+                    [&](const auto& k) { return same_modulo_reciprocal(fractional + k); });
+                if (match != end)
+                  time_reversed = !time_reversed;
+              }
+              index = static_cast<std::size_t>(match - fractional_representatives.begin());
+              if (index == folded.size())
+                fractional_representatives.push_back(fractional);
+              result.groups.push_back(index);
+            }
+            else
+            {
+              const auto match = std::find_if(folded.begin(), folded.end(),
+                  [&](const auto& k) { return k.absolute_fuzzy_equals(candidate.point, 1e-3); });
+              index = static_cast<std::size_t>(match - folded.begin());
+            }
+            if (index == folded.size())
+              folded.push_back(candidate.point);
+            for (const auto& k : {point, folded[index], scaled})
+              for (unsigned int axis = 0; axis < 3; ++axis)
+                result.coordinates.push_back(k(axis));
+            result.coordinates.push_back(time_reversed ? 1.0 : 0.0);
+          }
+          return result;
+        };
+
+        FoldedPath folded_path;
+        if (optimize_nodes)
+        {
+          std::vector<std::string> labels;
+          Utils::tokenize(options.get_option("k-path", path), labels, "-");
+          if (labels.size() < 2)
+            throw SolveFailedException("KPM Dispersion requires at least two symmetry points.");
+
+          std::vector<int> nodes;
+          dispersion.get_option("number_of_nodes", nodes);
+          if (nodes.size() <= 1 && dispersion.find_option("number_of_nodes_per_segment"))
+            nodes.assign(labels.size() - 1, dispersion.get_option("number_of_nodes_per_segment", 2));
+          else if (nodes.empty())
+            nodes.push_back(20);
+          if ((nodes.size() != 1 && nodes.size() != labels.size() - 1) ||
+              std::any_of(nodes.begin(), nodes.end(), [](int n) { return n < 2; }))
+            throw SolveFailedException("KPM Dispersion requires at least two nodes per segment.");
+
+          // A path option can request a mesh file. Only the chosen path
+          // should write it, never a trial mesh.
+          auto trial_options = options;
+          trial_options.delete_option("write_k_mesh");
+          trial_options.delete_option("number_of_nodes_per_segment");
+          const auto requested = nodes;
+          std::size_t requested_k = 0, requested_K = 0, trials = 0, foldable_trials = 0;
+          bool changed = false;
+          std::vector<std::string> coverage_logs;
+          {
+            QuietOutput quiet;
+            // Use the reference path geometry for the scalar-to-segment
+            // conversion and the strained supercell basis for folding.
+            auto endpoints = trial_options;
+            endpoints.set_option("number_of_nodes", std::vector<int>(labels.size() - 1, 2));
+            const Kspace reference_path(_hamiltonian->parse_kspace_options(endpoints), serial_comm);
+            std::vector<double> lengths;
+            std::vector<libMesh::Point> ideal_displacements, vertices;
+            for (const auto& label : labels)
+            {
+              auto point = reference_path.get_symmetry_point(label);
+              reference_path.transform_point(point);
+              vertices.emplace_back(transform * point);
+            }
+            double path_length = 0.0;
+            for (std::size_t i = 0; i + 1 < labels.size(); ++i)
+            {
+              libMesh::Point displacement = reference_path.get_symmetry_point(labels[i + 1]) -
+                  reference_path.get_symmetry_point(labels[i]);
+              // The rows of integer_cell express the direct supercell vectors
+              // in the primitive basis. Its product with a primitive reciprocal
+              // displacement gives ideal supercell fractional coordinates,
+              // without a round trip through string-formatted Cartesian bases.
+              ideal_displacements.emplace_back(integer_cell * displacement);
+              reference_path.transform_point(displacement);
+              const auto length = displacement.norm();
+              if (!(length > 0.0) || !std::isfinite(length))
+                throw SolveFailedException("KPM Dispersion requires distinct consecutive symmetry points.");
+              path_length += length;
+              lengths.push_back(length);
+            }
+            if (!std::isfinite(path_length))
+              throw SolveFailedException("KPM Dispersion requires a finite k-path length.");
+
+            if (nodes.size() == 1 && lengths.size() > 1)
+            {
+              const auto total_intervals = nodes.front() - 1;
+              nodes.clear();
+              for (const auto length : lengths)
+                nodes.push_back(1 + std::max(1, static_cast<int>(std::round(total_intervals * (length / path_length)))));
+            }
+            trial_options.set_option("number_of_nodes", nodes);
+            folded_path = fold_path(trial_options, false);
+            requested_k = folded_path.groups.size();
+            requested_K = folded_path.supercell_points.size();
+
+            std::size_t first = 0;
+            for (std::size_t i = 0; i < nodes.size(); ++i)
+            {
+              const int target = nodes[i];
+              const auto coverage = unfolding_segment_coverage(supercell, vertices[i], vertices[i + 1], translations);
+              const auto candidates = unfolding_node_candidates(ideal_displacements[i], target, coverage.intervals);
+              const auto missing_endpoints = [&](const FoldedPath& trial, int count)
+              {
+                std::size_t missing = 0;
+                for (const auto& endpoint : coverage.endpoints)
+                {
+                  bool sampled = false;
+                  for (std::size_t j = first; j < first + count; ++j)
+                  {
+                    const auto& point = trial.fractional_points[trial.groups[j]];
+                    if (same_modulo_reciprocal(endpoint - point) || same_modulo_reciprocal(endpoint + point))
+                    {
+                      sampled = true;
+                      break;
+                    }
+                  }
+                  missing += !sampled;
+                }
+                return missing;
+              };
+              const auto original_missing = missing_endpoints(folded_path, target);
+              const auto reuses_on_segment = [&](const FoldedPath& trial, int count)
+              {
+                const auto begin = trial.groups.begin() + first;
+                const std::set<std::size_t> unique(begin, begin + count);
+                return unique.size() < static_cast<std::size_t>(count);
+              };
+              auto candidate_nodes = nodes;
+              // Endpoint-complete meshes take priority over a lower K count.
+              // A finer nested mesh can require more distinct K points.
+              for (const auto& [fallback, distance, candidate] : candidates)
+              {
+                if (candidate == target)
+                {
+                  if (original_missing == 0)
+                    break;
+                  continue;
+                }
+
+                candidate_nodes[i] = candidate;
+                trial_options.set_option("number_of_nodes", candidate_nodes);
+                ++trials;
+                auto trial = fold_path(trial_options, true);
+                const auto trial_K = trial.supercell_points.size();
+                if (trial_K == 0)
+                  continue;
+                ++foldable_trials;
+                if (missing_endpoints(trial, candidate) > 0)
+                  continue;
+
+                if (fallback && original_missing == 0)
+                {
+                  const auto original_K = folded_path.supercell_points.size();
+                  // A mesh outside the nested family must improve the actual
+                  // cost and the number of reference samples per Hamiltonian.
+                  if (trial_K >= original_K ||
+                      static_cast<long double>(trial_K) * folded_path.groups.size() >=
+                      static_cast<long double>(original_K) * trial.groups.size())
+                    continue;
+                }
+                else if (original_missing == 0 && !reuses_on_segment(trial, candidate))
+                  continue;
+
+                nodes[i] = candidate;
+                folded_path = std::move(trial);
+                changed = true;
+                break;
+              }
+              if (missing_endpoints(folded_path, nodes[i]) > 0)
+                throw SolveFailedException("KPM could not select a uniform mesh covering all folded endpoints on " +
+                    labels[i] + "-" + labels[i + 1] + ".");
+              coverage_logs.push_back("KPM unfolding coverage " + labels[i] + "-" + labels[i + 1] +
+                  ": " + std::to_string(target) + " -> " + std::to_string(nodes[i]) + " nodes; folded endpoints " +
+                  std::to_string(coverage.endpoints.size() - original_missing) + "/" +
+                  std::to_string(coverage.endpoints.size()) + " -> " + std::to_string(coverage.endpoints.size()) +
+                  "/" + std::to_string(coverage.endpoints.size()) +
+                  ". Full endpoint coverage takes priority over K count and K/k.");
+              first += nodes[i] - 1;
+            }
+          }
+          const auto format_nodes = [](const std::vector<int>& counts)
+          {
+            std::ostringstream text;
+            if (counts.size() > 1)
+              text << '(';
+            for (std::size_t i = 0; i < counts.size(); ++i)
+            {
+              if (i > 0)
+                text << ", ";
+              text << counts[i];
+            }
+            if (counts.size() > 1)
+              text << ')';
+            return text.str();
+          };
+          Messages::info("KPM optimize_unfolding_nodes: number_of_nodes " + format_nodes(requested) +
+              " -> " + format_nodes(nodes) + "; reference k-points " + std::to_string(requested_k) +
+              " -> " + std::to_string(folded_path.groups.size()) +
+              "; supercell K-points (time reversal) " + std::to_string(requested_K) +
+              " -> " + std::to_string(folded_path.supercell_points.size()) + "; " +
+              std::to_string(foldable_trials) + "/" + std::to_string(trials) + " alternative paths folded." +
+              (changed ? "" : " Kept the requested mesh."));
+          for (const auto& message : coverage_logs)
+            Messages::info(message);
+          if (options.find_option("write_k_mesh"))
+          {
+            options.delete_option("number_of_nodes_per_segment");
+            options.set_option("number_of_nodes", nodes);
+            const Kspace selected_path(_hamiltonian->parse_kspace_options(options), serial_comm);
+          }
+        }
+        else
+          folded_path = fold_path(options, false);
+
+        coordinates = std::move(folded_path.coordinates);
+        const auto& folded_points = folded_path.supercell_points;
         if (options.find_option("write_k_points"))
         {
           const auto filename = options.get_option("write_k_points", std::string());
@@ -1112,8 +1710,24 @@ Kpm::build_k_path()
         }
 
         Messages::info("KPM unfolding: " + std::to_string(translations.size()) + " reciprocal translations, " +
-            std::to_string(mesh.n_nodes()) + " reference k-points folded into " +
+            std::to_string(coordinates.size() / path_stride) + " reference k-points folded into " +
             std::to_string(folded_points.size()) + " supercell K-points.");
+        if (optimize_nodes && folded_points.size() < 40)
+        {
+          std::vector<std::size_t> counts(folded_points.size(), 0);
+          for (const auto group : folded_path.groups)
+            ++counts[group];
+          std::ostringstream table;
+          table << "KPM unfolding representatives in supercell reciprocal coordinates" << std::setprecision(12);
+          for (std::size_t i = 0; i < folded_points.size(); ++i)
+          {
+            auto fractional = folded_points[i];
+            supercell.inverse_transform(fractional);
+            table << "\n  (" << fractional(0) << ", " << fractional(1) << ", " << fractional(2)
+                  << ") for " << counts[i] << " reference k-point(s)";
+          }
+          Messages::info(table.str());
+        }
       }
       else
       {
@@ -1142,6 +1756,7 @@ Kpm::build_k_path()
                 throw SolveFailedException("KPM Dispersion contains a non-finite k-point.");
               coordinates.push_back(k(axis));
             }
+          coordinates.push_back(0.0);
         };
 
         std::vector<std::string> labels;
@@ -1204,8 +1819,8 @@ Kpm::build_k_path()
   comm.broadcast(cells);
 
   std::vector<KPathPoint> path;
-  path.reserve(coordinates.size() / 9);
-  for (std::size_t i = 0; i < coordinates.size(); i += 9)
+  path.reserve(coordinates.size() / path_stride);
+  for (std::size_t i = 0; i < coordinates.size(); i += path_stride)
   {
     const libMesh::Point point(coordinates[i], coordinates[i + 1], coordinates[i + 2]);
     const double distance = path.empty() ? 0.0 :
@@ -1214,7 +1829,7 @@ Kpm::build_k_path()
       throw SolveFailedException("KPM Dispersion requires distinct consecutive k-points.");
     const libMesh::Point folded(coordinates[i + 3], coordinates[i + 4], coordinates[i + 5]);
     const libMesh::Point scaled(coordinates[i + 6], coordinates[i + 7], coordinates[i + 8]);
-    path.push_back({point, scaled, folded, distance, cells});
+    path.push_back({point, scaled, folded, distance, cells, coordinates[i + 9] != 0.0});
   }
   return path;
 }
@@ -1368,8 +1983,11 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
           }
           phase.reserve(atoms.size() * requests.size());
           for (const auto& request : requests)
+          {
+            const double phase_scale = request.time_reversed ? -0.1 : 0.1;
             for (const auto& atom : atoms)
-              phase.push_back(std::polar(amplitude, 0.1 * (request.point * libMesh::Point(atom.get_position()))));
+              phase.push_back(std::polar(amplitude, phase_scale * (request.point * libMesh::Point(atom.get_position()))));
+          }
 
           // ETB divides each weight by the number of unfolding translations.
           // A sublattice with fewer atoms contributes only its occupied sites.
@@ -1502,6 +2120,7 @@ Kpm::do_solve()
     kpm::MomentKey key;
     libMesh::Point point, scaled, folded;
     double cells;
+    bool time_reversed;
     unsigned outputs = 0;
     bool ready = false;
     SpectrumMoments sample;
@@ -1510,12 +2129,12 @@ Kpm::do_solve()
   std::map<kpm::MomentKey, std::size_t> job_indices;
   std::vector<MomentJob> jobs;
   const auto add_job = [&](const libMesh::Point& point, const libMesh::Point& scaled,
-      const libMesh::Point& folded, double cells, unsigned output)
+      const libMesh::Point& folded, double cells, unsigned output, bool time_reversed = false)
   {
-    const auto key = moment_key(point, folded, cells);
+    const auto key = moment_key(point, folded, cells, time_reversed);
     const auto [it, inserted] = job_indices.try_emplace(key, jobs.size());
     if (inserted)
-      jobs.push_back({key, point, scaled, folded, cells, 0, false, {}});
+      jobs.push_back({key, point, scaled, folded, cells, time_reversed, 0, false, {}});
     jobs[it->second].outputs |= output;
     return it->second;
   };
@@ -1525,7 +2144,7 @@ Kpm::do_solve()
     for (const auto& point : grid)
       dos_jobs.push_back(add_job(point.cartesian, point.scaled, point.cartesian, 0.0, dos_output));
   for (const auto& point : path)
-    spectral_jobs.push_back(add_job(point.cartesian, point.scaled, point.folded, point.cells, spectral_output));
+    spectral_jobs.push_back(add_job(point.cartesian, point.scaled, point.folded, point.cells, spectral_output, point.time_reversed));
 
   const auto root_operation = [&](const auto& operation)
   {
@@ -1876,7 +2495,8 @@ Kpm::do_solve()
       for (std::size_t i = 0; i < group.size(); ++i)
       {
         auto& job = jobs[group[i]];
-        requests.push_back({job.point, job.scaled, job.cells, moment_seed(_seed, job.key), job.sample, records[i]});
+        requests.push_back({job.point, job.scaled, job.cells, moment_seed(_seed, job.key),
+            job.sample, records[i], job.time_reversed});
       }
       compute_moments(jobs[group.front()].folded, requests, moment_seconds, computed, count);
       computed += group.size();

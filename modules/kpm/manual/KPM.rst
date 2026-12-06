@@ -372,6 +372,22 @@ reciprocal translations and Brillouin zone test. The options
 ``write_PC_mesh``, ``write_SC_mesh``, and ``write_k_points`` have the same
 purpose as in ETB.
 
+Set ``optimize_unfolding_nodes = true`` inside ``Dispersion`` to adjust
+``number_of_nodes`` to a nearby mesh that reuses supercell Hamiltonians.
+The default is ``false``. A tuple specifies nodes per segment. A scalar
+is distributed by segment length.
+
+The optimizer accounts for the three-dimensional supercell and strain.
+Every selected mesh must sample all folded branch endpoints, including
+Gamma and the supercell BZ boundary when crossed. Endpoint coverage takes
+priority over K count and K/k. The log reports node counts, distinct K
+counts and endpoint coverage for each segment.
+
+For nonmagnetic ETB, reciprocal translations and time reversal allow
+common Hamiltonian representatives. KPM adjusts the projection phase
+accordingly and retains independent probes and moments for each reference k.
+With optimization disabled, grouping follows the ETB dispersion routine.
+
 For each folded supercell point, KPM builds and rescales one Hamiltonian
 and expands the probes for all its reference k-points together. Each
 reference k-point retains its own probes and projected moments. The

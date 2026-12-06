@@ -67,6 +67,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       libMesh::Point folded;
       double distance;
       double cells;
+      bool time_reversed;
     };
 
     const AtomisticStructure* kspace_structure();
@@ -95,6 +96,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       std::int64_t seed;
       SpectrumMoments& sample;
       kpm::MomentFileRecord& record;
+      bool time_reversed = false;
     };
 
     std::string compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
