@@ -14,11 +14,15 @@
 #include "tibercad/kintegration/KspaceIntegration.h"
 #include "tibercad/module/SimulationEnvironment.h"
 #include "tibercad/module/TiberModule.h"
+#include "tibercad/physics/Material.h"
 #include "tibercad/physics/schroedinger/EigenvalueProblem.h"
 #include "tibercad/utils/Utils.h"
 
+#include "libmesh/elem.h"
 #include "libmesh/mesh_base.h"
+#include "libmesh/mesh_tools.h"
 #include "libmesh/parallel.h"
+#include "libmesh/tensor_value.h"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +36,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -56,10 +61,11 @@ extern "C" {
 
   int kpm_compute_moments(int n, int nnz, int* row_ptr, int* column,
       libMesh::Complex* values, int num_moments, int num_probes,
-      std::int64_t* seed, double* center, double* half_width, double* moments,
-      int use_cuda, char* error, int error_size, int groups, const int* group,
-      const libMesh::Complex* phase, double norm_squared, int lanczos_steps,
-      int color_period, const int* color, int block_size);
+      int projections, const std::int64_t* seeds, std::int64_t bounds_seed,
+      double* center, double* half_width, double* moments,
+      int use_cuda, int cpu_parallel, char* error, int error_size, int groups, const int* group,
+      const libMesh::Complex* phase, int orbitals_per_atom, double norm_squared,
+      int lanczos_steps, int color_period, const int* color, int block_size);
 
   int kpm_reconstruct_dos(int num_moments, const double* moments, double center,
       double half_width, int num_energies, const double* energies, double* dos, double* idos);
@@ -321,6 +327,115 @@ namespace
     return name.str();
   }
 
+  // Match EigenvalueProblem::compute_dispersion, including its mesh test
+  // and its choice of representative for a folded point.
+  class UnfoldingZone
+  {
+    public:
+      explicit UnfoldingZone(Kspace& space)
+        : _space(space), _mesh(*space.get_k_mesh()), _box(libMesh::MeshTools::create_bounding_box(_mesh))
+      {
+        _box.max() += libMesh::Point(1e-2, 1e-2, 1e-2);
+        _box.min() -= libMesh::Point(1e-2, 1e-2, 1e-2);
+      }
+
+      double reference_diameter() const { return 2.0 * _box.max().norm(); }
+
+      bool contains_equivalent(const libMesh::Point& k)
+      {
+        _space.equivalent_points(k, _equivalents, false);
+        for (const auto& equivalent : _equivalents)
+        {
+          if (!_box.contains_point(equivalent))
+            continue;
+          for (unsigned int i = 0; i < _mesh.n_elem(); ++i)
+            if (_mesh.elem_ptr(i)->close_to_point(equivalent, 1e-3))
+              return true;
+        }
+        return false;
+      }
+
+    private:
+      Kspace& _space;
+      const libMesh::MeshBase& _mesh;
+      libMesh::BoundingBox _box;
+      std::vector<libMesh::Point> _equivalents;
+  };
+
+  ModelOptions unfolding_mesh_options(ModelOptions options, const char* output)
+  {
+    options.delete_option("k-path");
+    options.delete_option("k_path");
+    options.set_option("number_of_nodes", 2);
+    if (options.find_option(output))
+      options.set_option("write_k_mesh", options.get_option(output, std::string()));
+    return options;
+  }
+
+  std::vector<libMesh::Point> unfolding_vectors(Kspace& supercell,
+      Kspace& reference, const libMesh::RealTensor& inverse_transform)
+  {
+    using libMesh::Point;
+    UnfoldingZone zone(reference);
+    const double diameter = zone.reference_diameter();
+    libMesh::RealVectorValue a, b, c;
+    supercell.get_basis(a, b, c);
+    const auto limit = [&](double norm)
+    {
+      const double bound = std::ceil(0.5 * diameter / norm + 1);
+      if (!(bound > 0) || bound >= std::numeric_limits<int>::max())
+        throw SolveFailedException("KPM unfolding could not enumerate supercell reciprocal translations.");
+      return static_cast<int>(bound);
+    };
+    const int na = limit(a.norm()), nb = limit(b.norm()), nc = limit(c.norm());
+    std::vector<Point> vectors, reference_coordinates;
+    for (int i = -na; i < na; ++i)
+      for (int j = -nb; j < nb; ++j)
+        for (int l = -nc; l < nc; ++l)
+        {
+          Point g(i, j, l);
+          supercell.transform_point(g);
+          if (g.norm() >= diameter)
+            continue;
+          Point p(inverse_transform * g);
+          if (!zone.contains_equivalent(p))
+            continue;
+          reference.inverse_transform(p);
+          vectors.push_back(g);
+          reference_coordinates.push_back(p);
+        }
+
+    const std::array<Point, 13> star{
+      Point(1, 0, 0), Point(0, 1, 0), Point(0, 0, 1),
+      Point(1, 1, 0), Point(0, 1, 1), Point(1, 0, 1),
+      Point(1, -1, 0), Point(0, 1, -1), Point(1, 0, -1),
+      Point(-1, 1, 1), Point(1, -1, 1), Point(1, 1, -1), Point(1, 1, 1)
+    };
+
+    std::vector<bool> duplicate(vectors.size(), false);
+    for (std::size_t i = 0; i < vectors.size(); ++i)
+    {
+      if (duplicate[i])
+        continue;
+      const auto& p = reference_coordinates[i];
+      for (std::size_t j = 0; j < vectors.size(); ++j)
+      {
+        if (i == j || duplicate[j])
+          continue;
+        const auto& q = reference_coordinates[j];
+        duplicate[j] = p.absolute_fuzzy_equals(q, 1e-3) ||
+            std::any_of(star.begin(), star.end(),
+                [&](const Point& shift) { return p.absolute_fuzzy_equals(q + shift, 1e-3); });
+      }
+    }
+
+    std::vector<Point> result;
+    for (std::size_t i = 0; i < vectors.size(); ++i)
+      if (!duplicate[i])
+        result.push_back(vectors[i]);
+    return result;
+  }
+
   const char* kpm_error(int status)
   {
     switch (status)
@@ -434,6 +549,16 @@ Kpm::do_init()
   if (backend != "cpu" && backend != "gpu")
     throw InitFailedException("KPM backend must be 'cpu' or 'gpu'.");
   _use_gpu = (backend == "gpu");
+
+  const auto cpu_parallel = get_option("cpu_parallel", std::string("auto"));
+  if (cpu_parallel == "auto")
+    _cpu_parallel = CpuParallel::automatic;
+  else if (cpu_parallel == "probe")
+    _cpu_parallel = CpuParallel::probe;
+  else if (cpu_parallel == "block")
+    _cpu_parallel = CpuParallel::block;
+  else
+    throw InitFailedException("KPM cpu_parallel must be 'auto', 'probe' or 'block'.");
 
   const auto sparse_format = get_option("gpu_sparse_format", std::string("csr"));
   if (sparse_format != "csr" && sparse_format != "bsr")
@@ -874,28 +999,39 @@ Kpm::build_k_path()
           path.back() == '-' || path.find("--") != std::string::npos)
         throw SolveFailedException("KPM Dispersion requires a k-path such as G-X-L.");
 
-      std::array<unsigned int, 3> periodic_axes{};
-      bool atomistic = false;
-      auto options = kspace_options(dispersion, periodic_axes, atomistic);
-      if (options.get_option("k_space_dimension", 0u) == 0)
-        throw SolveFailedException("KPM spectral_function requires a periodic direction.");
-
-      // The supercell reciprocal basis is used to fold each reference-cell k.
-      std::unique_ptr<Kspace> supercell;
       const auto reference = dispersion.get_option("unfold_to", std::string());
-      if (dispersion.has_submodel("unfold_to"))
-        throw SolveFailedException("Use KPM Dispersion unfold_to = region_name.");
-      if (!reference.empty())
+      if (!reference.empty() || dispersion.has_submodel("unfold_to"))
       {
-        if (_hamiltonian->get_type() != "empirical_tb" || !atomistic ||
-            _hamiltonian->get_atomistic_structure() == nullptr ||
-            options.get_option("k_space_dimension", 0u) != 3 || !_hamiltonian->has_environment())
-          throw SolveFailedException("KPM unfolding requires a 3D periodic empirical_tb Hamiltonian.");
+        if (_hamiltonian->get_type() != "empirical_tb" ||
+            _hamiltonian->get_atomistic_structure() == nullptr || !_hamiltonian->has_environment())
+          throw SolveFailedException("KPM unfolding requires an atomistic empirical_tb Hamiltonian.");
 
-        const auto& device = _hamiltonian->get_environment().get_device();
-        const auto* material = device.get_material(reference);
-        if (material == nullptr)
-          throw SolveFailedException("KPM unfold_to could not find a material for region '" + reference + "'.");
+        std::unique_ptr<Material> reference_material;
+        const Material* material = nullptr;
+        if (!reference.empty())
+        {
+          const auto& device = _hamiltonian->get_environment().get_device();
+          std::set<ID> ids;
+          device.extract_physical_regions(reference, ids);
+          if (!ids.empty())
+            material = device.get_material(*ids.begin());
+          if (material == nullptr)
+            throw SolveFailedException("KPM unfold_to could not find a material for region '" + reference + "'.");
+        }
+        else
+        {
+          const auto& material_options = dispersion.submodels_begin("unfold_to")->second;
+          reference_material.reset(Material::create(material_options.get_name(), material_options));
+          if (!reference_material)
+            throw SolveFailedException("KPM could not create the unfolding reference material.");
+          reference_material->init();
+          material = reference_material.get();
+        }
+
+        auto options = dispersion;
+        options.delete_option("unfold_to");
+        Kspace supercell(_hamiltonian->parse_kspace_options(
+            unfolding_mesh_options(options, "write_SC_mesh")), serial_comm);
         std::unique_ptr<BulkCrystal> bulk(BulkCrystal::create(material));
         if (!bulk)
           throw SolveFailedException("KPM could not create the unfolding reference crystal.");
@@ -906,115 +1042,154 @@ Kpm::build_k_path()
         a *= 0.1;
         b *= 0.1;
         c *= 0.1;
-        const double volume = a * b.cross(c);
-        if (!std::isfinite(volume) || volume == 0.0)
-          throw SolveFailedException("KPM unfolding reference has an invalid cell volume.");
-
-        std::array<libMesh::RealVectorValue, 3> super_vectors;
-        _hamiltonian->get_atomistic_structure()->get_lattice_vectors(
-            super_vectors[0], super_vectors[1], super_vectors[2]);
-        const std::array<libMesh::RealVectorValue, 3> dual{
-          b.cross(c) / volume, c.cross(a) / volume, a.cross(b) / volume};
-        for (auto& vector : super_vectors)
-        {
-          vector *= 0.1;
-          for (const auto& axis : dual)
-          {
-            const double coefficient = vector * axis;
-            if (!std::isfinite(coefficient) || std::abs(coefficient - std::round(coefficient)) > 1e-5)
-              throw SolveFailedException("KPM unfolding requires commensurate supercell and reference lattices.");
-          }
-        }
-        cells = std::round(std::abs((super_vectors[0] * super_vectors[1].cross(super_vectors[2])) / volume));
-        if (!(cells >= 1.0) || !std::isfinite(cells))
-          throw SolveFailedException("KPM unfolding could not determine the number of reference cells.");
-
-        ModelOptions folding;
-        folding.set_option("k_space_dimension", 3u);
-        folding.set_option("number_of_nodes", 2);
-        for (unsigned int i = 0; i < super_vectors.size(); ++i)
-          folding.set_option("r" + std::to_string(i + 1), super_vectors[i]);
-        supercell = std::make_unique<Kspace>(folding, serial_comm);
-
+        options.set_option("k_space_dimension", 3u);
         options.set_option("r1", a);
         options.set_option("r2", b);
         options.set_option("r3", c);
-      }
 
-      // Use TiberCAD's reciprocal lattice and symmetry points. Sample the
-      // segments locally so even a short segment retains both its endpoints.
-      options.delete_option("k-path");
-      options.delete_option("k_path");
-      options.delete_option("k_spacing");
-      options.set_option("k_grid_mode", "legacy");
-      options.set_option("number_of_nodes", 2);
-      const Kspace space(options, serial_comm);
-      const auto record_point = [&](const libMesh::Point& point)
-      {
-        auto folded = point;
-        if (supercell)
+        using libMesh::RealTensor;
+        const RealTensor primitive = RealTensor(a, b, c).transpose();
+        if (!std::isfinite(primitive.det()) || primitive.det() == 0.0)
+          throw SolveFailedException("KPM unfolding reference has an invalid cell volume.");
+        const RealTensor inverse_primitive = primitive.inverse();
+        _hamiltonian->get_atomistic_structure()->get_lattice_vectors(a, b, c);
+        a = inverse_primitive * (a * 0.1);
+        b = inverse_primitive * (b * 0.1);
+        c = inverse_primitive * (c * 0.1);
+        const RealTensor cell(a, b, c);
+        RealTensor integer_cell(cell);
+        for (unsigned int i = 0; i < 3; ++i)
+          for (unsigned int j = 0; j < 3; ++j)
+            integer_cell(i, j) = std::round(cell(i, j));
+        if (!std::isfinite(cell.det()) || cell.det() == 0.0 ||
+            !std::isfinite(integer_cell.det()) || integer_cell.det() == 0.0)
+          throw SolveFailedException("KPM could not determine the supercell transformation for unfolding.");
+        const RealTensor transform = integer_cell * cell.inverse();
+
+        // ETB builds the path in the reference crystal before applying strain.
+        const Kspace unfolded_path(_hamiltonian->parse_kspace_options(options), serial_comm);
+        Kspace primitive_zone(_hamiltonian->parse_kspace_options(
+            unfolding_mesh_options(options, "write_PC_mesh")), serial_comm);
+        const auto translations = unfolding_vectors(supercell, primitive_zone, transform.inverse());
+        if (translations.empty())
+          throw SolveFailedException("KPM could not determine unfolding reciprocal translations.");
+        cells = static_cast<double>(translations.size());
+        UnfoldingZone supercell_zone(supercell);
+        std::vector<libMesh::Point> folded_points;
+        const auto& mesh = *unfolded_path.get_k_mesh();
+        for (unsigned int i = 0; i < mesh.n_nodes(); ++i)
         {
-          supercell->inverse_transform(folded);
-          for (unsigned int axis = 0; axis < 3; ++axis)
-            folded(axis) -= std::round(folded(axis));
-          supercell->transform_point(folded);
-        }
-        auto scaled = point;
-        space.inverse_transform(scaled);
-        for (const auto& k : {point, folded, scaled})
-          for (unsigned int axis = 0; axis < 3; ++axis)
+          auto scaled = mesh.point(i);
+          const libMesh::Point point(transform * scaled);
+          unfolded_path.inverse_transform(scaled);
+
+          const auto translation = std::find_if(translations.begin(), translations.end(),
+              [&](const libMesh::Point& g) { return supercell_zone.contains_equivalent(point - g); });
+          if (translation == translations.end())
+            throw SolveFailedException("KPM could not fold reference k-point " + moment_point_name(point) + ".");
+          const libMesh::Point candidate = point - *translation;
+          auto representative = std::find_if(folded_points.begin(), folded_points.end(),
+              [&](const libMesh::Point& k) { return k.absolute_fuzzy_equals(candidate, 1e-3); });
+          if (representative == folded_points.end())
           {
-            if (!std::isfinite(k(axis)))
-              throw SolveFailedException("KPM Dispersion contains a non-finite k-point.");
-            coordinates.push_back(k(axis));
+            folded_points.push_back(candidate);
+            representative = std::prev(folded_points.end());
           }
-      };
-
-      std::vector<std::string> labels;
-      Utils::tokenize(path, labels, "-");
-      if (labels.size() < 2)
-        throw SolveFailedException("KPM Dispersion requires at least two symmetry points.");
-
-      std::vector<libMesh::Point> vertices;
-      std::vector<double> lengths;
-      double path_length = 0.0;
-      for (const auto& label : labels)
-      {
-        auto point = space.get_symmetry_point(label);
-        space.transform_point(point);
-        if (!vertices.empty())
-        {
-          const double length = (point - vertices.back()).norm();
-          if (!(length > 0.0) || !std::isfinite(length))
-            throw SolveFailedException("KPM Dispersion requires distinct consecutive symmetry points.");
-          lengths.push_back(length);
-          path_length += length;
+          for (const auto& k : {point, *representative, scaled})
+            for (unsigned int axis = 0; axis < 3; ++axis)
+              coordinates.push_back(k(axis));
         }
-        vertices.push_back(point);
+
+        if (options.find_option("write_k_points"))
+        {
+          const auto filename = options.get_option("write_k_points", std::string());
+          std::ofstream out(filename);
+          out << std::setprecision(16);
+          for (const auto& k : folded_points)
+            out << k(1) << ' ' << k(2) << '\n';
+          if (!out)
+            throw SolveFailedException("Could not write folded KPM k-points to '" + filename + "'.");
+        }
+
+        Messages::info("KPM unfolding: " + std::to_string(translations.size()) + " reciprocal translations, " +
+            std::to_string(mesh.n_nodes()) + " reference k-points folded into " +
+            std::to_string(folded_points.size()) + " supercell K-points.");
       }
-      if (!std::isfinite(path_length))
-        throw SolveFailedException("KPM Dispersion requires a finite k-path length.");
-
-      std::vector<int> nodes;
-      dispersion.get_option("number_of_nodes", nodes);
-      if (nodes.size() <= 1 && dispersion.find_option("number_of_nodes_per_segment"))
-        nodes.assign(lengths.size(), dispersion.get_option("number_of_nodes_per_segment", 2));
-      else if (nodes.empty())
-        nodes.push_back(20);
-
-      if (std::any_of(nodes.begin(), nodes.end(), [](int n) { return n < 2; }) ||
-          (nodes.size() != 1 && nodes.size() != lengths.size()))
-        throw SolveFailedException("KPM Dispersion requires at least two nodes per segment.");
-
-      record_point(vertices.front());
-      for (std::size_t i = 0; i < lengths.size(); ++i)
+      else
       {
-        const int subdivisions = nodes.size() == lengths.size() ? nodes[i] - 1 :
-            std::max(1, static_cast<int>(std::round((nodes.front() - 1) * (lengths[i] / path_length))));
-        const auto segment = vertices[i + 1] - vertices[i];
-        for (int j = 1; j < subdivisions; ++j)
-          record_point(vertices[i] + segment * (static_cast<double>(j) / subdivisions));
-        record_point(vertices[i + 1]);
+        std::array<unsigned int, 3> periodic_axes{};
+        bool atomistic = false;
+        auto options = kspace_options(dispersion, periodic_axes, atomistic);
+        if (options.get_option("k_space_dimension", 0u) == 0)
+          throw SolveFailedException("KPM spectral_function requires a periodic direction.");
+
+        // Use TiberCAD's reciprocal lattice and symmetry points. Sample the
+        // segments locally so even a short segment retains both its endpoints.
+        options.delete_option("k-path");
+        options.delete_option("k_path");
+        options.delete_option("k_spacing");
+        options.set_option("k_grid_mode", "legacy");
+        options.set_option("number_of_nodes", 2);
+        const Kspace space(options, serial_comm);
+        const auto record_point = [&](const libMesh::Point& point)
+        {
+          auto scaled = point;
+          space.inverse_transform(scaled);
+          for (const auto& k : {point, point, scaled})
+            for (unsigned int axis = 0; axis < 3; ++axis)
+            {
+              if (!std::isfinite(k(axis)))
+                throw SolveFailedException("KPM Dispersion contains a non-finite k-point.");
+              coordinates.push_back(k(axis));
+            }
+        };
+
+        std::vector<std::string> labels;
+        Utils::tokenize(path, labels, "-");
+        if (labels.size() < 2)
+          throw SolveFailedException("KPM Dispersion requires at least two symmetry points.");
+
+        std::vector<libMesh::Point> vertices;
+        std::vector<double> lengths;
+        double path_length = 0.0;
+        for (const auto& label : labels)
+        {
+          auto point = space.get_symmetry_point(label);
+          space.transform_point(point);
+          if (!vertices.empty())
+          {
+            const double length = (point - vertices.back()).norm();
+            if (!(length > 0.0) || !std::isfinite(length))
+              throw SolveFailedException("KPM Dispersion requires distinct consecutive symmetry points.");
+            lengths.push_back(length);
+            path_length += length;
+          }
+          vertices.push_back(point);
+        }
+        if (!std::isfinite(path_length))
+          throw SolveFailedException("KPM Dispersion requires a finite k-path length.");
+
+        std::vector<int> nodes;
+        dispersion.get_option("number_of_nodes", nodes);
+        if (nodes.size() <= 1 && dispersion.find_option("number_of_nodes_per_segment"))
+          nodes.assign(lengths.size(), dispersion.get_option("number_of_nodes_per_segment", 2));
+        else if (nodes.empty())
+          nodes.push_back(20);
+
+        if (std::any_of(nodes.begin(), nodes.end(), [](int n) { return n < 2; }) ||
+            (nodes.size() != 1 && nodes.size() != lengths.size()))
+          throw SolveFailedException("KPM Dispersion requires at least two nodes per segment.");
+
+        record_point(vertices.front());
+        for (std::size_t i = 0; i < lengths.size(); ++i)
+        {
+          const int subdivisions = nodes.size() == lengths.size() ? nodes[i] - 1 :
+              std::max(1, static_cast<int>(std::round((nodes.front() - 1) * (lengths[i] / path_length))));
+          const auto segment = vertices[i + 1] - vertices[i];
+          for (int j = 1; j < subdivisions; ++j)
+            record_point(vertices[i] + segment * (static_cast<double>(j) / subdivisions));
+          record_point(vertices[i + 1]);
+        }
       }
     }
     catch (const std::exception& error)
@@ -1045,9 +1220,8 @@ Kpm::build_k_path()
 }
 
 std::string
-Kpm::compute_moments(const libMesh::Point& point, const libMesh::Point& folded, double cells,
-    std::int64_t seed, SpectrumMoments& sample, kpm::MomentFileRecord& record,
-    double& moment_seconds, const kpm::MomentFileRecord* validate)
+Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
+    double& moment_seconds, std::size_t processed, std::size_t total, const kpm::MomentFileRecord* validate)
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
@@ -1091,6 +1265,7 @@ Kpm::compute_moments(const libMesh::Point& point, const libMesh::Point& folded, 
       const auto compute = [&]() -> std::string
       {
         const int nonzeros = prepare_csr(dimension, rows, columns, values);
+        kpm::MomentFileRecord record;
         record.dimension = dimension;
         for (int axis = 0; axis < 3; ++axis)
           record.folded_k[axis] = folded(axis);
@@ -1120,57 +1295,15 @@ Kpm::compute_moments(const libMesh::Point& point, const libMesh::Point& folded, 
           if (validate != nullptr)
           {
             if (record.hamiltonian != validate->hamiltonian)
-              return "Hamiltonian matrix changed at " + moment_point_name(point);
+              return "Hamiltonian matrix changed at " + moment_point_name(folded);
+            requests.front().record = record;
             return {};
           }
-        }
-        libMesh::Complex unused_value{};
-        int unused_column = 1;
-        sample.moments.resize(_num_moments);
-        std::array<char, 256> error{};
-        const auto start = KpmClock::now();
-        std::vector<int> group;
-        std::vector<libMesh::Complex> phase;
-        int groups = 0;
-        double norm_squared = dimension;
-        if (cells > 0.0)
-        {
-          const auto* structure = _hamiltonian->get_atomistic_structure();
-          const auto& atoms = structure->get_structure_atoms();
-          if (atoms.empty() || atoms.size() != structure->get_N_without_H() ||
-              static_cast<std::size_t>(dimension) < atoms.size() || dimension % atoms.size() != 0)
-            throw SolveFailedException("KPM unfolding requires a uniform ETB orbital basis without passivation.");
-
-          // ETB stores the spin-orbitals of each atom together. With a
-          // common ordered basis, the row's offset identifies its spin-orbital.
-          const auto orbitals_per_atom = dimension / atoms.size();
-          std::map<Atom::label_t, std::pair<int, std::size_t>> sublattices;
-          const double amplitude = 1.0 / std::sqrt(cells);
-          group.reserve(dimension);
-          phase.reserve(dimension);
-          for (const auto& atom : atoms)
-          {
-            const auto [it, inserted] = sublattices.try_emplace(atom.get_label(), groups, 0);
-            if (inserted)
-              groups += orbitals_per_atom;
-            ++it->second.second;
-            const auto coefficient = std::polar(amplitude, 0.1 * (point * libMesh::Point(atom.get_position())));
-            for (std::size_t orbital = 0; orbital < orbitals_per_atom; ++orbital)
-            {
-              group.push_back(it->second.first + orbital + 1);
-              phase.push_back(coefficient);
-            }
-          }
-
-          for (const auto& entry : sublattices)
-            if (static_cast<double>(entry.second.second) != cells)
-              throw SolveFailedException("KPM unfolding requires one site per sublattice label in the reference cell.");
-          norm_squared = groups;
         }
         int color_period = 1;
         int num_probes = _num_probes;
         std::vector<int> color;
-        if (_colored_probes && groups == 0)
+        if (_colored_probes && requests.front().cells == 0.0)
         {
           const int color_count = color_orbitals(rows, columns, values, color);
           std::int64_t period = 1;
@@ -1191,18 +1324,96 @@ Kpm::compute_moments(const libMesh::Point& point, const libMesh::Point& folded, 
           if (atoms > 0 && dimension % atoms == 0)
             block_size = dimension / atoms;
         }
+        if (requests.size() > static_cast<std::size_t>(std::numeric_limits<int>::max() / num_probes))
+          throw SolveFailedException("KPM probe count at one supercell K exceeds the supported range.");
+        const int projections = static_cast<int>(requests.size());
+        const auto cells = requests.front().cells;
+        if (total > 0)
+        {
+          if (cells > 0.0)
+            Messages::info("Processing supercell K " + moment_point_name(folded) +
+                " for " + std::to_string(projections) + " reference k-point(s) (" +
+                std::to_string(processed + 1) + "-" + std::to_string(processed + requests.size()) +
+                "/" + std::to_string(total) + ").");
+          else
+            Messages::info(k_point_header(requests.front().scaled, processed + 1, total));
+        }
+
+        const auto start = KpmClock::now();
+        int groups = 0;
+        int orbitals_per_atom = dimension;
+        std::vector<int> group;
+        std::vector<libMesh::Complex> phase;
+        double norm_squared = dimension;
+        if (cells > 0.0)
+        {
+          const auto* structure = _hamiltonian->get_atomistic_structure();
+          const auto& atoms = structure->get_structure_atoms();
+          if (atoms.empty() || atoms.size() != structure->get_N_without_H() ||
+              static_cast<std::size_t>(dimension) < atoms.size() || dimension % atoms.size() != 0)
+            throw SolveFailedException("KPM unfolding requires a uniform ETB orbital basis without passivation.");
+
+          // ETB stores each atom's spin-orbitals consecutively, all with the same Bloch phase.
+          orbitals_per_atom = dimension / atoms.size();
+          std::map<Atom::label_t, int> sublattices;
+          const double amplitude = 1.0 / std::sqrt(cells);
+          group.reserve(dimension);
+          for (const auto& atom : atoms)
+          {
+            const auto [it, inserted] = sublattices.try_emplace(atom.get_label(), groups);
+            if (inserted)
+              groups += orbitals_per_atom;
+            for (int orbital = 0; orbital < orbitals_per_atom; ++orbital)
+              group.push_back(it->second + orbital + 1);
+          }
+          phase.reserve(atoms.size() * requests.size());
+          for (const auto& request : requests)
+            for (const auto& atom : atoms)
+              phase.push_back(std::polar(amplitude, 0.1 * (request.point * libMesh::Point(atom.get_position()))));
+
+          // ETB divides each weight by the number of unfolding translations.
+          // A sublattice with fewer atoms contributes only its occupied sites.
+          norm_squared = static_cast<double>(dimension) / cells;
+        }
+
+        std::vector<std::int64_t> seeds;
+        seeds.reserve(requests.size());
+        for (const auto& request : requests)
+          seeds.push_back(request.seed);
+        // Keep the Lanczos interval independent of which projections were loaded from cache.
+        const auto bounds_seed = groups ? _seed : seeds.front();
+        std::vector<double> grouped_moments;
+        auto& moments = projections == 1 ? requests.front().sample.moments : grouped_moments;
+        moments.resize(static_cast<std::size_t>(_num_moments) * projections);
+        double center, half_width;
+        libMesh::Complex unused_value{};
+        int unused_column = 1;
         const int no_group = 0;
+        std::array<char, 256> error{};
         const int status = kpm_compute_moments(dimension, nonzeros, rows.data(),
             nonzeros ? columns.data() : &unused_column, nonzeros ? values.data() : &unused_value,
-            _num_moments, num_probes, &seed, &sample.center, &sample.half_width,
-            sample.moments.data(), _use_gpu, error.data(), error.size(), groups,
-            groups ? group.data() : &no_group, groups ? phase.data() : &unused_value, norm_squared,
-            _lanczos_steps, color_period, color_period > 1 ? color.data() : &no_group, block_size);
+            _num_moments, num_probes, projections, seeds.data(), bounds_seed, &center, &half_width,
+            moments.data(), _use_gpu, static_cast<int>(_cpu_parallel), error.data(), error.size(), groups,
+            groups ? group.data() : &no_group, groups ? phase.data() : &unused_value, orbitals_per_atom,
+            norm_squared, _lanczos_steps, color_period, color_period > 1 ? color.data() : &no_group, block_size);
         moment_seconds += elapsed_seconds(start);
         if (status != 0)
           throw SolveFailedException(error.front() ? std::string(error.data()) : kpm_error(status));
-        record.center = sample.center;
-        record.half_width = sample.half_width;
+
+        record.center = center;
+        record.half_width = half_width;
+        auto first = moments.begin();
+        for (const auto& request : requests)
+        {
+          request.sample.center = center;
+          request.sample.half_width = half_width;
+          if (projections > 1)
+          {
+            request.sample.moments.assign(first, first + _num_moments);
+            first += _num_moments;
+          }
+          request.record = record;
+        }
         return {};
       };
       rejection = compute();
@@ -1271,6 +1482,12 @@ Kpm::do_solve()
   if (root)
   {
     Messages::info(_use_gpu ? "KPM moment backend: CUDA" : "KPM moment backend: CPU");
+    if (!_use_gpu)
+    {
+      const char* mode = _cpu_parallel == CpuParallel::automatic ? "auto" :
+          (_cpu_parallel == CpuParallel::probe ? "probe" : "block");
+      Messages::info(std::string("KPM cpu_parallel = ") + mode);
+    }
 #ifdef _OPENMP
     const std::string moment_workers = _use_gpu ? "" :
         "moments " + std::to_string(omp_get_max_threads()) + ", ";
@@ -1469,7 +1686,8 @@ Kpm::do_solve()
       kpm::MomentFileRecord observed;
       try
       {
-        reason = compute_moments(point, point, 0.0, _seed, sample, observed, moment_seconds, cached);
+        reason = compute_moments(point, {{point, point, 0.0, _seed, sample, observed}},
+            moment_seconds, 0, 0, cached);
         if (root && reason.empty())
           source.dimension = observed.dimension;
       }
@@ -1615,7 +1833,9 @@ Kpm::do_solve()
       Messages::info(std::string("KPM ") + (dos_first ? "DOS" : "spectral function") +
           " k-points " + std::to_string(ids.size()) + ", still to compute " + std::to_string(count));
 
-    std::size_t computed = 0;
+    std::map<libMesh::Point, std::size_t> folded_indices;
+    std::vector<std::vector<std::size_t>> folded_jobs;
+    std::set<std::size_t> queued;
     for (const auto id : ids)
     {
       auto& job = jobs[id];
@@ -1632,18 +1852,45 @@ Kpm::do_solve()
           source.file.read(job.key, job.sample.moments);
           save_record(job.key, cached, job.sample.moments);
         });
+        job.ready = true;
       }
-      else
+      else if (queued.insert(id).second)
       {
-        if (root)
-          Messages::info(k_point_header(job.scaled, ++computed, count));
-        kpm::MomentFileRecord record;
-        compute_moments(job.point, job.folded, job.cells, moment_seed(_seed, job.key),
-            job.sample, record, moment_seconds);
-        if (save_requested)
-          root_operation([&] { save_record(job.key, record, job.sample.moments); });
+        const auto [it, inserted] = folded_indices.try_emplace(job.folded, folded_jobs.size());
+        if (inserted)
+          folded_jobs.emplace_back();
+        folded_jobs[it->second].push_back(id);
       }
-      job.ready = true;
+    }
+
+    if (root && !dos_first && !path.empty() && path.front().cells > 0.0)
+      Messages::info("KPM unfolding: assembling " + std::to_string(folded_jobs.size()) +
+          " supercell Hamiltonians for " + std::to_string(count) + " remaining reference k-points.");
+
+    std::size_t computed = 0;
+    for (const auto& group : folded_jobs)
+    {
+      std::vector<kpm::MomentFileRecord> records(group.size());
+      std::vector<MomentRequest> requests;
+      requests.reserve(group.size());
+      for (std::size_t i = 0; i < group.size(); ++i)
+      {
+        auto& job = jobs[group[i]];
+        requests.push_back({job.point, job.scaled, job.cells, moment_seed(_seed, job.key), job.sample, records[i]});
+      }
+      compute_moments(jobs[group.front()].folded, requests, moment_seconds, computed, count);
+      computed += group.size();
+      if (save_requested)
+        root_operation([&]
+        {
+          for (std::size_t i = 0; i < group.size(); ++i)
+          {
+            const auto& job = jobs[group[i]];
+            save_record(job.key, records[i], job.sample.moments);
+          }
+        });
+      for (const auto id : group)
+        jobs[id].ready = true;
     }
 
     pending &= ~selected;

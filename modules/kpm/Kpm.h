@@ -87,9 +87,19 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     void write_tetrahedron_dos(const std::vector<KPoint>& points,
         const std::vector<Tetrahedron>& tetrahedra, const MomentCache& samples,
         const std::vector<double>& energies, const std::vector<double>& reference_idos);
-    std::string compute_moments(const libMesh::Point& k, const libMesh::Point& folded, double cells,
-        std::int64_t seed, SpectrumMoments& sample, kpm::MomentFileRecord& record,
-        double& moment_seconds, const kpm::MomentFileRecord* validate = nullptr);
+    struct MomentRequest
+    {
+      const libMesh::Point& point;
+      const libMesh::Point& scaled;
+      double cells;
+      std::int64_t seed;
+      SpectrumMoments& sample;
+      kpm::MomentFileRecord& record;
+    };
+
+    std::string compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
+        double& moment_seconds, std::size_t processed, std::size_t total,
+        const kpm::MomentFileRecord* validate = nullptr);
 
     EigenvalueProblem* _hamiltonian = nullptr;
     std::string _atomistic_name;
@@ -108,6 +118,9 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     kpm::GmpOptions _gmp_options;
     bool _gmp_sampling = false;
     bool _write_k_mesh = false;
+    // Values passed to the Fortran moment kernel.
+    enum class CpuParallel { automatic = 0, probe = 1, block = 2 };
+    CpuParallel _cpu_parallel = CpuParallel::automatic;
     bool _use_gpu = false;
     bool _use_bsr = false;
     bool _colored_probes = false;

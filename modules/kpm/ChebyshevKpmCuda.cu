@@ -224,7 +224,8 @@ namespace
   }
 
   __global__ void project_probes(std::size_t count, int lanes, int probes, const int* group,
-      const cuDoubleComplex* phase, const cuDoubleComplex* reference, cuDoubleComplex* vectors)
+      const cuDoubleComplex* phase, int atoms, int orbitals_per_atom, int projections, int first_probe,
+      const cuDoubleComplex* reference, cuDoubleComplex* vectors)
   {
     const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int lane = index % lanes;
@@ -233,13 +234,16 @@ namespace
 
     const auto row = index / lanes;
     const int channel = group[row];
+    const auto projection = static_cast<std::size_t>((first_probe + lane) % projections);
+    const auto atom = row / orbitals_per_atom;
     vectors[index] = channel == 0 ? make_cuDoubleComplex(0.0, 0.0) :
-        cuCmul(phase[row], reference[static_cast<std::size_t>(channel - 1) * lanes + lane]);
+        cuCmul(phase[projection * atoms + atom], reference[static_cast<std::size_t>(channel - 1) * lanes + lane]);
   }
 
+  template <int Lanes>
   __device__ double2 warp_sum(double2 sum)
   {
-    for (int offset = warp_size / 2; offset > 0; offset /= 2)
+    for (int offset = warp_size / 2; offset >= Lanes; offset /= 2)
     {
       sum.x += __shfl_down_sync(0xffffffff, sum.x, offset);
       sum.y += __shfl_down_sync(0xffffffff, sum.y, offset);
@@ -247,30 +251,36 @@ namespace
     return sum;
   }
 
-  // Every thread in a block participates. The total is returned to thread zero.
+  // Every thread participates. Return one sum per interleaved probe lane.
+  template <int Lanes = 1>
   __device__ double2 block_sum(double2 sum)
   {
     constexpr int warps = threads / warp_size;
-    __shared__ double2 warp_sums[warps];
+    __shared__ double2 warp_sums[warps * Lanes];
     const int lane = threadIdx.x % warp_size;
     const int warp = threadIdx.x / warp_size;
 
-    sum = warp_sum(sum);
-    if (lane == 0)
-      warp_sums[warp] = sum;
+    sum = warp_sum<Lanes>(sum);
+    if (lane < Lanes)
+      warp_sums[warp * Lanes + lane] = sum;
     __syncthreads();
 
     if (warp == 0)
     {
-      sum = lane < warps ? warp_sums[lane] : make_double2(0.0, 0.0);
-      sum = warp_sum(sum);
+      sum = make_double2(0.0, 0.0);
+      for (int i = lane; i < warps * Lanes; i += warp_size)
+      {
+        sum.x += warp_sums[i].x;
+        sum.y += warp_sums[i].y;
+      }
+      sum = warp_sum<Lanes>(sum);
     }
     return sum;
   }
 
   template <int Lanes>
   __global__ void advance_probes(SparseMatrix matrix, int n, int probes, bool first_step,
-      const cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial)
+      bool separate_projections, const cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial)
   {
     double2 products = make_double2(0.0, 0.0);
     const int lane = threadIdx.x % Lanes;
@@ -330,53 +340,71 @@ namespace
       }
     }
 
-    const auto sums = block_sum(products);
-    if (threadIdx.x == 0)
-      partial[blockIdx.x] = sums;
+    if (separate_projections)
+    {
+      const auto sums = block_sum<Lanes>(products);
+      if (threadIdx.x < Lanes)
+        partial[blockIdx.x * Lanes + lane] = sums;
+    }
+    else
+    {
+      const auto sums = block_sum(products);
+      if (threadIdx.x == 0)
+        partial[blockIdx.x] = sums;
+    }
   }
 
   __global__ void reduce_products(const double2* partial, int blocks, int first_step,
-      int num_moments, double* products)
+      int num_moments, int first_probe, int projections, int probes, int partial_lanes, double* products)
   {
     const int slot = blockIdx.x;
+    const int first_lane = blockIdx.y;
+    const int lanes_to_sum = projections > 1 ? probes : 1;
     double2 sum = make_double2(0.0, 0.0);
     for (int i = threadIdx.x; i < blocks; i += blockDim.x)
     {
-      const auto value = partial[slot * blocks + i];
-      sum.x += value.x;
-      sum.y += value.y;
+      for (int lane = first_lane; lane < lanes_to_sum; lane += projections)
+      {
+        const auto value = partial[(slot * blocks + i) * partial_lanes + lane];
+        sum.x += value.x;
+        sum.y += value.y;
+      }
     }
 
     sum = block_sum(sum);
     if (threadIdx.x == 0)
     {
+      const auto projection = static_cast<std::size_t>((first_probe + first_lane) % projections);
+      double* projected_products = products + projection * num_moments;
       const int step = first_step + slot;
-      products[2 * step - 1] += sum.x;
+      projected_products[2 * step - 1] += sum.x;
       if (step <= (num_moments - 1) / 2)
-        products[2 * step] += sum.y;
+        projected_products[2 * step] += sum.y;
     }
   }
 
   template <int Lanes>
   void compute_batch(const SparseMatrix& matrix, int n, int probes, int num_moments,
-      cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial,
+      int first_probe, int projections, cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial,
       double* products, cudaStream_t stream)
   {
     const auto rows_per_block = threads / Lanes;
     const int blocks = std::min(max_blocks, 1 + (n - 1) / rows_per_block);
     const int num_steps = num_moments / 2;
+    const int partial_lanes = projections > 1 ? Lanes : 1;
     for (int step = 1; step <= num_steps; ++step)
     {
       const int slot = (step - 1) % steps_per_reduction;
       advance_probes<Lanes><<<blocks, threads, 0, stream>>>(matrix, n, probes, step == 1,
-          current, previous, partial + slot * blocks);
+          projections > 1, current, previous, partial + slot * blocks * partial_lanes);
       check_cuda(cudaGetLastError(), "launch Chebyshev recurrence");
       std::swap(current, previous);
 
       if (slot + 1 == steps_per_reduction || step == num_steps)
       {
-        reduce_products<<<slot + 1, threads, 0, stream>>>(
-            partial, blocks, step - slot, num_moments, products);
+        const dim3 grid(slot + 1, std::min(probes, projections));
+        reduce_products<<<grid, threads, 0, stream>>>(
+            partial, blocks, step - slot, num_moments, first_probe, projections, probes, partial_lanes, products);
         check_cuda(cudaGetLastError(), "launch moment reduction");
       }
     }
@@ -408,9 +436,9 @@ namespace
 
   void compute_moments(int n, int nnz, const int* rows, const int* columns, const void* values,
       const double* diagonal, const int* mirror_rows, const int* mirror_columns,
-      const int* mirror_entries, int num_moments, int num_probes, std::int64_t* seed,
-      double* moments, int groups, const int* group, const void* phase, double trace_weight,
-      int color_period, const int* color, int block_size)
+      const int* mirror_entries, int num_moments, int num_probes, int projections, const std::int64_t* initial_seeds,
+      double* moments, int groups, const int* group, const void* phase, int orbitals_per_atom,
+      double trace_weight, int color_period, const int* color, int block_size)
   {
     const Stream stream;
     const auto queue = stream.get();
@@ -446,45 +474,51 @@ namespace
 
     const std::size_t projected_rows = groups > 0 ? n : 0;
     const DeviceArray<int> d_group(projected_rows);
-    const DeviceArray<cuDoubleComplex> d_phase(projected_rows);
+    const int atoms = n / orbitals_per_atom;
+    const auto phase_count = groups > 0 ? static_cast<std::size_t>(atoms) * projections : 0;
+    const DeviceArray<cuDoubleComplex> d_phase(phase_count);
     d_group.upload(group, projected_rows, queue);
-    d_phase.upload(phase, projected_rows, queue);
+    d_phase.upload(phase, phase_count, queue);
     const std::size_t colored_rows = color_period > 1 ? n : 0;
     const DeviceArray<int> d_color(colored_rows);
     d_color.upload(color, colored_rows, queue);
     const int random_size = groups > 0 ? groups : n;
     const int chunks = 1 + (random_size - 1) / rows_per_seed;
+    const int total_probes = num_probes * projections;
+    const auto moment_count = static_cast<std::size_t>(num_moments) * projections;
+    const DeviceArray<double> products(moment_count);
     std::size_t free_device_bytes, total_device_bytes;
     check_cuda(cudaMemGetInfo(&free_device_bytes, &total_device_bytes), "query device memory");
     const auto lane_bytes = 2 * static_cast<std::size_t>(n) * sizeof(cuDoubleComplex) +
         static_cast<std::size_t>(chunks) * sizeof(std::uint64_t) +
-        static_cast<std::size_t>(num_moments) * sizeof(double) + steps_per_reduction * max_blocks * sizeof(double2);
+        steps_per_reduction * max_blocks * sizeof(double2);
     int batch_limit = max_probe_lanes;
     while (batch_limit > 1 &&
-        static_cast<std::size_t>(probe_lanes(std::min(num_probes, batch_limit))) > free_device_bytes / lane_bytes)
+        static_cast<std::size_t>(probe_lanes(std::min(total_probes, batch_limit))) > free_device_bytes / lane_bytes)
       batch_limit /= 2;
-    const auto max_lanes = static_cast<std::size_t>(probe_lanes(std::min(num_probes, batch_limit)));
+    const auto max_lanes = static_cast<std::size_t>(probe_lanes(std::min(total_probes, batch_limit)));
     std::vector<std::uint64_t> seeds(chunks * max_lanes);
     const DeviceArray<std::uint64_t> d_seeds(seeds.size());
     const DeviceArray<cuDoubleComplex> current(n * max_lanes), previous(n * max_lanes);
-    const DeviceArray<double2> partial(steps_per_reduction * max_blocks);
-    const DeviceArray<double> products(num_moments);
-    const std::size_t moment_bytes = static_cast<std::size_t>(num_moments) * sizeof(double);
+    const DeviceArray<double2> partial(steps_per_reduction * max_blocks * (projections > 1 ? max_lanes : 1));
+    const std::size_t moment_bytes = moment_count * sizeof(double);
     check_cuda(cudaMemsetAsync(products.get(), 0, moment_bytes, queue), "clear moment sums");
 
-    auto state = static_cast<std::uint64_t>(*seed);
-    auto cycle_seed = state;
-    for (int first_probe = 0; first_probe < num_probes; )
+    std::vector<std::uint64_t> states(initial_seeds, initial_seeds + projections);
+    auto cycle_seeds = states;
+    for (int first_probe = 0; first_probe < total_probes; )
     {
-      const int probes = std::min(batch_limit, num_probes - first_probe);
+      const int probes = std::min(batch_limit, total_probes - first_probe);
       const int lanes = probe_lanes(probes);
       // Save chunk starts in CPU probe order so seeds match across backends and k-points.
       for (int lane = 0; lane < probes; ++lane)
       {
-        const bool new_cycle = (first_probe + lane) % color_period == 0;
+        const int probe = first_probe + lane;
+        const int projection = probe % projections;
+        const bool new_cycle = (probe / projections) % color_period == 0;
         if (new_cycle)
-          cycle_seed = state;
-        auto lane_state = cycle_seed;
+          cycle_seeds[projection] = states[projection];
+        auto lane_state = cycle_seeds[projection];
         for (int chunk = 0; chunk < chunks; ++chunk)
         {
           seeds[static_cast<std::size_t>(chunk) * lanes + lane] = lane_state;
@@ -493,7 +527,7 @@ namespace
             lane_state = next_random_state(lane_state);
         }
         if (new_cycle)
-          state = lane_state;
+          states[projection] = lane_state;
       }
 
       const auto seed_count = static_cast<std::size_t>(chunks) * lanes;
@@ -507,40 +541,42 @@ namespace
         const auto count = projected_rows * lanes;
         const int blocks = 1 + (count - 1) / threads;
         project_probes<<<blocks, threads, 0, queue>>>(count, lanes, probes,
-            d_group.get(), d_phase.get(), previous.get(), current.get());
+            d_group.get(), d_phase.get(), atoms, orbitals_per_atom, projections, first_probe,
+            previous.get(), current.get());
         check_cuda(cudaGetLastError(), "launch Bloch projection");
       }
 
       switch (lanes)
       {
         case 1:
-          compute_batch<1>(matrix, n, probes, num_moments, current.get(), previous.get(),
+          compute_batch<1>(matrix, n, probes, num_moments, first_probe, projections, current.get(), previous.get(),
               partial.get(), products.get(), queue);
           break;
         case 2:
-          compute_batch<2>(matrix, n, probes, num_moments, current.get(), previous.get(),
+          compute_batch<2>(matrix, n, probes, num_moments, first_probe, projections, current.get(), previous.get(),
               partial.get(), products.get(), queue);
           break;
         case 4:
-          compute_batch<4>(matrix, n, probes, num_moments, current.get(), previous.get(),
+          compute_batch<4>(matrix, n, probes, num_moments, first_probe, projections, current.get(), previous.get(),
               partial.get(), products.get(), queue);
           break;
         case 8:
-          compute_batch<8>(matrix, n, probes, num_moments, current.get(), previous.get(),
+          compute_batch<8>(matrix, n, probes, num_moments, first_probe, projections, current.get(), previous.get(),
               partial.get(), products.get(), queue);
           break;
       }
 
       first_probe += probes;
-      if (first_probe < num_probes)
+      if (first_probe < total_probes)
         check_cuda(cudaStreamSynchronize(queue), "finish probe batch");
     }
 
     check_cuda(cudaMemcpyAsync(moments, products.get(), moment_bytes, cudaMemcpyDeviceToHost, queue),
         "copy moment sums to host");
     check_cuda(cudaStreamSynchronize(queue), "finish moment expansion");
-    normalize_products(moments, num_moments, num_probes, trace_weight);
-    std::memcpy(seed, &state, sizeof(state));
+    for (int projection = 0; projection < projections; ++projection)
+      normalize_products(moments + static_cast<std::size_t>(projection) * num_moments,
+          num_moments, num_probes, trace_weight);
   }
 }
 
@@ -563,16 +599,16 @@ extern "C" int kpm_cuda_device(char* error, int error_size)
 
 extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* columns,
     const void* values, const double* diagonal, const int* mirror_rows, const int* mirror_columns,
-    const int* mirror_entries, int num_moments, int num_probes, std::int64_t* seed,
+    const int* mirror_entries, int num_moments, int num_probes, int projections, const std::int64_t* seeds,
     double* moments, char* error, int error_size,
-    int groups, const int* group, const void* phase, double trace_weight,
+    int groups, const int* group, const void* phase, int orbitals_per_atom, double trace_weight,
     int color_period, const int* color, int block_size)
 {
   try
   {
     compute_moments(n, nnz, rows, columns, values, diagonal, mirror_rows, mirror_columns,
-        mirror_entries, num_moments, num_probes, seed, moments, groups, group, phase, trace_weight,
-        color_period, color, block_size);
+        mirror_entries, num_moments, num_probes, projections, seeds, moments, groups, group, phase,
+        orbitals_per_atom, trace_weight, color_period, color, block_size);
     return 0;
   }
   catch (const CudaError& failure)

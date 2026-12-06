@@ -124,6 +124,14 @@ whichever output needs the fewest outstanding moment sets first.
    provider's root MPI rank. Use ``CUDA_VISIBLE_DEVICES`` to select the
    device. KPM reports an error if the requested CUDA backend is unavailable.
 
+``cpu_parallel``
+   Selects the CPU Chebyshev kernel. ``probe`` assigns independent matrix–vector
+   products to OpenMP workers. ``block`` applies the matrix to several probes
+   together when the workspace permits. ``auto`` (default) selects blocks when
+   enough work can be distributed across matrix rows to use at least as many
+   workers as the independent products. The option applies to grouped unfolding
+   and to single points. CUDA uses its own scheduling.
+
 ``num_energy_points``
    Number of equally spaced energy nodes, including both endpoints.
    Default ``1001``. The spectral function uses these nodes. The DOS uses
@@ -356,15 +364,21 @@ options as the Hamiltonian provider's dispersion. For example ::
 
 By default, :math:`A(\mathbf{k},E)` is the trace of the Jackson-broadened
 spectral density at each point in the simulation cell Brillouin zone.
-For a 3D periodic ETB supercell, set ``unfold_to = region_name`` inside
-``Dispersion`` to sample the Brillouin zone of the material of that
-region. The reference lattice must be commensurate with the supercell.
-Use a common ordered spin-orbital basis on all atoms and an
-unpassivated supercell. Each sublattice label must identify one site
-per reference cell. The Chebyshev moments use probes projected onto
-reference Bloch orbitals, grouped by sublattice and spin-orbital
-offset. The unfolding weights use the same phase and cell-count
-normalization as ETB band unfolding.
+For an atomistic ETB supercell, set ``unfold_to = region_name`` inside
+``Dispersion``, or define the reference material in an ``unfold_to``
+sub-block as in ETB. KPM builds the reference path, applies ETB's lattice
+transformation for strained supercells, and folds the path using the same
+reciprocal translations and Brillouin zone test. The options
+``write_PC_mesh``, ``write_SC_mesh``, and ``write_k_points`` have the same
+purpose as in ETB.
+
+For each folded supercell point, KPM builds and rescales one Hamiltonian
+and expands the probes for all its reference k-points together. Each
+reference k-point retains its own probes and projected moments. The
+phase uses the actual atom positions and the normalization is the
+number of unfolding translations, as in ETB. KPM requires an unpassivated supercell with a common ordered
+spin-orbital basis, so that orbital indices can be matched by their
+offset within each atom.
 
 ``kpm_A(k,E).dat`` contains one scan per k-point, separated by a blank
 line. The first three columns are cumulative k-path distance
@@ -380,12 +394,9 @@ Parallel execution
 
 Set ``OMP_NUM_THREADS`` before launching TiberCAD to control CPU
 parallelism. The CSR export follows the Hamiltonian provider's MPI
-communicator. On its root rank the Chebyshev expansion uses independent
-sparse matrix-vector products for small matrices and runs different random
-vectors on different OpenMP workers. For larger matrices with multiple
-random vectors, KPM can apply CSR to blocks of up to eight vectors. It
-selects the block path when there are enough rows and entries to keep at
-least as many workers active as the independent products. For triangular CSR
+communicator. On its root rank the CPU Chebyshev expansion runs independent
+sparse matrix-vector products across probes or applies CSR to blocks of up to
+eight probes. The ``cpu_parallel`` option controls this choice. For triangular CSR
 the block path indexes the implied conjugate entries without copying the
 matrix values. If the extra workspace cannot be allocated, KPM uses the
 independent matrix-vector products. Both paths use the same random vector
