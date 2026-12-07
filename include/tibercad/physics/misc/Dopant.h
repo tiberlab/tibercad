@@ -28,7 +28,6 @@
 #define TC_DOPANT_H
 
 #include "tibercad/base/ModelOptions.h"
-#include "tibercad/base/tiber_dll.h"
 
 #include <string>
 
@@ -42,6 +41,25 @@ class Point;
 
 
 //! Describes a dopant with a single energy level
+/*!
+ * Uses the standard formula for incomplete ionization, given by: 
+ * \f[
+ * N_d^+ = \frac{N_d}{1 + g \exp{(E_F - E_d) \over kT}}
+ * \f]
+ * where \f$N_d\f$ is the doping density, \f$E_F\f$ is the Fermi level,
+ * \f$E_d\f$ is the energy level of the dopant, \f$k\f$ is the
+ * Boltzmann constant, \f$T\f$ is the temperature.
+ * \f$E_d\f$ is given as the distance from the corresponding band edge.
+ * The g factor is the degeneracy factor, which is 2
+ * for donors and 4 for acceptors.
+ * The doping density can be a function of the position, which is
+ * given by a profile function. The profile function is a subclass of
+ * ExternalProfile, which can be created from a file or from a function.
+ * The doping level can also be a function of the doping density, which is given by
+ * \f[
+ * E_d = E_{d0} - \alpha N_d^{1/3}
+ * \f].
+ */
 class Dopant
 {
 
