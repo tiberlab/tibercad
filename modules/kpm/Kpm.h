@@ -82,6 +82,9 @@ class TC_DLLOCAL Kpm : public SimulationInterface
         const MomentCache& samples, const std::vector<double>& energies);
     void write_spectral_function(const std::vector<KPathPoint>& path, const MomentCache& samples,
         const std::vector<double>& energies);
+    void report_spectral_gap(const std::vector<KPathPoint>& path,
+        const std::vector<double>& energies, const std::vector<double>& valence,
+        const std::vector<double>& conduction) const;
     std::vector<KPoint> build_k_grid(std::vector<Tetrahedron>& tetrahedra);
     std::vector<GapInterval> find_tetrahedron_gaps(const std::vector<KPoint>& points,
         const MomentCache& samples) const;
@@ -127,6 +130,9 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     bool _use_bsr = false;
     bool _colored_probes = false;
     bool _custom_energy_range = false;
+    bool _detect_band_gap = false;
+    double _guess_midgap_energy = 0.0;
+    double _band_edge_peak_threshold = 0.01;
     double _tetrahedron_gap_energy = 0.0;
     int _tetrahedron_quantiles = 0;
     bool _custom_tetrahedron_gap = false;

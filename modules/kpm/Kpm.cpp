@@ -879,6 +879,18 @@ Kpm::do_init()
     _energy_max = window[1];
   }
 
+  _detect_band_gap = get_options().find_option("guess_midgap_energy");
+  if (_detect_band_gap)
+  {
+    _guess_midgap_energy = get_option("guess_midgap_energy", 0.0);
+    if (!std::isfinite(_guess_midgap_energy))
+      throw InitFailedException("KPM guess_midgap_energy must be finite (eV).");
+    _band_edge_peak_threshold = get_option("band_edge_peak_threshold", 0.01);
+    if (!std::isfinite(_band_edge_peak_threshold) ||
+        _band_edge_peak_threshold < 0.0 || _band_edge_peak_threshold >= 1.0)
+      throw InitFailedException("KPM band_edge_peak_threshold must be in [0, 1).");
+  }
+
   if (_plot_spectral_function && !sampling.has_submodel("Dispersion") &&
       !get_options().has_submodel("Dispersion"))
     throw InitFailedException("KPM spectral_function requires a Dispersion block with a k-path.");
@@ -2659,6 +2671,17 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
          << " from Chebyshev KPM with Jackson damping\n"
          << "# k distance (nm^-1)   Energy (eV)   A(k,E) (states/eV)   kx   ky   kz (nm^-1)\n";
 
+  const bool detect_gap = _detect_band_gap &&
+      _guess_midgap_energy > energies.front() && _guess_midgap_energy < energies.back();
+  if (_detect_band_gap && !detect_gap)
+    Messages::warning("KPM band-edge detection skipped: guess_midgap_energy must lie inside the spectral energy grid.");
+  std::vector<double> valence, conduction;
+  if (detect_gap)
+  {
+    valence.assign(path.size(), -std::numeric_limits<double>::infinity());
+    conduction.assign(path.size(), std::numeric_limits<double>::infinity());
+  }
+
   // Reconstruct bounded batches in parallel and write them in path order.
   const int workers = worker_count(path.size());
   std::vector<std::vector<double>> dos(workers, std::vector<double>(_num_energies));
@@ -2678,6 +2701,46 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
     for (std::size_t i = 0; i < count; ++i)
     {
       const auto& point = path[first + i];
+      if (detect_gap)
+      {
+        // Treat a flat-topped maximum as one peak. Grid endpoints cannot
+        // establish a local maximum because one side of the peak is missing.
+        const auto& spectrum = dos[i];
+        const double peak_floor = _band_edge_peak_threshold *
+            std::max(0.0, *std::max_element(spectrum.begin(), spectrum.end()));
+        for (std::size_t begin = 1; begin + 1 < energies.size(); )
+        {
+          std::size_t end = begin;
+          while (end + 1 < energies.size() && spectrum[end + 1] == spectrum[begin])
+            ++end;
+          if (end + 1 < energies.size() && spectrum[begin] > 0.0 &&
+              spectrum[begin] > spectrum[begin - 1] && spectrum[end] > spectrum[end + 1])
+          {
+            // Jackson tails have small positive oscillatory maxima inside a
+            // gap. Require contrast above the adjacent valleys to distinguish
+            // resolved peaks from these ripples and from a smooth background.
+            std::size_t left = begin, right = end;
+            while (left > 0 && spectrum[left - 1] <= spectrum[left])
+              --left;
+            while (right + 1 < spectrum.size() && spectrum[right + 1] <= spectrum[right])
+              ++right;
+            const double contrast = spectrum[begin] - std::max(spectrum[left], spectrum[right]);
+            if (contrast <= peak_floor)
+            {
+              begin = end + 1;
+              continue;
+            }
+            const double peak = 0.5 * (energies[begin] + energies[end]);
+            if (peak <= _guess_midgap_energy ||
+                (energies[begin] <= _guess_midgap_energy && _guess_midgap_energy <= energies[end]))
+              valence[first + i] = std::max(valence[first + i], peak);
+            if (peak >= _guess_midgap_energy ||
+                (energies[begin] <= _guess_midgap_energy && _guess_midgap_energy <= energies[end]))
+              conduction[first + i] = std::min(conduction[first + i], peak);
+          }
+          begin = end + 1;
+        }
+      }
       for (int j = 0; j < _num_energies; ++j)
         output << point.distance << ' ' << energies[j] << ' ' << dos[i][j] << ' '
                << point.cartesian(0) << ' ' << point.cartesian(1) << ' ' << point.cartesian(2) << '\n';
@@ -2688,6 +2751,83 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
   output.close();
   if (!output)
     throw SolveFailedException("Cannot finish writing '" + filename + "'.");
+  if (detect_gap)
+    report_spectral_gap(path, energies, valence, conduction);
+}
+
+void
+Kpm::report_spectral_gap(const std::vector<KPathPoint>& path,
+    const std::vector<double>& energies, const std::vector<double>& valence,
+    const std::vector<double>& conduction) const
+{
+  const auto v = static_cast<std::size_t>(std::max_element(valence.begin(), valence.end()) - valence.begin());
+  const auto c = static_cast<std::size_t>(std::min_element(conduction.begin(), conduction.end()) - conduction.begin());
+  if (!std::isfinite(valence[v]) || !std::isfinite(conduction[c]))
+  {
+    Messages::warning("KPM band-edge detection incomplete: no significant interior spectral peak on one or both sides of guess_midgap_energy. Check the energy window, resolution and band_edge_peak_threshold.");
+    return;
+  }
+  double step = 0.0;
+  for (std::size_t i = 1; i < energies.size(); ++i)
+    step = std::max(step, energies[i] - energies[i - 1]);
+  const double tolerance = 2.0 * step;
+  const double gap = conduction[c] - valence[v];
+  const auto describe = [&](std::size_t index, double energy)
+  {
+    std::ostringstream text;
+    const auto& k = path[index].scaled;
+    text << std::setprecision(10) << "E = " << energy << " eV at k = ("
+         << k(0) << ", " << k(1) << ", " << k(2) << ")";
+    return text.str();
+  };
+  Messages::info("VBE: " + describe(v, valence[v]));
+  Messages::info("CBE: " + describe(c, conduction[c]));
+  const auto report_gap = [&](const char* type)
+  {
+    std::ostringstream text;
+    text << std::setprecision(10) << "Gap: E = " << gap << " eV (" << type << ")";
+    Messages::info(text.str());
+  };
+  if (std::abs(valence[v] - _guess_midgap_energy) <= tolerance &&
+      std::abs(conduction[c] - _guess_midgap_energy) <= tolerance)
+  {
+    report_gap("unresolved");
+    Messages::warning("KPM guess_midgap_energy may lie outside a gap: both nearest peaks are within two energy-grid steps of the guess. Gap type is unresolved.");
+    return;
+  }
+  if (gap <= tolerance)
+  {
+    report_gap("unresolved");
+    Messages::warning("KPM spectral gap is unresolved at the current energy-grid resolution.");
+    return;
+  }
+
+  // Include all near-degenerate edge candidates. A common sampled k supports
+  // a direct gap within the energy-grid tolerance, even if the absolute
+  // extrema occur at different nodes because of rounding or stochastic noise.
+  std::vector<std::size_t> v_nodes, c_nodes;
+  for (std::size_t i = 0; i < path.size(); ++i)
+  {
+    if (valence[v] - valence[i] <= tolerance)
+      v_nodes.push_back(i);
+    if (conduction[i] - conduction[c] <= tolerance)
+      c_nodes.push_back(i);
+    if (std::isfinite(valence[i]) && std::isfinite(conduction[i]) &&
+        conduction[i] - valence[i] - gap <= tolerance)
+    {
+      report_gap("direct");
+      return;
+    }
+  }
+  for (const auto vi : v_nodes)
+    for (const auto ci : c_nodes)
+      if (vi + 1 == ci || ci + 1 == vi)
+      {
+        report_gap("unresolved");
+        Messages::warning("KPM direct/indirect classification is unresolved on the k-grid: near-edge candidates occupy neighboring path nodes.");
+        return;
+      }
+  report_gap("indirect");
 }
 
 std::vector<Kpm::GapInterval>

@@ -372,6 +372,28 @@ reciprocal translations and Brillouin zone test. The options
 ``write_PC_mesh``, ``write_SC_mesh``, and ``write_k_points`` have the same
 purpose as in ETB.
 
+Set ``guess_midgap_energy = E`` (eV) in the KPM module to detect
+band-edge candidates from the spectral peaks along the sampled k-path,
+with or without unfolding. Detection is disabled when the keyword is
+omitted. KPM selects the highest peak below the guess and the lowest peak
+above it across all path points. Interior local maxima are filtered by
+their contrast above the higher of their two adjacent valleys. The minimum
+contrast is ``band_edge_peak_threshold`` times the maximum spectral value
+at that k (default ``0.01``, accepted range ``[0, 1)``). This suppresses
+small Jackson-tail ripples inside a gap. Lowering the threshold retains
+weaker unfolded features but admits more ripples. Flat maxima are represented
+by their midpoint. The log reports the threshold used.
+
+The log reports VBE/CBE energies with fractional k-path coordinates and
+the peak-to-peak gap as three lines labelled VBE, CBE and Gap. Gap type
+is direct, indirect or unresolved. Resolution warnings appear separately.
+Two energy-grid steps are used for near-edge comparisons and the warning
+that the guess may lie outside a gap. A common sampled k with a vertical
+gap within that tolerance of the minimum supports a direct classification.
+Adjacent near-edge k samples give an unresolved classification; separated
+candidate sets give an indirect classification on the sampled path.
+KPM broadening, stochastic noise and unsampled k points affect this estimate.
+
 Set ``optimize_unfolding_nodes = true`` inside ``Dispersion`` to adjust
 ``number_of_nodes`` to a nearby mesh that reuses supercell Hamiltonians.
 The default is ``false``. A tuple specifies nodes per segment. A scalar
