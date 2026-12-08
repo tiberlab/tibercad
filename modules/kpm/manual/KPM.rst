@@ -5,7 +5,8 @@ Kernel Polynomial Method
 
 The ``kpm`` module calculates the density of states (DOS) and integrated
 density of states (IDOS) of a sparse Hamiltonian. It can also calculate
-its momentum-resolved spectral function. It uses stochastic
+its momentum-resolved spectral function and atom-resolved local density
+of states (LDOS). Total traces use stochastic
 Chebyshev moments and Jackson damping. The calculation uses matrix–vector
 products and requires no eigenvalues or eigenvectors. See [KPMWeisse]_
 for the expansion and the Jackson kernel.
@@ -71,14 +72,103 @@ named ``bulk`` and a region named ``Quantum``. The simulation named
     resultpath = output
   }
 
+
+Atom-resolved LDOS
+------------------
+
+For example, add these module-level options to the example above ::
+
+  plot = (dos, ldos)
+  ldos_atom_list = (Ga, N, 25:40, 100)
+  tetrahedron = true
+
+The initial implementation supports ``empirical_tb`` with an identical,
+consecutive spin-orbital basis on every atom, without hydrogen passivation.
+LDOS sums all basis-orbital spectral measures of each selected atom.
+Jackson damping and IDOS differences give nonnegative bin-averaged LDOS,
+up to numerical roundoff. Selecting every atom costs one recurrence per
+Hamiltonian basis orbital and can be more expensive than stochastic DOS.
+Select only the atoms needed when working with large cells.
+
+Atomic LDOS is not generally invariant under spatial symmetries that
+permute atoms. LDOS therefore uses its own quadrature: for wedge sampling,
+it covers the full periodic reciprocal cell with the requested subdivisions;
+for GMP, it disables spatial symmetry reduction while retaining explicitly
+requested time reversal (which must be valid for the Hamiltonian).
+Enabling LDOS does not change the DOS grid, shift, weights or symmetry options.
+The log reports DOS and LDOS integration point counts separately. LDOS may
+need more points than DOS; these points never enter the DOS quadrature.
+
+LDOS tetrahedron integration evaluates a total-spectrum reference on its
+own mesh vertices. All selected atoms share that reference's quantile
+energies and gap splits; local CDF differences give the mass of each atom
+in those common intervals. DOS and LDOS retain their own tetrahedra and
+integration weights. The atomic projection is interpolated
+linearly at the tetrahedron vertices, using positive barycentric weights.
+This remains a KPM spectral-quantile approximation, not an eigenstate-resolved
+PDOS. Increase both ``num_moments`` and ``tetrahedron_quantiles`` to check
+its energy convergence, as well as refining the k-grid.
+
+LDOS is not saved in the moment cache. Its auxiliary total-spectrum moments
+can reuse matching total/spectral moments from the current run or the cache.
+Each reference k-point is computed only once even when outputs overlap.
+Each LDOS pass builds H(k) once for all selected atoms; a separate total-trace
+reference pass can be needed beforehand. Jackson-only LDOS skips that reference pass when
+``energy_window`` is explicit or the requested DOS already supplies the
+energy grid. With both DOS and LDOS requested, their output energy bins
+match; automatic limits are obtained from DOS without changing its sampling.
+The recurrence workspace and atom moment batches are bounded. Large output
+accumulators use automatically removed temporary disk storage, so sufficient
+free disk space is needed. No Chebyshev vectors are retained between batches.
+
+``kpm_ldos.dat`` contains geometry in comment records followed by one wide
+numeric table. Energy bins match ``kpm_dos.dat``. For selected atoms 1 (Ga)
+and 35 (N), the column header with tetrahedra enabled is ::
+
+  # columns: E_eV Ga1(J) N35(J) Ga1(T) N35(T)
+
+``J`` means Jackson and ``T`` means tetrahedron. All Jackson columns precede
+all tetrahedron columns. Atom indices retain their original 1-based values;
+geometry coordinates are in angstrom and LDOS is in states/eV/atom.
+DOS remains in ``kpm_dos.dat`` and always uses its original total-trace
+estimator and quadrature. LDOS never overwrites that file, even when all
+atoms are selected. The sum of all atomic LDOS approaches DOS as the two
+quadratures converge and trace/quantile errors decrease; their finite-grid
+results need not agree exactly. Selecting only some atoms gives a partial
+rather than total density of states.
+
+Gnuplot ignores the geometry comments, for example ::
+
+  plot 'kpm_ldos.dat' using 1:2 with lines title 'Ga1(J)'
+
+The generated ``kpm_ldos.spt`` reads this same data file in Jmol, reconstructs
+the selected atoms, and colors them by ``property_ldos`` at the nearest
+energy bin. Edit ``ldosEnergy`` and ``ldosMethod`` (``J`` or ``T``) at the top,
+then run from the output directory ::
+
+  jmol -s kpm_ldos.spt
+
+The property ``property_original_index`` preserves the input atom indices.
+The viewer shows atomic values, not a continuous real-space orbital density.
+
 Options
 -------
 
 ``plot``
    List of outputs. The default is ``(dos)``. Select
    ``(spectral_function)`` for a k-path spectrum or
-   ``(dos, spectral_function)`` for both. Only ``dos`` uses the Brillouin-zone
+   ``(dos, spectral_function)`` for both. Add ``ldos`` for atom-resolved spectra,
+   for example ``plot = (dos, ldos)``. DOS and LDOS use the Brillouin-zone
    integration mesh and the ``tetrahedron`` option.
+
+``ldos_atom_list``
+   Module-level atom selection, default ``all``. Accepts chemical elements
+   such as ``(Ga, N)``, 1-based original atom indices such as ``(1, 25, 100)``,
+   or inclusive ranges such as ``(1:10, 13:19, 99)``. These forms may be mixed.
+   Repeated selections are deduplicated and sorted by original atom index.
+   Absent elements and out-of-range indices are ignored with warnings;
+   valid indices within a partially out-of-range interval are retained.
+   An empty selection skips LDOS. Ignored unless ``plot`` includes ``ldos``.
 
 ``hamiltonian``
    Required name of the Hamiltonian provider simulation.
@@ -134,8 +224,8 @@ whichever output needs the fewest outstanding moment sets first.
 
 ``num_energy_points``
    Number of equally spaced energy nodes, including both endpoints.
-   Default ``1001``. The spectral function uses these nodes. The DOS uses
-   the bins between adjacent nodes. Finer sampling does not increase
+   Default ``1001``. The spectral function uses these nodes. DOS and LDOS
+   use the bins between adjacent nodes. Finer sampling does not increase
    energy resolution.
 
 ``num_moments``
@@ -146,7 +236,10 @@ whichever output needs the fewest outstanding moment sets first.
 
 ``num_random_vectors``
    Number of random-phase vectors for the stochastic trace per k-point.
-   Default ``8``. Increase it to reduce trace sampling error.
+   Default ``8``. Increase it to reduce trace sampling error. LDOS uses each
+   selected atom's orbital basis vectors, independently of this count.
+   A stochastic total trace can still be needed to set the common energy
+   range and tetrahedron quantiles.
 
 ``spectral_bounds``
    ``gershgorin`` (default) or ``lanczos``. Lanczos runs a short CPU
@@ -216,7 +309,9 @@ in the nested block take precedence.
    output directory with Cartesian reciprocal coordinates (nm\ :sup:`-1`).
    The wedge method exports the mesh. GMP exports the full periodic
    point set with the integration weight on each representative.
-   Export also works when ``dos`` is omitted from ``plot``.
+   Export also works when ``dos`` is omitted from ``plot``. With LDOS enabled,
+   ``kpm_ldos_k_mesh.msh`` additionally records its separate quadrature mesh;
+   ``kpm_k_mesh.msh`` retains the requested DOS sampling.
 
 ``tetrahedron``
    Boolean. Set to ``true`` to add the tetrahedron DOS with either

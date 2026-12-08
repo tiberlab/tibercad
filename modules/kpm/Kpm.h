@@ -73,7 +73,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     const AtomisticStructure* kspace_structure();
     const ModelOptions& sampling_options() const;
     const ModelOptions& dispersion_options() const;
-    std::vector<KPoint> build_gmp_grid(std::vector<Tetrahedron>& tetrahedra);
+    std::vector<KPoint> build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved);
     ModelOptions kspace_options(ModelOptions options, std::array<unsigned int, 3>& periodic_axes,
         bool& atomistic);
     std::vector<KPathPoint> build_k_path();
@@ -85,7 +85,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     void report_spectral_gap(const std::vector<KPathPoint>& path,
         const std::vector<double>& energies, const std::vector<double>& valence,
         const std::vector<double>& conduction) const;
-    std::vector<KPoint> build_k_grid(std::vector<Tetrahedron>& tetrahedra);
+    std::vector<KPoint> build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved = false);
     std::vector<GapInterval> find_tetrahedron_gaps(const std::vector<KPoint>& points,
         const MomentCache& samples) const;
     void write_tetrahedron_dos(const std::vector<KPoint>& points,
@@ -101,6 +101,13 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       kpm::MomentFileRecord& record;
       bool time_reversed = false;
     };
+
+    void select_ldos_atoms();
+    void solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>& tetrahedra,
+        const MomentCache& samples, const std::vector<double>& energies, double& moment_seconds,
+        double& output_seconds);
+    int assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
+        std::vector<int>& columns, std::vector<libMesh::Complex>& values);
 
     std::string compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
         double& moment_seconds, std::size_t processed, std::size_t total,
@@ -119,6 +126,8 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     CacheSaveMode _save_cache = CacheSaveMode::none;
     bool _spectral_first = false;
     bool _plot_dos = false;
+    bool _plot_ldos = false;
+    std::vector<std::size_t> _ldos_atoms;
     bool _plot_spectral_function = false;
     kpm::GmpOptions _gmp_options;
     bool _gmp_sampling = false;

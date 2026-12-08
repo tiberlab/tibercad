@@ -263,6 +263,10 @@ contains
     integer(c_int64_t), intent(out) :: probe_seeds(width)
     integer :: lane, probe, projection, orbital
 
+    if (groups < 0) then
+      probe_seeds = 0_c_int64_t
+      return
+    end if
     ! Interleave projections while retaining each k-point's original seed stream.
     do lane = 1, width
       probe = (first_probe - 1) + (lane - 1)
@@ -430,7 +434,12 @@ contains
     current => vectors(:, 2)
     next => vectors(:, 3)
     state = start_seed
-    if (groups > 0) then
+    if (groups < 0) then
+      projection = 1 + mod(probe - 1, projections)
+      row = group(projection) + (probe - 1) / projections
+      previous = 0.0_c_double
+      previous(row) = sqrt(trace_weight)
+    else if (groups > 0) then
       ! Generate one random phase per Bloch orbital, then lift it to the supercell.
       do row = 1, groups
         state = next_random_state(state)
@@ -610,26 +619,35 @@ contains
     real(c_double) :: inner_product(width, num_tiles, 2), norm_squared(width, num_tiles, 2)
 
     states(1:width) = start_seeds
-    do row = 1, merge(groups, n, groups > 0)
-      do lane = 1, width
-        states(lane) = next_random_state(states(lane))
-        vectors(lane, row, 1) = phases(ibits(states(lane), 62, 2))
-      end do
-    end do
-    if (groups > 0) then
-      vectors(1:width, 1:groups, 2) = vectors(1:width, 1:groups, 1)
+    if (groups < 0) then
       vectors(1:width, :, 1) = 0.0_c_double
       do lane = 1, width
-        projection(lane) = 1 + mod((first_probe - 1) + (lane - 1), projections)
+        atom = (first_probe - 1) + (lane - 1)
+        row = group(1 + mod(atom, projections)) + atom / projections
+        vectors(lane, row, 1) = sqrt(trace_weight)
       end do
-      do row = 1, n
-        if (group(row) <= 0) cycle
-        atom = 1 + (row - 1) / orbitals_per_atom
+    else
+      do row = 1, merge(groups, n, groups > 0)
         do lane = 1, width
-          vectors(lane, row, 1) = phase(atom, projection(lane)) * vectors(lane, group(row), 2)
+          states(lane) = next_random_state(states(lane))
+          vectors(lane, row, 1) = phases(ibits(states(lane), 62, 2))
         end do
       end do
-    end if
+      if (groups > 0) then
+        vectors(1:width, 1:groups, 2) = vectors(1:width, 1:groups, 1)
+        vectors(1:width, :, 1) = 0.0_c_double
+        do lane = 1, width
+          projection(lane) = 1 + mod((first_probe - 1) + (lane - 1), projections)
+        end do
+        do row = 1, n
+          if (group(row) <= 0) cycle
+          atom = 1 + (row - 1) / orbitals_per_atom
+          do lane = 1, width
+            vectors(lane, row, 1) = phase(atom, projection(lane)) * vectors(lane, group(row), 2)
+          end do
+        end do
+      end if
+    end if ! exact basis or stochastic initialization
     if (color_period > 1) then
       do row = 1, n
         do lane = 1, width
@@ -1100,3 +1118,93 @@ subroutine kpm_flush_fortran_output() bind(C)
 
   flush(output_unit, iostat=status)
 end subroutine kpm_flush_fortran_output
+
+
+function kpm_spectral_partition(num_moments, moments, center, half_width, num_quantiles, &
+    num_gaps, gap_lower, gap_upper, edges) result(status) bind(C)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double
+  implicit none
+  integer(c_int) :: status
+  integer(c_int), value :: num_moments, num_quantiles, num_gaps
+  real(c_double), value :: center, half_width
+  real(c_double), intent(in) :: moments(0:num_moments - 1), gap_lower(num_gaps), gap_upper(num_gaps)
+  real(c_double), intent(out) :: edges(0:num_quantiles, num_gaps + 1)
+  integer, external :: kpm_idos_grid_half_size
+  real(c_double), external :: kpm_interpolate_idos
+  real(c_double), allocatable :: idos(:)
+  real(c_double) :: lo, hi, a, b, target, fraction, angle
+  integer :: half, interval, q, j, allocation_status
+
+  status = 2
+  half = kpm_idos_grid_half_size(num_moments)
+  if (half == 0) return
+  allocate(idos(0:half), stat=allocation_status)
+  if (allocation_status /= 0) return
+  call kpm_build_idos_grid(num_moments, moments, half, idos, status)
+  if (status /= 0) return
+  do interval = 1, num_gaps + 1
+    lo = center - half_width
+    hi = center + half_width
+    if (interval > 1) lo = gap_upper(interval - 1)
+    if (interval <= num_gaps) hi = gap_lower(interval)
+    a = kpm_interpolate_idos(half, idos, center, half_width, lo)
+    b = kpm_interpolate_idos(half, idos, center, half_width, hi)
+    edges(0, interval) = center - half_width
+    edges(num_quantiles, interval) = center + half_width
+    if (interval > 1) edges(0, interval) = &
+        0.5_c_double * (gap_lower(interval - 1) + gap_upper(interval - 1))
+    if (interval <= num_gaps) edges(num_quantiles, interval) = &
+        0.5_c_double * (gap_lower(interval) + gap_upper(interval))
+    j = 1
+    do q = 1, num_quantiles - 1
+      target = a + (b - a) * (real(q, c_double) / num_quantiles)
+      do while (j < half)
+        if (idos(j) >= target) exit
+        j = j + 1
+      end do
+      fraction = 0.0_c_double
+      if (idos(j) > idos(j - 1)) fraction = (target - idos(j - 1)) / (idos(j) - idos(j - 1))
+      angle = (half - j + 1 - fraction) * (acos(-1.0_c_double) / half)
+      edges(q, interval) = max(lo, min(hi, center + half_width * cos(angle)))
+    end do
+  end do
+end function kpm_spectral_partition
+
+
+subroutine kpm_add_projected_tetrahedron_idos(knots, weight, num_energies, energies, idos) bind(C)
+  use, intrinsic :: iso_c_binding, only: c_int, c_double
+  implicit none
+
+  integer(c_int), value :: num_energies
+  real(c_double), value :: weight
+  real(c_double), intent(in) :: knots(5), energies(num_energies)
+  real(c_double), intent(inout) :: idos(num_energies)
+  real(c_double) :: energy, left_fraction, cdf(5)
+  integer :: i, order, j
+
+  do i = 1, num_energies
+    energy = energies(i)
+    if (energy >= knots(5)) then
+      idos(i:) = idos(i:) + weight
+      exit
+    end if
+    if (energy < knots(1)) cycle
+
+    ! Build the cumulative volume fraction for a linear energy on a
+    ! simplex, starting with step functions at the five sorted knots.
+    cdf = merge(1.0_c_double, 0.0_c_double, energy >= knots)
+    do order = 1, 4
+      do j = 1, 5 - order
+        if (energy >= knots(j + order)) then
+          cdf(j) = 1.0_c_double
+        else if (energy <= knots(j)) then
+          cdf(j) = 0.0_c_double
+        else
+          left_fraction = (energy - knots(j)) / (knots(j + order) - knots(j))
+          cdf(j) = left_fraction * cdf(j) + (1.0_c_double - left_fraction) * cdf(j + 1)
+        end if
+      end do
+    end do
+    idos(i) = idos(i) + weight * cdf(1)
+  end do
+end subroutine kpm_add_projected_tetrahedron_idos

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -221,6 +222,19 @@ namespace
       const double imag = sign * ((phase == 1) - (phase == 3));
       vectors[row * lanes + lane] = make_cuDoubleComplex(real, imag);
     }
+  }
+
+  __global__ void basis_probes(std::size_t count, int lanes, int probes, int projections,
+      int first_probe, const int* first_orbital, double amplitude, cuDoubleComplex* vectors)
+  {
+    const auto index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const int lane = index % lanes;
+    const int probe = first_probe + lane;
+    const auto row = index / lanes;
+    const bool occupied = lane < probes &&
+        row == static_cast<std::size_t>(first_orbital[probe % projections] - 1 + probe / projections);
+    vectors[index] = make_cuDoubleComplex(occupied ? amplitude : 0.0, 0.0);
   }
 
   __global__ void project_probes(std::size_t count, int lanes, int probes, const int* group,
@@ -472,7 +486,7 @@ namespace
       bsr = {};
     }
 
-    const std::size_t projected_rows = groups > 0 ? n : 0;
+    const std::size_t projected_rows = groups < 0 ? projections : (groups > 0 ? n : 0);
     const DeviceArray<int> d_group(projected_rows);
     const int atoms = n / orbitals_per_atom;
     const auto phase_count = groups > 0 ? static_cast<std::size_t>(atoms) * projections : 0;
@@ -510,6 +524,16 @@ namespace
     {
       const int probes = std::min(batch_limit, total_probes - first_probe);
       const int lanes = probe_lanes(probes);
+      if (groups < 0)
+      {
+        const auto count = static_cast<std::size_t>(n) * lanes;
+        const auto blocks = 1 + (count - 1) / threads;
+        basis_probes<<<blocks, threads, 0, queue>>>(count, lanes, probes, projections,
+            first_probe, d_group.get(), std::sqrt(trace_weight), current.get());
+        check_cuda(cudaGetLastError(), "launch exact local basis initialization");
+      }
+      else
+      {
       // Save chunk starts in CPU probe order so seeds match across backends and k-points.
       for (int lane = 0; lane < probes; ++lane)
       {
@@ -545,6 +569,8 @@ namespace
             previous.get(), current.get());
         check_cuda(cudaGetLastError(), "launch Bloch projection");
       }
+
+      } // basis or stochastic initialization
 
       switch (lanes)
       {
