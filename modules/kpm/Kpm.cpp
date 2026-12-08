@@ -726,11 +726,23 @@ Kpm::Kpm(const ModelOptions& options)
       _plot_dos = true;
     else if (plot == "ldos")
       _plot_ldos = true;
+    else if (plot == "optical_transitions") _plot_optical_transitions = true;
+    else if (plot == "optical_absorption") _plot_optical_absorption = true;
+    else if (plot == "spontaneous_emission") _plot_spontaneous_emission = true;
+    else if (plot == "optical_gain") _plot_optical_gain = true;
     else if (plot == "spectral_function")
       _plot_spectral_function = true;
     else
-      throw InitFailedException("Unknown KPM plot '" + plot + "'. Use dos, ldos or spectral_function.");
+      throw InitFailedException("Unknown KPM plot '" + plot + "'. Use dos, ldos, spectral_function, optical_transitions, optical_absorption, spontaneous_emission or optical_gain.");
   }
+}
+
+std::size_t
+Kpm::compiled_object_size() const
+{
+  // Deliberately defined out of line in the constructor's translation unit.
+  // init_optics() checks this before reading members from its own object file.
+  return sizeof(Kpm);
 }
 
 const ModelOptions&
@@ -940,6 +952,7 @@ Kpm::do_init()
       throw InitFailedException("KPM number_of_elements requires three positive integers.");
     std::copy(divisions.begin(), divisions.end(), _number_of_elements.begin());
   }
+  init_optics();
 }
 
 const AtomisticStructure*
@@ -1008,8 +1021,11 @@ Kpm::kspace_options(ModelOptions options, std::array<unsigned int, 3>& periodic_
 }
 
 std::vector<Kpm::KPoint>
-Kpm::build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved)
+Kpm::build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved,
+    const std::string& resolved_output)
 {
+  const bool use_tetrahedra = _use_tetrahedra && resolved_output != "optics";
+  const std::string resolved_label = resolved_output == "ldos" ? "LDOS" : resolved_output;
   // A local copy is essential: LDOS may need more representatives, but must
   // never change the user's DOS grid, shift selection or symmetry reduction.
   auto grid_options = _gmp_options;
@@ -1063,9 +1079,9 @@ Kpm::build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved)
         }
       }
 
-      const auto grid = kpm::make_gmp_grid(cell, sites, grid_options, _use_tetrahedra);
+      const auto grid = kpm::make_gmp_grid(cell, sites, grid_options, use_tetrahedra);
       std::ostringstream summary;
-      summary << (atom_resolved ? "KPM LDOS GMP grid: " : "KPM GMP grid: ")
+      summary << (atom_resolved ? "KPM " + resolved_label + " GMP grid: " : "KPM GMP grid: ")
               << grid.irreducible_count << " representatives out of "
               << grid.points.size() << " k-points, " << grid.symmetry_count << " symmetry operations, "
               << (grid.shifted ? "shifted" : "Gamma-centered")
@@ -1076,7 +1092,7 @@ Kpm::build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved)
       std::ofstream mesh;
       if (_write_k_mesh)
       {
-        filename = get_output_directory() + (atom_resolved ? "/kpm_ldos_k_mesh.msh" : "/kpm_k_mesh.msh");
+        filename = get_output_directory() + (atom_resolved ? "/kpm_" + resolved_output + "_k_mesh.msh" : "/kpm_k_mesh.msh");
         mesh.open(filename);
         if (!mesh)
           throw SolveFailedException("Cannot open '" + filename + "' for writing.");
@@ -1101,7 +1117,7 @@ Kpm::build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved)
           samples.insert(samples.end(), {cartesian(0), cartesian(1), cartesian(2),
               k[0], k[1], k[2], point.multiplicity / total});
       }
-      if (_use_tetrahedra)
+      if (use_tetrahedra)
       {
         const double bz_volume = std::abs(reciprocal[0] * reciprocal[1].cross(reciprocal[2]));
         const double simplex_volume = bz_volume / (6.0 * total);
@@ -1148,10 +1164,13 @@ Kpm::build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved)
 }
 
 std::vector<Kpm::KPoint>
-Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved)
+Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved,
+    const std::string& resolved_output)
 {
+  const bool use_tetrahedra = _use_tetrahedra && resolved_output != "optics";
+  const std::string resolved_label = resolved_output == "ldos" ? "LDOS" : resolved_output;
   if (_gmp_sampling)
-    return build_gmp_grid(tetrahedra, atom_resolved);
+    return build_gmp_grid(tetrahedra, atom_resolved, resolved_output);
 
   std::array<unsigned int, 3> periodic_axes{};
   bool atomistic = false;
@@ -1174,14 +1193,14 @@ Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved)
     }
     options.set_option("number_of_nodes", nodes);
   }
-  // Atom-resolved LDOS is not invariant under rotations that permute sites.
+  // Site-resolved and polarized responses are not scalar symmetry invariants.
   // Use the full periodic reciprocal cell, retaining the requested subdivisions.
   options.set_option("k_grid_mode", atom_resolved ? "periodic" : "wedge");
-  options.set_option("k_mesh_tetrahedra", _use_tetrahedra);
+  options.set_option("k_mesh_tetrahedra", use_tetrahedra);
   options.set_option("quadrature_type", "trapezoidal");
   options.set_option("quadrature_order", "first");
   if (_write_k_mesh)
-    options.set_option("write_k_mesh", get_output_directory() + (atom_resolved ? "/kpm_ldos_k_mesh" : "/kpm_k_mesh"));
+    options.set_option("write_k_mesh", get_output_directory() + (atom_resolved ? "/kpm_" + resolved_output + "_k_mesh" : "/kpm_k_mesh"));
 
   auto& comm = _hamiltonian->get_communicator();
   libMesh::Parallel::Communicator serial_comm;
@@ -1218,20 +1237,20 @@ Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved)
       integration->init();
       auto* space = integration->get_k_space();
       const auto& mesh = *space->get_k_mesh();
-      if (_use_tetrahedra && dimension != 3)
+      if (use_tetrahedra && dimension != 3)
         throw SolveFailedException("KPM tetrahedron integration requires a 3D k-space mesh.");
       if (dimension != 0)
       {
         if (mesh.n_active_elem() == 0)
           throw SolveFailedException("TiberCAD k-space integration could not build a mesh for this cell.");
         std::ostringstream summary;
-        summary << (atom_resolved ? "KPM full-cell LDOS mesh multiplicity: " :
+        summary << (atom_resolved ? "KPM full-cell " + resolved_label + " mesh multiplicity: " :
             "KPM irreducible k-wedge symmetry multiplicity: ") << space->get_degeneracy_factor()
                 << ", active elements: " << mesh.n_active_elem();
         Messages::info(summary.str());
       }
 
-      if (_use_tetrahedra)
+      if (use_tetrahedra)
       {
         for (auto it = mesh.active_local_elements_begin(); it != mesh.active_local_elements_end(); ++it)
         {
@@ -1884,16 +1903,21 @@ Kpm::build_k_path()
 
 int
 Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
-    std::vector<int>& columns, std::vector<libMesh::Complex>& values)
+    std::vector<int>& columns, std::vector<libMesh::Complex>& values, const ModelOptions* options)
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = comm.rank() == 0;
   int dimension;
   {
     QuietOutput quiet;
-    _hamiltonian->set_k_point(point);
-    _hamiltonian->reinit();
-    _hamiltonian->assemble();
+    if (options == nullptr)
+    {
+      _hamiltonian->set_k_point(point);
+      _hamiltonian->reinit();
+      _hamiltonian->assemble();
+    }
+    else
+      _hamiltonian->assemble(*options);
 
     // Some providers only set their overlap flag during assembly.
     int has_overlap = _hamiltonian->is_generalized();
@@ -2119,11 +2143,16 @@ Kpm::do_solve()
       ::rmdir(path.string().c_str());
   };
 
+  const bool optical_stage = _plot_optical_transitions || _plot_optical_absorption ||
+      _plot_spontaneous_emission || _plot_optical_gain;
+  if (optical_stage)
+    solve_optics();
+
   if (_plot_ldos)
     select_ldos_atoms();
   const bool density_stage = _plot_dos || _plot_ldos;
   const bool calculate_spectra = density_stage || _plot_spectral_function;
-  if (!calculate_spectra && !_write_k_mesh)
+  if (!calculate_spectra && (!_write_k_mesh || optical_stage))
   {
     clean_empty_scratch();
     return;

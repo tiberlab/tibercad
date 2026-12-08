@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <cerrno>
 #include <fcntl.h>
@@ -283,6 +284,15 @@ namespace kpm
       std::map<MomentKey, IndexedRecord> _index;
   };
 
+  // Keep optional cache I/O failures separate from invalid data or invariants.
+  class CacheIoError : public std::runtime_error
+  {
+    public:
+      CacheIoError(const std::string& operation, const std::string& path, int error)
+        : std::runtime_error("Cannot " + operation + " KPM cache '" + path + "': " +
+            (error ? std::strerror(error) : "stream I/O failure") + ".") {}
+  };
+
   // Serialize writers sharing an output directory, including the read/copy
   // phase of append. The lock file has a stable inode across cache renames.
   class MomentFileLock
@@ -292,7 +302,7 @@ namespace kpm
       {
         _fd = ::open(path.c_str(), O_CREAT | O_RDWR, 0600);
         if (_fd < 0)
-          throw std::runtime_error("Cannot open KPM cache lock '" + path + "'.");
+          throw CacheIoError("open lock for", path, errno);
         struct flock lock{};
         lock.l_type = F_WRLCK;
         lock.l_whence = SEEK_SET;
@@ -302,8 +312,9 @@ namespace kpm
         while (status < 0 && errno == EINTR);
         if (status < 0)
         {
+          const int error = errno;
           ::close(_fd);
-          throw std::runtime_error("Cannot lock KPM cache '" + path + "'.");
+          throw CacheIoError("lock", path, error);
         }
       }
 
@@ -324,7 +335,7 @@ namespace kpm
         std::string name = path + ".tmp.XXXXXX";
         const int fd = ::mkstemp(name.data());
         if (fd < 0)
-          throw std::runtime_error("Cannot create a temporary KPM cache beside '" + path + "'.");
+          throw CacheIoError("create a temporary file beside", path, errno);
         ::close(fd);
         _name = std::move(name);
       }
@@ -342,7 +353,7 @@ namespace kpm
       void install(const std::string& destination)
       {
         if (std::rename(_name.c_str(), destination.c_str()) != 0)
-          throw std::runtime_error("Cannot replace KPM cache '" + destination + "'.");
+          throw CacheIoError("replace", destination, errno);
         _name.clear();
       }
 
@@ -353,9 +364,29 @@ namespace kpm
   class MomentFileWriter
   {
     public:
-      MomentFileWriter(const std::string& path, const MomentFileConfig& config)
-        : _path(path), _orders(config.orders), _dimension(config.dimension), _working(path), _out(_working.path(), std::ios::binary)
+      // Space for the compact v3 staging file, excluding any existing cache.
+      static std::uint64_t bytes_for_records(const MomentFileConfig& config, std::uint64_t count)
       {
+        constexpr std::uint64_t header = sizeof(moment_magic) + sizeof(moment_byte_order) +
+            sizeof(std::uint64_t) + 7 * sizeof(std::int32_t);
+        constexpr std::uint64_t metadata = sizeof(MomentKey) + 2 * sizeof(std::uint64_t) +
+            2 * sizeof(double) + sizeof(std::array<double, 3>);
+        if (config.orders < 1)
+          throw std::runtime_error("Invalid KPM cache moment count.");
+        const auto record = metadata + std::uint64_t(config.orders) * sizeof(double);
+        if (count > (std::numeric_limits<std::uint64_t>::max() - header) / record)
+          throw std::runtime_error("KPM cache size exceeds the integer range.");
+        return header + count * record;
+      }
+
+      MomentFileWriter(const std::string& path, const MomentFileConfig& config)
+        : _path(path), _orders(config.orders), _dimension(config.dimension), _working(path)
+      {
+        errno = 0;
+        _out.open(_working.path(), std::ios::binary);
+        if (!_out)
+          throw CacheIoError("open temporary file for", _path, errno);
+        errno = 0;
         write_cache_value(_out, moment_magic);
         write_cache_value(_out, moment_byte_order);
         write_cache_value(_out, config.system);
@@ -367,7 +398,7 @@ namespace kpm
         write_cache_value(_out, config.backend);
         write_cache_value(_out, config.dimension);
         if (!_out)
-          throw std::runtime_error("Cannot initialize KPM cache '" + _path + "'.");
+          throw CacheIoError("initialize", _path, errno);
       }
 
       void append(const MomentKey& key, const MomentFileRecord& record, const std::vector<double>& moments)
@@ -379,6 +410,7 @@ namespace kpm
         Fingerprint check;
         const auto bytes = moments.size() * sizeof(double);
         check.append(moments.data(), bytes);
+        errno = 0;
         write_cache_value(_out, key);
         write_cache_value(_out, record.hamiltonian);
         write_cache_value(_out, record.center);
@@ -387,31 +419,43 @@ namespace kpm
         write_cache_value(_out, check.value());
         _out.write(reinterpret_cast<const char*>(moments.data()), static_cast<std::streamsize>(bytes));
         if (!_out)
-          throw std::runtime_error("Cannot write KPM cache '" + _path + "'.");
+          throw CacheIoError("write", _path, errno);
       }
 
       void checkpoint(bool last)
       {
+        errno = 0;
         _out.flush();
         if (!_out)
-          throw std::runtime_error("Cannot flush KPM cache '" + _path + "'.");
+          throw CacheIoError("flush", _path, errno);
         if (last)
         {
+          errno = 0;
           _out.close();
           if (!_out)
-            throw std::runtime_error("Cannot close KPM cache '" + _path + "'.");
+            throw CacheIoError("close", _path, errno);
           _working.install(_path);
           return;
         }
 
         // Publish an atomic snapshot while keeping the open file for the next output.
         TemporaryMomentFile snapshot(_path);
+        errno = 0;
         std::ifstream from(_working.path(), std::ios::binary);
+        if (!from)
+          throw CacheIoError("open snapshot source for", _path, errno);
+        errno = 0;
         std::ofstream to(snapshot.path(), std::ios::binary);
+        if (!to)
+          throw CacheIoError("open snapshot destination for", _path, errno);
+        errno = 0;
         to << from.rdbuf();
-        to.close();
         if (!from || !to)
-          throw std::runtime_error("Cannot copy KPM cache '" + _path + "'.");
+          throw CacheIoError("copy", _path, errno);
+        errno = 0;
+        to.close();
+        if (!to)
+          throw CacheIoError("close snapshot for", _path, errno);
         snapshot.install(_path);
       }
 

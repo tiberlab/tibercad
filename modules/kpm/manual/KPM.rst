@@ -5,11 +5,22 @@ Kernel Polynomial Method
 
 The ``kpm`` module calculates the density of states (DOS) and integrated
 density of states (IDOS) of a sparse Hamiltonian. It can also calculate
-its momentum-resolved spectral function and atom-resolved local density
-of states (LDOS). Total traces use stochastic
+its momentum-resolved spectral function, atom-resolved local density
+of states (LDOS), and interband optical response. Total traces use stochastic
 Chebyshev moments and Jackson damping. The calculation uses matrix–vector
 products and requires no eigenvalues or eigenvectors. See [KPMWeisse]_
 for the expansion and the Jackson kernel.
+
+Incremental builds
+------------------
+
+Use ``make -C modules/kpm`` from the repository root, or the normal top-level
+build. The module Makefile invalidates its C++ objects together when local
+headers change, preventing different class layouts from being linked into
+one library. This works around the current ``build_module`` dependency parser,
+which can miss local headers grouped on one compiler-generated dependency line.
+Direct ``build_module`` calls bypass this module-local invalidation. An object
+size check at optical initialization reports stale mixed objects explicitly.
 
 Hamiltonian provider
 --------------------
@@ -72,6 +83,454 @@ named ``bulk`` and a region named ``Quantum``. The simulation named
     resultpath = output
   }
 
+
+Optical response
+----------------
+
+Add optical outputs to the module-level ``plot`` list and put all optical
+settings in an ``optics`` block. For example, for bulk GaAs with a gap
+approximately between -0.8 and 0.6 eV ::
+
+  Module kpm
+  {
+    name = optical_spectrum
+    hamiltonian = tb_for_dos
+    plot = (optical_absorption, optical_transitions)
+    backend = cpu
+
+    k-sampling
+    {
+      atomistic_structure = bulk
+      method = wedge
+      number_of_elements = (4, 4, 4)
+    }
+
+    optics
+    {
+      valence_window = (-5.0, -0.1)
+      conduction_window = (0.1, 5.0)
+      photon_energy_window = (0.5, 4.0)
+      polarization = isotropic
+      num_moments = 256
+      num_random_vectors = 8
+      num_energy_bins = (512, 512)
+      num_photon_energy_points = 701
+      temperature = 300
+      # No Fermi option: filled VB / empty CB (default absorption).
+      refractive_index = 3.5
+      workspace_mb = 512
+      block_size = 32
+      save_cache = overwrite
+    }
+  }
+
+These are example discretizations, not converged parameters. Increase
+moments, probes and k-grid density separately to establish convergence.
+A smaller photon-energy step only samples the resulting curve more finely;
+it does not improve the Jackson energy resolution.
+
+The first version supports a fully periodic 3D ``empirical_tb`` Hamiltonian
+in an orthogonal basis. It calculates independent-electron, vertical
+(q approximately zero), interband transitions. Alloy disorder and relaxation
+enter through the Hamiltonian and optical operator. Excitons, phonon-assisted
+transitions, Drude/intraband response and photon transport are not included.
+Emission is the intrinsic spontaneous-emission rate, not a measured PL signal.
+With one equilibrium Fermi level and no injected carriers, the thermal rate
+can be extremely small even when absorption is strong. Use two physical
+quasi-Fermi levels to model carrier injection, not to hide numerical errors.
+The two energy windows define the initial valence and final conduction
+subspaces; they must not overlap. The code does not infer a band partition
+from DOS peaks. Include every initial/final state relevant to the requested
+photon range; truncated windows omit transitions and oscillator strength.
+
+The optical matrix is assembled using the same ``P_matrix``/``poldir``
+interface as ``opticstb``. Its eV angstrom matrix elements are converted to
+velocity, ``v = P / hbar``, with explicit eV-to-joule and angstrom-to-metre
+factors. This inherits the provider's tight-binding optical convention,
+including any intra-atomic contributions it does or does not implement.
+No eigenstates, finite-difference derivative or bare position difference
+between periodic images is introduced by KPM. The provider's H buffer is
+restored after P-matrix use. The volume is the determinant of its actual
+Atomistic lattice, not a reference primitive-cell volume. No extra spin
+multiplicity is applied: the trace counts the represented Hamiltonian basis.
+
+``optics`` options
+^^^^^^^^^^^^^^^^^^
+
+All energies and chemical potentials below are in eV on the Hamiltonian's
+energy reference.
+
+===============================  ====================  ====================================================
+Option                           Default               Meaning
+===============================  ====================  ====================================================
+``valence_window``               required              Initial electron energies, two increasing limits.
+``conduction_window``            required              Final electron energies, two increasing limits.
+``photon_energy_window``         required              Two increasing, strictly positive photon energies.
+``polarization``                 ``isotropic``         Average xx, yy, zz, or a real vector ``(ex,ey,ez)``.
+``num_moments``                  256                   Chebyshev orders along each energy axis.
+``num_random_vectors``           8                     Trace probes for each polarization channel.
+``seed``                         module ``seed``       Positive random seed.
+``num_energy_bins``              ``(2*M,2*M)``         Initial/final energy bins; one integer sets both.
+``num_photon_energy_points``     501                   Number of points in each one-dimensional output.
+``block_size``                   32                    Maximum contraction tile width; reduced to fit.
+``workspace_mb``                 512                   Recurrence-tile budget in MiB; see storage below.
+``temperature``                  300                   Carrier temperature in kelvin, including zero.
+``fermi_energy``                 unset                 Number, or auto for charge-neutral equilibrium.
+``electron_quasi_fermi_energy``  unset                 Electron chemical potential for final CB states.
+``valence_quasi_fermi_energy``   unset                 Electron chemical potential for initial VB states.
+``refractive_index``             required for spectra  Prescribed positive, real background index.
+``save_cache``                   ``none``              ``none``, ``overwrite`` or ``append``.
+``load_cache_from``              empty                 Optical moment-cache filename.
+===============================  ====================  ====================================================
+
+Here ``M`` is ``optics.num_moments``. The module-level DOS/LDOS energy
+window, moment count, probe count and tetrahedron setting do not control
+optical reconstruction. The existing module ``backend`` selects CPU or GPU;
+``cpu_parallel``, colored probes and ``gpu_sparse_format`` currently apply to
+the existing DOS/spectral kernels. The optical GPU kernel uses full CSR.
+
+A supplied real polarization vector is normalized automatically; complex
+circular polarizations are not supported. The isotropic result is the mean
+of three independently estimated Cartesian channels. Optical sampling uses
+the existing ``k-sampling`` settings but disables crystal symmetry reduction:
+a response at fixed polarization is not a scalar under arbitrary rotations.
+Wedge sampling therefore uses the full periodic reciprocal cell. GMP retains
+explicitly requested time reversal, whose validity remains the user's
+responsibility. DOS and LDOS sampling are unchanged. Optical integration is
+weighted k-point quadrature with Jackson broadening; the existing scalar
+KPM-quantile tetrahedron approximation is not applied to optical matrix
+correlations. ``write_k_mesh`` also writes ``kpm_optics_k_mesh.msh``.
+
+With no Fermi or quasi-Fermi option, occupation defaults to **filled VB and
+empty CB**. Absorption therefore needs no Fermi energy and no carrier-density
+prepass. Ground-state gain is minus absorption; spontaneous emission is exactly
+zero because there are no electron/hole pairs. A ground-state emission-only run
+skips the optical recurrences and moment cache.
+
+Set ``fermi_energy`` to a number for specified equilibrium occupation, or to
+``auto`` for the charge-neutrality solve described below. Alternatively, set
+**both** quasi-Fermi energies for injected carriers; these choices are mutually
+exclusive. Both quasi-Fermi energies describe **electron** occupations, also
+in the VB. For example ::
+
+  electron_quasi_fermi_energy = 0.65
+  valence_quasi_fermi_energy = -0.85
+
+The missing VB electron probability is the hole occupation; there is no
+sign reversal of the VB chemical potential. Transition density alone needs
+neither a chemical potential nor a refractive index. Absorption, gain and
+emission use a prescribed, frequency-independent real refractive index;
+they do not reconstruct the dispersive real dielectric function from a
+truncated Kramers--Kronig integral.
+
+Automatic equilibrium Fermi energy
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To include equilibrium thermal occupation without guessing Fermi energy,
+add to the ``optics`` block ::
+
+  fermi_energy = auto
+  temperature = 300
+  ionized_doping = 0
+
+The default ``ionized_doping = 0`` assumes an intrinsic, neutral semiconductor
+and solves ``n = p``. For doped material this parameter is the **signed net
+ionized** donor-minus-acceptor density, in cm^-3, and the equation is
+``n - p = ionized_doping``. A positive value means n-type. It is not the total
+chemical dopant concentration: partial ionization, charged defects, electrostatics
+and dopant-level occupations must be supplied by an appropriate physical model.
+The code does not infer a charge state from the species labels alone.
+
+The limits ``valence_window[1]`` and ``conduction_window[0]`` must have a
+positive separation **inside an empty physical gap**. They define the VB/CB
+partition, not a Fermi search bracket. Carrier counting includes the full
+Hamiltonian bands, including states outside the outer optical energy-window
+limits. It counts only the represented basis, with no extra spin factor.
+
+The prepass evaluates matrix-function traces directly:
+
+.. math::
+
+   n(F,T)=\frac{1}{V}\operatorname{Tr}[P_C f(H;F,T)],\qquad
+   p(F,T)=\frac{1}{V}\operatorname{Tr}[P_V(1-f(H;F,T))].
+
+Smooth Chebyshev band-amplitude filters are flat within the VB and CB, and
+change only inside the declared empty separator. One filter supplies both
+projected probes, using ``S_C = I-S_V``. Band-projected stochastic Lanczos
+quadrature [KPMSLQ]_ then supplies positive weights for the Fermi functions.
+Only the small Lanczos tridiagonal is diagonalized; the full Hamiltonian's
+eigenstates are not solved. No DOS curve, energy histogram or Jackson-broadened
+DOS is built or integrated. The density solve is independent of
+``num_energy_bins``, ``num_photon_energy_points`` and ``tetrahedron``.
+
+The scalar root solve reuses quadrature nodes and weights for every trial
+Fermi energy; it performs no further H products. Electron and hole traces
+are accumulated separately in logarithmic form, avoiding subtraction of
+nearly equal total electron counts and underflow of tiny thermal populations.
+Two complete Lanczos reorthogonalization passes prevent ghost eigenvalues.
+The basis uses a temporary, automatically removed file mapping; CUDA uses
+bounded device tiles. The prepass follows the existing CPU/GPU ``backend``.
+The Fortran core also links LAPACK for the small tridiagonal eigensolve.
+
+Numerical controls, all inside ``optics``:
+
+* ``fermi_tolerance = 1e-6``: energy convergence tolerance in eV.
+* ``fermi_density_tolerance = 1e-3``: relative density/root-balance tolerance.
+* ``fermi_max_lanczos_steps = 512``: maximum quadrature order, from 16 to 4096.
+* ``fermi_num_random_vectors``: probe count, normally inherited from
+  ``optics.num_random_vectors``. Without an explicit value, H dimensions up
+  to 64 use all unit basis vectors, removing trace sampling noise. A supplied
+  count at least as large as the dimension also uses the complete basis.
+
+Lanczos starts at up to 64 steps. Nested quadratures must agree on both
+Fermi energy and densities; otherwise the order doubles up to the configured
+limit. Refinement repeats the band-projection/H assembly pass, with identical
+probes. Only the small quadratures survive between root evaluations, not all
+Hamiltonians or Lanczos vectors across the k-grid. Each pass assembles H once
+per k-point; it does not assemble P. Optical processing assembles H/P afterwards.
+This setup has a real cost and is skipped for default occupation. It does not
+alter DOS or LDOS sampling.
+
+The numerical convergence checks are distinct from stochastic sampling error.
+The log reports an estimated standard error in Fermi energy for random probes;
+increase ``fermi_num_random_vectors`` if it is too large. The root tolerance
+is not an accuracy guarantee for a finite probe count. The code rejects an
+unresolved band projection, a nonempty declared separator, or carrier densities
+below a conservative projected-Krylov precision scale; it does not invent an
+intrinsic Fermi level from in-gap tails. Tightening quadrature tolerances does
+not replace convergence in k-grid, probes and band-filter precision.
+
+At exactly zero temperature and zero ionized doping, any Fermi energy inside
+the gap has the same occupation. Auto uses the midpoint of the declared
+separator as a convention and returns ``n=p=0`` without a density prepass.
+Automatic Fermi with nonzero ionized doping requires positive temperature.
+
+The prepass writes ``kpm_optics_carriers.dat`` with columns
+``Fermi_eV n_cm^-3 p_cm^-3``. Its comments give temperature, ionized doping,
+logarithmic densities and the estimated sampling error. Optical output headers
+also record the chosen occupation mode and carrier data. Densities below the
+floating-point output range appear as zero, while their logarithms remain
+available.
+
+The carrier quadratures are transient and are recomputed for each auto run,
+even with an optical moment cache. Unweighted optical cache records still
+reuse normally. Emission cache records require the solved temperature/Fermi
+levels to match; changing k-sampling can change the automatically solved Fermi
+level and therefore require new weighted emission moments. Manual Fermi and
+quasi-Fermi options keep their existing behavior. Auto Fermi describes thermal
+equilibrium and does not infer laser-generated carriers or a PL pump level.
+
+Calculation and normalization
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Following the two-energy expansion of [KPMWeisse]_, define
+
+.. math::
+
+   \Phi(E_i,E_f) = \frac{1}{V}
+     \operatorname{Tr}\!\left[\delta(E_i-H)\,v^\dagger\,
+                              \delta(E_f-H)\,v\right].
+
+The optical moments are
+``Tr[T_m(H_scaled) v^dagger T_n(H_scaled) v]``. Per-k Gershgorin bounds
+safely scale H, and integrated Jackson basis functions reconstruct masses
+on a common physical-energy grid. Moments at different k-points are not
+averaged before converting their different energy scalings. The resulting
+``Phi`` is occupation independent. Absorption/gain use
+``f_v - f_c`` in post-processing. Spontaneous emission instead computes a
+separate population-weighted table **before** Jackson broadening. Applying
+``f_c * (1-f_v)`` to the already broadened, unweighted density is incorrect
+at finite resolution: small in-gap Jackson tails can overwhelm exponentially
+weak near-gap thermal emission and produce a spurious low-energy peak.
+
+The exact Jackson-broadened density is nonnegative. Its finite-probe
+stochastic trace estimate need not be nonnegative pointwise. Negative bins
+are retained and reported with their minimum and relative absolute weight;
+there is no clipping or promise of positivity at finite probe count.
+Check convergence before interpreting weak absorption or gain. Jackson
+broadening also produces tails near band edges: the photon/energy grid
+spacing is not the physical resolution. The log reports an approximate
+Jackson width ``pi * half_width / M`` on each energy axis. This is a
+broadening scale, not a guaranteed onset-energy error.
+
+For photon energy ``W`` in eV and ``omega = W * eV_to_J / hbar``, the
+implementation integrates
+
+.. math::
+
+   I_{net}(W)&=\int \Phi(E,E+W)[f_v(E)-f_c(E+W)]\,dE,\\
+   I_{em}(W)&=\int \Phi_{em}(E,E+W)\,dE.
+
+Here the exact, unbroadened emission density is
+
+.. math::
+
+   \Phi_{em}(E_i,E_f)=\frac{1}{V}\operatorname{Tr}
+     [h_v(H)\delta(E_i-H)v^\dagger f_c(H)\delta(E_f-H)v],
+   \qquad h_v(H)=1-f_v(H).
+
+The implementation uses Chebyshev amplitude filters for VB holes and CB
+electrons. Their band partition is constant in the selected windows and
+smoothly changes only in the interval between them. For emission this
+separation must be positive and lie inside the physical gap; it is not an
+inferred band gap or a photon-energy cutoff. No GaAs gap value is hardcoded.
+Fermi-operator Chebyshev expansion follows the same functional-calculus idea
+as [KPMYuan]_ (the population-specific two-energy contraction is given below).
+Finite-temperature filter order is chosen independently of the output
+moment count, using an oversampled polynomial-approximation check. The
+log reports the chosen orders; filters that cannot resolve the requested
+occupation functions fail explicitly. At zero temperature, partially filled
+bands use a separate Jackson occupation filter and its convergence must also
+be checked. An empty electron or hole window gives exactly zero emission.
+
+For each probe, start with ``u = sqrt(h_v(H)) r``, store
+``v T_m(H) u``, and contract against ``T_n(H) f_c(H) v u``. Electron filtering
+applies the square-root amplitude filter twice, improving accuracy for tiny
+populations. The weighted moment table is not symmetrized between initial
+and final energies. Occupation is not applied a second time to its reconstructed
+density. Jackson broadening is applied to those weighted moments during
+reconstruction. This ordering preserves weak thermal populations instead of
+exponentially amplifying in-gap tails. If the total thermal carrier weight
+is at the numerical filter floor, a log warning and the output header flag
+that the emission spectrum and its peak may be unresolved.
+
+Photon integration uses the bin-density interpolant. The unweighted net
+response is split at energy-grid and Fermi transitions; the emission density
+already contains its populations and needs only the energy-grid crossings. With
+``q = 1.602176634e-19 J/eV``, SI constants give
+
+.. math::
+
+   \sigma_1(\omega)&=\frac{\pi e^2}{\omega q}I_{net}(W),\\
+   \epsilon_2(\omega)&=\frac{\sigma_1}{\epsilon_0\omega},\\
+   \alpha(\omega)&=\frac{\sigma_1}{\epsilon_0 n_r c}.
+
+``alpha`` in this expression is in inverse metres; the file converts it
+to inverse centimetres. It is the net coefficient including stimulated
+emission, and ``gain = -alpha``. The optical relation uses the prescribed
+real index, appropriate as a background-index approximation.
+
+For isotropic ``Phi = (Phi_xx+Phi_yy+Phi_zz)/3``, the **total**, direction-
+and polarization-integrated spontaneous rate per volume per eV is
+
+.. math::
+
+   R(W)=\frac{n_r e^2\omega}{\pi\epsilon_0\hbar c^3}I_{em}(W).
+
+For a single real polarization it is instead the **differential** rate
+``dR/dOmega = n_r e^2 omega I_em / (8 pi^2 epsilon0 hbar c^3)`` per selected
+transverse polarization and solid angle; choose a propagation direction
+perpendicular to that vector. A single-polarization result is not labelled
+as angular-integrated emission. These rates assume a homogeneous optical
+background; cavity, extraction and local-field corrections are absent.
+
+Output files
+^^^^^^^^^^^^
+
+Only requested ``plot`` entries write files:
+
+* ``optical_transitions``: ``kpm_optical_transitions.dat`` has columns
+  ``E_initial E_final E_photon Phi``, with energy in eV and ``Phi`` in
+  ``(m/s)^2 / (m^3 eV^2)``. A blank line separates initial-energy rows;
+  final energy varies fastest. For example ::
+
+    set pm3d map
+    splot 'kpm_optical_transitions.dat' using 1:2:4 with pm3d
+
+* ``optical_absorption``: ``kpm_optical_absorption.dat`` has columns
+  ``E_photon sigma1 epsilon2 alpha``, in eV, S/m, dimensionless and cm^-1.
+* ``optical_gain``: ``kpm_optical_gain.dat`` has columns
+  ``E_photon gain``, in eV and cm^-1. Positive gain means amplification.
+* ``spontaneous_emission``: ``kpm_spontaneous_emission.dat`` has columns
+  ``E_photon rate power``. For isotropic output the units are eV,
+  photons/(s cm^3 eV), and W/(cm^3 eV). For single-polarization output,
+  rate and power are additionally per steradian, as stated in the header.
+
+Storage, performance and optical cache
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+At each integration k-point, H is built once and reused across the
+polarization channels. P matrices are assembled only for the required
+Cartesian components; a general linear direction combines the matrices
+before evaluating moments. The isotropic channels are averaged at the moment
+level for each k-point, so each table is reconstructed only once. Transition
+density, absorption and gain share unweighted moments. Emission requires
+its own weighted recurrences and contractions, while reusing H, P and
+the temporary history. An emission-only run skips unweighted moments.
+Amplitude filtering adds sparse products per probe; requesting both absorption
+and emission therefore costs more than absorption alone.
+The optical trace contains two operators and two energy indices, and its
+moments cannot be obtained from scalar DOS/LDOS moments. It therefore has
+its own stage and cannot reuse a scalar DOS cache.
+
+The CPU kernel uses OpenMP CSR matrix-vector products and BLAS tile
+contractions. With a CUDA build, the GPU kernel uses sparse products and
+cuBLAS contractions, reducing its tile width when device memory is limited.
+Increasing M is more expensive than in ordinary DOS KPM: contractions scale
+as ``O(R * D * M^2)`` in addition to the sparse recurrences. Isotropic output
+requires three channels. No speedup factor over eigenstate calculations is
+assumed for small systems.
+
+Only one probe's ``v T_m(H) r`` history (with a population-filtered source
+for emission) is retained, in a reclaimable file
+mapping of approximately ``16 * D * M`` bytes (complex doubles). The mapping
+is reused across probes, channels and k-points, then removed automatically;
+there must be enough free disk space in the output directory. This is a
+CPU/GPU memory tradeoff, not zero storage cost. ``workspace_mb`` bounds the
+explicit recurrence/contraction tiles, excluding CSR matrices, moment and
+energy arrays, BLAS internals and reclaimable mapped pages. It is not a
+hard limit on total process RSS. RAM also holds a few ``M*M`` moment tables, one two-energy grid per requested
+moment family, and the BLAS reconstruction workspace. The log reports the
+history size and chosen tile width. No eigenvector or probe history is saved
+in the persistent cache.
+
+``optics.save_cache`` controls the separate ``kpm_optics_cache.bin``.
+It stores averaged M-by-M moments for each k-point and polarization channel,
+their scaling bounds, dimension, coordinates and compact fingerprints of H
+and the optical matrix. Storage is approximately ``8*M*M`` bytes per record,
+plus small headers: at M=256, about 0.5 MiB per k-point per channel. A large
+k-grid or isotropic run can still produce a large cache. It is opt-in.
+
+``overwrite`` writes the current grid; ``append`` preserves compatible old
+records and adds missing ones; ``none`` saves nothing. Set
+``optics.load_cache_from`` explicitly to reuse another optical cache.
+Append automatically reads its existing output cache. Both modes use a
+lock and atomic replacement. An incompatible append leaves the old file
+unchanged and logs why saving was disabled.
+
+Before saving, the log reports the number of records, estimated temporary
+cache size and available disk space. Atomic replacement requires room for
+the entire new cache in addition to the existing file; append has this
+same staging cost. The recurrence history described above also needs disk
+space. For example, M=1000, 64 k-points, three polarizations and both
+unweighted/emission tables need about 2.86 GiB for the new cache alone.
+If free space is insufficient, saving is disabled before moment evaluation.
+Cache I/O failures during saving also disable it, report the system error
+when available and remove the incomplete temporary cache. The existing
+cache is preserved, compatible records remain readable, and computation and
+spectrum output continue. Free-space checks cannot predict concurrent disk
+usage or all filesystem quotas. To reuse a cache without staging a new one,
+set ``optics.save_cache = none`` and specify ``optics.load_cache_from``.
+
+Compatibility includes the algorithm version, polarization definition,
+atomic species/positions/lattice, dimension, optical moment/probe count,
+seed and backend. One seeded cached point is checked by rebuilding H and
+P. Every reused requested record also checks its H/P fingerprints and
+scaling. This does not store either matrix or their entries. Matrix assembly
+is still needed on cache hits; the expensive recurrences/contractions are
+skipped. Unweighted records remain compatible when changing k-grid, energy binning,
+energy windows, photon grid, temperature, occupations or refractive index.
+Emission records have a separate key containing temperature, both chemical
+potentials, band-partition limits and the population-filter algorithm version.
+Their populations are already included: old unweighted records cannot supply
+emission, and changing those carrier parameters requires new weighted moments.
+Existing absorption cache records remain usable. A change to outer energy
+limits or photon grids can still reuse compatible emission records if the
+band-partition limits are unchanged. Cache append can retain records for
+several populations. Each additional weighted table costs another
+``8*M*M`` bytes per k-point/channel. A changed moment count, probe count, seed,
+polarization, structure or Hamiltonian requires recomputation, with a reason
+in the log. Optical moments are not extended from a previous shorter recurrence.
 
 Atom-resolved LDOS
 ------------------
@@ -158,7 +617,10 @@ Options
    List of outputs. The default is ``(dos)``. Select
    ``(spectral_function)`` for a k-path spectrum or
    ``(dos, spectral_function)`` for both. Add ``ldos`` for atom-resolved spectra,
-   for example ``plot = (dos, ldos)``. DOS and LDOS use the Brillouin-zone
+   for example ``plot = (dos, ldos)``. Optical values are
+   ``optical_transitions``, ``optical_absorption``, ``optical_gain`` and
+   ``spontaneous_emission``, configured in the ``optics`` block above.
+   DOS and LDOS use the Brillouin-zone
    integration mesh and the ``tetrahedron`` option.
 
 ``ldos_atom_list``
@@ -575,6 +1037,15 @@ Colored trace probes follow the grouped-probing idea in [KPMWang]_.
    *The kernel polynomial method*, Rev. Mod. Phys. 78, 275–306 (2006).
    https://doi.org/10.1103/RevModPhys.78.275
 
+
+.. [KPMSLQ] S. Ubaru, J. Chen and Y. Saad, *Fast Estimation of tr(f(A)) via
+   Stochastic Lanczos Quadrature*, SIAM J. Matrix Anal. Appl. 38, 1075--1099
+   (2017). https://doi.org/10.1137/16M1104974
+
+.. [KPMYuan] S. Yuan, H. De Raedt and M. I. Katsnelson,
+   *Modeling electronic structure and transport properties of graphene with
+   resonant scattering centers*, Phys. Rev. B 82, 115448 (2010),
+   Sec. V and Appendix B. https://doi.org/10.1103/PhysRevB.82.115448
 
 .. [KPMZhang] S. Zhang et al., *Kernel Polynomial Method on GPU*,
    Int. J. Parallel Prog. 41, 59–88 (2013).

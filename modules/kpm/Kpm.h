@@ -5,6 +5,7 @@
 
 #include "GmpKGrid.h"
 #include "KpmMomentFile.h"
+#include "KpmOptics.h"
 #include "tibercad/module/SimulationInterface.h"
 
 #include "libmesh/point.h"
@@ -73,7 +74,8 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     const AtomisticStructure* kspace_structure();
     const ModelOptions& sampling_options() const;
     const ModelOptions& dispersion_options() const;
-    std::vector<KPoint> build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved);
+    std::vector<KPoint> build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved,
+        const std::string& resolved_output);
     ModelOptions kspace_options(ModelOptions options, std::array<unsigned int, 3>& periodic_axes,
         bool& atomistic);
     std::vector<KPathPoint> build_k_path();
@@ -85,7 +87,8 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     void report_spectral_gap(const std::vector<KPathPoint>& path,
         const std::vector<double>& energies, const std::vector<double>& valence,
         const std::vector<double>& conduction) const;
-    std::vector<KPoint> build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved = false);
+    std::vector<KPoint> build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved = false,
+        const std::string& resolved_output = "ldos");
     std::vector<GapInterval> find_tetrahedron_gaps(const std::vector<KPoint>& points,
         const MomentCache& samples) const;
     void write_tetrahedron_dos(const std::vector<KPoint>& points,
@@ -107,11 +110,19 @@ class TC_DLLOCAL Kpm : public SimulationInterface
         const MomentCache& samples, const std::vector<double>& energies, double& moment_seconds,
         double& output_seconds);
     int assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
-        std::vector<int>& columns, std::vector<libMesh::Complex>& values);
+        std::vector<int>& columns, std::vector<libMesh::Complex>& values, const ModelOptions* options = nullptr);
 
     std::string compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
         double& moment_seconds, std::size_t processed, std::size_t total,
         const kpm::MomentFileRecord* validate = nullptr);
+
+    std::size_t compiled_object_size() const;
+    void init_optics();
+    void solve_optics();
+    void solve_equilibrium_fermi(const std::vector<KPoint>& points,double volume,double weight_sum);
+    bool _plot_optical_transitions=false, _plot_optical_absorption=false;
+    bool _plot_spontaneous_emission=false, _plot_optical_gain=false;
+    kpm::OpticalOptions _optics;
 
     EigenvalueProblem* _hamiltonian = nullptr;
     std::string _atomistic_name;
