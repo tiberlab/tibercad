@@ -28,7 +28,8 @@ else
 endif
 
 ifeq ($(have_cuda),yes)
-  core_objects += .$(ARCH)/ChebyshevKpmCuda$(obj-suffix) .$(ARCH)/OpticalKpmCuda$(obj-suffix)
+  CUDA_SOURCES := ChebyshevKpmCuda.cu OpticalKpmCuda.cu
+  core_objects += $(CUDA_OBJECTS)
   core_cppflags := -DKPM_WITH_CUDA
   core_libs += $(CUDA_LDFLAGS) -lcublas -lstdc++
 endif
@@ -47,16 +48,6 @@ $(cxx_header_stamp): $(cxx_headers) module.conf Makefile $(topdir)/Make.common $
 
 .$(ARCH)/OpticalKpm$(obj-suffix): OpticalKpm.f90 Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
 	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -c $< -o $@
-
-ifeq ($(have_cuda),yes)
-.$(ARCH)/ChebyshevKpmCuda$(obj-suffix): ChebyshevKpmCuda.cu Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
-	"$(CUDA_NVCC)" $(NVCCFLAGS) -O3 -Xcompiler=-fPIC -c $< -o $@
-endif
-
-ifeq ($(have_cuda),yes)
-.$(ARCH)/OpticalKpmCuda$(obj-suffix): OpticalKpmCuda.cu Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
-	"$(CUDA_NVCC)" $(NVCCFLAGS) -O3 -Xcompiler=-fPIC -c $< -o $@
-endif
 
 $(core): $(core_objects)
 	$(FC) $(FCFLAGS) $(core_link_flags) -o $@ $^ $(core_libs)

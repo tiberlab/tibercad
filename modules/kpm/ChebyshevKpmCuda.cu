@@ -620,6 +620,28 @@ extern "C" int kpm_cuda_device(char* error, int error_size)
     std::snprintf(error, error_size, "KPM CUDA: no visible NVIDIA GPU.");
     return 4;
   }
+  int device = 0;
+  cudaDeviceProp properties{};
+  auto detail = cudaGetDevice(&device);
+  if (detail == cudaSuccess) detail = cudaGetDeviceProperties(&properties, device);
+  if (detail != cudaSuccess)
+  {
+    std::snprintf(error, error_size, "KPM CUDA: cannot inspect current GPU: %s", cudaGetErrorString(detail));
+    return 4;
+  }
+  // Device visibility alone does not prove that this library has a loadable
+  // image. Resolve a representative kernel before assembling any Hamiltonian.
+  cudaFuncAttributes attributes{};
+  detail = cudaFuncGetAttributes(&attributes, fill_probes);
+  if (detail != cudaSuccess)
+  {
+    std::snprintf(error, error_size,
+        "KPM CUDA: GPU '%s' (sm_%d%d), kernel image check failed: %s. "
+        "Rebuild modules/kpm for this GPU; check the shared CUDA_ARCHS/NVCCFLAGS and the installed libtckpm_core.so.",
+        properties.name, properties.major, properties.minor, cudaGetErrorString(detail));
+    return 4;
+  }
+  if (error_size > 0) error[0] = '\0';
   return 0;
 }
 

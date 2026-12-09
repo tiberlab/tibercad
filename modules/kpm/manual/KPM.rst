@@ -22,6 +22,27 @@ which can miss local headers grouped on one compiler-generated dependency line.
 Direct ``build_module`` calls bypass this module-local invalidation. An object
 size check at optical initialization reports stale mixed objects explicitly.
 
+CUDA builds use TiberCAD's shared configuration (see the README CUDA
+section). The default ``CUDA_ARCHS=auto`` builds native images for every
+generic architecture supported by the configured compiler, plus PTX for
+the newest selected architecture. No GPU is needed on the build/login
+node. Optional ``CUDA_ARCHS`` and ``NVCCFLAGS`` overrides apply consistently
+to KPM and to the TiberCAD build wrapper for ETB's independent uptight
+library. Explicit architecture options in ``NVCCFLAGS`` take precedence.
+
+Changing the toolkit or effective flags invalidates existing CUDA objects.
+After updating the shared runtime/API, run the normal top-level
+``make`` once; a module-only build cannot update the core library.
+Subsequent KPM-only source changes can use ``make -C modules/kpm``.
+
+With ``backend=gpu``, KPM uses the shared runtime's device selection and
+logs the GPU name, visible ordinal, compute capability and memory.
+The scheduler's ``CUDA_VISIBLE_DEVICES`` is respected; no
+``CUDA_SELECT_GPU`` export is normally needed. KPM uses one GPU on its
+solver root. It checks its kernel image before k sampling or Hamiltonian
+assembly and reports incompatible binaries early. A toolkit that no
+longer supports an old GPU cannot generate native code for it.
+
 Hamiltonian provider
 --------------------
 

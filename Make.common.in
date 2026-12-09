@@ -66,6 +66,9 @@ ifeq ($(have_cuda),yes)
  CUDA_NVCC = @CUDA_DIR@/bin/nvcc
 endif
 
+# Lazy shared CUDA configuration, also available to external-library wrappers.
+include $(topdir)/Make.cuda
+
 ifeq ($(target_os), linux)
  LDFLAGS += -ldl
 endif

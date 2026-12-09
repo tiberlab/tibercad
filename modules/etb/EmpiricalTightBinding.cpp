@@ -41,6 +41,8 @@
 #include "tibercad/io/Messages.h"
 #include "tibercad/solver/slepc/EigenSolver.h"
 #include "tibercad/utils/Utils.h"
+#include "tibercad/utils/CudaRuntime.h"
+#include "tibercad/base/SolveFailedException.h"
 
 #include "libmesh/mesh.h"
 #include "libmesh/dof_map.h"
@@ -52,6 +54,8 @@
 #include <map>
 #include <algorithm>
 #include <limits>
+#include <memory>
+#include <exception>
  
 #include "tibercad/module/TiberModule.h"
 
@@ -750,6 +754,43 @@ ETB::call_uptight(void)
   }
   else
   {
+    // Bridge the independent library's legacy GPU selector at the adapter only.
+    // The numerical solver and the uptight repository remain unchanged.
+    std::unique_ptr<CudaRuntime::LegacyDeviceScope> cuda_selection;
+    if (_upt_solver_options.solver_flag > 0 &&
+        (_upt_solver_options.solver == "jd" || _upt_solver_options.solver == "lanczos" ||
+         _upt_solver_options.solver == "upt_lanczos"))
+    {
+      std::string failure;
+      try
+      {
+        cuda_selection.reset(new CudaRuntime::LegacyDeviceScope);
+      }
+      catch (const std::exception& error)
+      {
+        failure = error.what();
+      }
+      // Every solver rank must agree before entering the external MPI solver.
+      const auto& comm = get_solver_communicator();
+      unsigned int failed_rank = failure.empty() ? comm.size() : comm.rank();
+      comm.min(failed_rank);
+      if (failed_rank < comm.size())
+      {
+        comm.broadcast(failure, failed_rank);
+        throw SolveFailedException(failure);
+      }
+      if (comm.rank() == 0)
+      {
+        static std::string reported_device;
+        const auto description = CudaRuntime::describe(cuda_selection->device());
+        if (description != reported_device)
+        {
+          Messages::info(description);
+          reported_device = description;
+        }
+      }
+    }
+
     if ((_upt_solver_options.solver.compare("upt_lanczos") == 0) ||
         (_upt_solver_options.solver.compare("lanczos") == 0))
     {
@@ -786,6 +827,8 @@ ETB::call_uptight(void)
           _upt_solver_options.guess_vb, _upt_solver_options.guess_cb);
     }
 
+
+    cuda_selection.reset(); // Restore the caller's environment immediately.
 
     Messages::info(" ");
     Messages::info("("+get_name()+") copy states from uptight");

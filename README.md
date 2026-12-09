@@ -33,6 +33,52 @@ ln -s site_configuration/debian_12.sh site_config.sh
 
 This will download and compile PETSc, SLEPc, Boost libraries and libmesh.
 
+CUDA builds and GPU selection
+-----------------------------
+
+CUDA toolkit detection remains part of TiberCAD configuration. An existing
+CUDA-enabled installation needs no new configure option for KPM. After
+updating the shared CUDA code, run the normal top-level `make` to update
+both the core and its modules.
+
+The common build defaults to `CUDA_ARCHS=auto`: it asks the configured
+`nvcc` for all supported generic GPU targets, emits their native images
+and includes PTX for the newest target. It does not inspect the GPU on the
+build machine, so a CPU-only login node can build for GPU compute nodes.
+This increases compilation time and binary size. For an intentionally
+restricted deployment, `make CUDA_ARCHS="70 80"` selects specific numeric
+targets; architecture options in `NVCCFLAGS` override automatic selection.
+Targets must be supported by that toolkit. Hardware removed from a newer
+toolkit needs a compatible older toolkit and dependency stack.
+
+KPM and TiberCAD's uptight build wrapper use this same configuration.
+Compiler/version/flag changes invalidate stale CUDA objects automatically.
+The wrapper passes make variables to the independent uptight build; it
+does not modify that library's sources or impose a TiberCAD dependency on it.
+Build errors propagate instead of silently reusing an older library.
+
+At runtime the common CUDA API respects `CUDA_VISIBLE_DEVICES`, including
+scheduler GPU masks and UUIDs. One visible GPU is selected directly;
+otherwise node-local MPI rank selects an ordinal cyclically. This maps
+ranks to devices; it does not turn a single-GPU algorithm into a multi-GPU
+algorithm. KPM uses one GPU on its solver root. Normally users only request
+a GPU from the scheduler and enable their module's GPU backend. They do
+not need to export `CUDA_SELECT_GPU`. An explicit value remains supported
+as an ordinal in the visible list, starting at zero; legacy scripts that
+copy `CUDA_VISIBLE_DEVICES` into it are also accepted. GPU logs identify
+the device actually selected.
+
+For module authors, declare `CUDA_SOURCES`, use `CUDA_OBJECTS` in the
+module's dependencies and include the normal `Make.rules`. Shared
+`Make.cuda` supplies architecture policy, compile flags and configuration
+stamps. Host-side code can include `tibercad/utils/CudaRuntime.h` and call
+`CudaRuntime::select_device()`; the public interface needs no CUDA headers.
+CPU-only builds retain the API and report an error only if GPU execution
+is requested. External libraries with a legacy device selector can be
+called through `CudaRuntime::LegacyDeviceScope`, which restores the
+environment after the call. Library-specific kernels still need their
+own compatibility checks; KPM checks its image before expensive work.
+
 Tagging and releases
 --------------------
 

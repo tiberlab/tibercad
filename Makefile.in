@@ -126,7 +126,7 @@ $(srcdir)/configure: configure.ac aclocal.m4
 	cd '$(srcdir)' && autoconf
 
 
-Makefile: Makefile.in Make.common.in config.status
+Makefile: Makefile.in Make.common.in modules/etb/libuptight/Makefile.in config.status
 	./config.status
 
 aclocal.m4: acinclude.m4

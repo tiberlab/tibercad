@@ -6,6 +6,14 @@ include $(topdir)/Make.common
 
 ifeq ($(have_cuda),yes)
   CUDACONF=--with-cuda=@CUDA_DIR@
+  ifeq ($(findstring clean,$(MAKECMDGOALS)),)
+    $(call tc_cuda_init)
+    # Command-line make variables override uptight defaults, without editing it.
+    UPT_CUDA_MAKE_FLAGS = NVCC=$(call tc_shell_quote,$(CUDA_NVCC)) CUDAARCHS=$(call tc_shell_quote,$(CUDA_EFFECTIVE_FLAGS))
+    UPT_CUDA_SIGNATURE = $(CUDA_NVCC) $(CUDA_COMPILER_VERSION) $(CUDA_EFFECTIVE_FLAGS)
+  endif
+else
+  CUDACONF=--without-cuda
 endif
 
 ifeq ($(have_mkl),yes)
@@ -31,11 +39,26 @@ libuptight$(shared_libext) :  .$(ARCH)/UptWrapper$(obj-suffix) libuptight_$(ARCH
 	
 .$(ARCH)/UptWrapper$(obj-suffix) : libuptight_$(ARCH).a 
 
+# A changed toolkit/target/backend must not reuse stale external objects.
+# Only build artifacts are cleaned; the independent uptight sources are untouched.
+upt_build_stamp := $(abspath .$(ARCH)/uptight-build-config.stamp)
+.PHONY: update checkout
+
 libuptight_$(ARCH).a: update
-	echo "Compiling libuptight ..."; \
-	cd uptight/src; \
-	CC=$(CC) CXX=$(CXX) FC=$(FC) ./configure $(CUDACONF) $(MKLCONF) --with-subversion=$(SVN); \
-	$(MAKE) -C api libuptight; 
+	@echo "Compiling libuptight ..."
+ifeq ($(have_cuda),yes)
+	@test -n $(call tc_shell_quote,$(strip $(CUDA_USER_ARCH_FLAGS) $(CUDA_SELECTED_ARCHS))) || { echo "TiberCAD: cannot determine CUDA targets; set CUDA_ARCHS or NVCCFLAGS." >&2; exit 1; }
+endif
+	@mkdir -p "$(dir $(upt_build_stamp))"
+	@set -e; tmp="$(upt_build_stamp).tmp.$$$$"; \
+	  trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	  printf '%s\n' $(call tc_shell_quote,$(CC)) $(call tc_shell_quote,$(CXX)) $(call tc_shell_quote,$(FC)) $(call tc_shell_quote,$(CUDACONF) $(MKLCONF) $(SVN)) $(call tc_shell_quote,$(UPT_CUDA_SIGNATURE)) > "$$tmp"; \
+	  cd uptight/src; \
+	  CC=$(call tc_shell_quote,$(CC)) CXX=$(call tc_shell_quote,$(CXX)) FC=$(call tc_shell_quote,$(FC)) ./configure $(CUDACONF) $(MKLCONF) --with-subversion=$(SVN); \
+	  if ! cmp -s "$$tmp" "$(upt_build_stamp)"; then $(MAKE) -C api clean; fi; \
+	  $(MAKE) -C api libuptight $(UPT_CUDA_MAKE_FLAGS); \
+	  mv -f "$$tmp" "$(upt_build_stamp)"; \
+	  trap - EXIT HUP INT TERM
 	@mv uptight/src/api/libuptight_$(ARCH).a .	
 	@cp uptight/src/api/fortran.h .
 	@cp uptight/src/api/uptight.h . 

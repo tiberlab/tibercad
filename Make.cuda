@@ -1,0 +1,29 @@
+# Shared CUDA policy. Including this file never queries a GPU or invokes nvcc.
+# Consumers call tc_cuda_init only when they actually build CUDA sources.
+CUDA_ARCHS ?= auto
+CUDA_COMPILE_OPTIONS ?= -O3 -Xcompiler=-fPIC
+CUDA_CONFIG_STAMP ?= .$(ARCH)/cuda-build-config.stamp
+CUDA_OBJECTS = $(patsubst %.cu,.$(ARCH)/%$(obj-suffix),$(CUDA_SOURCES))
+tc_shell_quote = '$(subst ','"'"',$(1))'
+tc_cuda_comma := ,
+
+# Generic numeric targets avoid architecture-specific suffixes (e.g. sm_90a)
+# whose features are not forward compatible with ordinary PTX targets.
+define tc_cuda_init
+$(eval CUDA_USER_ARCH_FLAGS := $(filter -arch% --gpu-architecture% -gencode% --generate-code% -code% --gpu-code%,$(NVCCFLAGS)))
+$(eval CUDA_SELECTED_ARCHS := $(if $(CUDA_USER_ARCH_FLAGS),,$(if $(filter auto,$(strip $(CUDA_ARCHS))),$(shell sh "$(topdir)/tools/cuda_archs.sh" "$(CUDA_NVCC)"),$(strip $(CUDA_ARCHS)))))
+$(eval CUDA_PTX_ARCH := $(shell printf '%s\n' $(call tc_shell_quote,$(CUDA_SELECTED_ARCHS)) | tr ' ' '\n' | sort -nu | tail -n 1))
+$(eval CUDA_ARCH_FLAGS := $(foreach arch,$(CUDA_SELECTED_ARCHS),-gencode=arch=compute_$(arch),code=sm_$(arch)) $(if $(CUDA_PTX_ARCH),-gencode=arch=compute_$(CUDA_PTX_ARCH)$(tc_cuda_comma)code=compute_$(CUDA_PTX_ARCH)))
+$(eval CUDA_EFFECTIVE_FLAGS := $(strip $(NVCCFLAGS) $(CUDA_ARCH_FLAGS) $(CUDA_COMPILE_OPTIONS)))
+$(eval CUDA_COMPILER_VERSION := $(shell "$(CUDA_NVCC)" --version 2>/dev/null))
+endef
+
+# Called as a recipe. Change the timestamp only if the configuration changed.
+define tc_cuda_write_stamp
+	@test -n $(call tc_shell_quote,$(strip $(CUDA_USER_ARCH_FLAGS) $(CUDA_SELECTED_ARCHS))) || { \
+	  echo "TiberCAD: cannot determine CUDA targets from $(CUDA_NVCC); use CUDA_ARCHS with numeric targets supported by the toolkit, or architecture options in NVCCFLAGS." >&2; exit 1; }
+	@mkdir -p "$(@D)"
+	@set -e; tmp="$@.tmp.$$$$"; \
+	  printf '%s\n' $(call tc_shell_quote,$(CUDA_NVCC)) $(call tc_shell_quote,$(CUDA_COMPILER_VERSION)) $(call tc_shell_quote,$(CUDA_EFFECTIVE_FLAGS)) > "$$tmp"; \
+	  if cmp -s "$$tmp" "$@"; then rm -f "$$tmp"; else mv -f "$$tmp" "$@"; fi
+endef

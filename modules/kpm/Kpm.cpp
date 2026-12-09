@@ -19,6 +19,7 @@
 #include "tibercad/physics/Material.h"
 #include "tibercad/physics/schroedinger/EigenvalueProblem.h"
 #include "tibercad/utils/Utils.h"
+#include "tibercad/utils/CudaRuntime.h"
 
 #include "libmesh/elem.h"
 #include "libmesh/mesh_base.h"
@@ -2217,6 +2218,27 @@ Kpm::do_solve()
 #endif
     }
   }
+  if (_use_gpu && (optical_stage || _plot_dos || _plot_ldos || _plot_spectral_function))
+  {
+    std::string failure;
+    if (root)
+    {
+      try
+      {
+        const auto device = CudaRuntime::select_device();
+        Messages::info(CudaRuntime::describe(device));
+        std::array<char, 1024> error{};
+        if (kpm_check_cuda(error.data(), error.size()) != 0)
+          failure = error.front() ? error.data() : "KPM CUDA backend is unavailable in this build.";
+      }
+      catch (const std::exception& error)
+      {
+        failure = error.what();
+      }
+    }
+    comm.broadcast(failure);
+    if (!failure.empty()) throw SolveFailedException(failure);
+  }
   if (optical_stage)
     solve_optics();
 
@@ -2229,20 +2251,6 @@ Kpm::do_solve()
     clean_empty_scratch();
     return;
   }
-  if (_use_gpu && calculate_spectra)
-  {
-    std::string failure;
-    if (root)
-    {
-      std::array<char, 256> error{};
-      if (kpm_check_cuda(error.data(), error.size()) != 0)
-        failure = error.front() ? error.data() : "KPM GPU backend requires a build with --with-cuda=DIR.";
-    }
-    comm.broadcast(failure);
-    if (!failure.empty())
-      throw SolveFailedException(failure);
-  }
-
   const auto start = KpmClock::now();
   std::vector<Tetrahedron> tetrahedra;
   const auto grid = (_plot_dos || _write_k_mesh) ? build_k_grid(tetrahedra) : std::vector<KPoint>();

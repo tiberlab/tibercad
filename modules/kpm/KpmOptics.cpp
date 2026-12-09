@@ -29,7 +29,6 @@
 #include <vector>
 
 extern "C" {
-int kpm_check_cuda(char*, int);
 int kpm_optical_moments(int, const int*, const int*, const libMesh::Complex*,
     const int*, const int*, const libMesh::Complex*, int, int, std::int64_t,
     int, int, int, const double*, int, const double*, libMesh::Complex*, double*, char*, int);
@@ -401,10 +400,6 @@ void Kpm::solve_optics()
     }
     volume=std::abs(cell[0]*cell[1].cross(cell[2]))*1e-30; // Atomistic lengths are angstrom.
     if(!std::isfinite(volume) || volume<=0)throw std::runtime_error("Invalid KPM optics cell volume.");
-    if(_use_gpu) {
-      std::array<char,512> error{};
-      if(kpm_check_cuda(error.data(),error.size()))throw std::runtime_error(error[0]?error.data():"KPM CUDA backend unavailable.");
-    }
     Messages::info(std::string("KPM optics: two-energy Jackson KPM; polarization = ")+
         (o.isotropic?"isotropic":"selected")+"; spatial symmetry reduction disabled.");
     if(o.photon[0]<o.conduction[0]-o.valence[1] || o.photon[1]>o.conduction[1]-o.valence[0])

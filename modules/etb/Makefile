@@ -12,9 +12,9 @@ modules: libuptight module.conf
 .PHONY: libuptight distclean
 
 libuptight:
-	-@$(MAKE) --no-print-directory -C libuptight $(MAKECMDGOALS)
+	@$(MAKE) --no-print-directory -C libuptight $(MAKECMDGOALS)
 	@mkdir -p $(topdir)/$(ARCH)/modules/empirical_tb
-	-@cp libuptight/libuptight.so $(topdir)/$(ARCH)/modules/empirical_tb
+	@cp libuptight/libuptight.so $(topdir)/$(ARCH)/modules/empirical_tb
 
 distclean:
 	cd libuptight/src/api; $(MAKE) clean

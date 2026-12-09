@@ -1,5 +1,6 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
 
+! Validate the module kernel image on the GPU selected by the shared runtime.
 function kpm_check_cuda(error, error_size) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_char, c_int
   implicit none

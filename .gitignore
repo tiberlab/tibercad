@@ -18668,3 +18668,4 @@ src/solver/slepc/Makefile
 modules/negf/libnegf/build
 modules/negf/libnegf/libnegf.hpp
 modules/etb/test/GaAs/passivation2/output
+modules/etb/libuptight/.x86_64/uptight-build-config.stamp
