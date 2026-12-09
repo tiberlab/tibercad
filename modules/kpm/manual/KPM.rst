@@ -3,83 +3,60 @@
 Kernel Polynomial Method
 ========================
 
-The ``kpm`` module calculates the density of states (DOS) and integrated
-density of states (IDOS) of a sparse Hamiltonian. It can also calculate
-its momentum-resolved spectral function, atom-resolved local density
-of states (LDOS), and interband optical response. Total traces use stochastic
-Chebyshev moments and Jackson damping. The calculation uses matrix–vector
-products and requires no eigenvalues or eigenvectors. See [KPMWeisse]_
-for the expansion and the Jackson kernel.
+The ``kpm`` module computes DOS, atomic LDOS, momentum-resolved spectral
+functions and interband optical spectra from a sparse Hamiltonian, without
+solving its eigenstates. It uses Chebyshev moments and Jackson damping
+[KPMWeisse]_. Energies are in eV unless stated otherwise.
 
-Incremental builds
-------------------
+Basic idea
+----------
 
-Use ``make -C modules/kpm`` from the repository root, or the normal top-level
-build. The module Makefile invalidates its C++ objects together when local
-headers change, preventing different class layouts from being linked into
-one library. This works around the current ``build_module`` dependency parser,
-which can miss local headers grouped on one compiler-generated dependency line.
-Direct ``build_module`` calls bypass this module-local invalidation. An object
-size check at optical initialization reports stale mixed objects explicitly.
+A Hamiltonian's eigenvalues give its allowed energies. The density of states
+(DOS) counts the states per energy interval. KPM approximates this spectral
+density directly, without computing individual eigenvalues or eigenvectors.
 
-CUDA builds use TiberCAD's shared configuration (see the README CUDA
-section). The default ``CUDA_ARCHS=auto`` builds native images for every
-generic architecture supported by the configured compiler, plus PTX for
-the newest selected architecture. No GPU is needed on the build/login
-node. Optional ``CUDA_ARCHS`` and ``NVCCFLAGS`` overrides apply consistently
-to KPM and to the TiberCAD build wrapper for ETB's independent uptight
-library. Explicit architecture options in ``NVCCFLAGS`` take precedence.
+First, the full spectrum of H is shifted and scaled inside (-1,1), where
+Chebyshev polynomials are bounded. The spectral density is expanded in these
+polynomials; its coefficients are called **moments**. For the DOS,
+``mu_m = Tr[T_m(H_scaled)]``. Polynomial application uses the recurrence::
 
-Changing the toolkit or effective flags invalidates existing CUDA objects.
-After updating the shared runtime/API, run the normal top-level
-``make`` once; a module-only build cannot update the core library.
-Subsequent KPM-only source changes can use ``make -C modules/kpm``.
+  v_0 = r
+  v_1 = H_scaled * r
+  v_(m+1) = 2 * H_scaled * v_m - v_(m-1)
 
-With ``backend=gpu``, KPM uses the shared runtime's device selection and
-logs the GPU name, visible ordinal, compute capability and memory.
-The shared startup sets ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` for SLURM GPU
-jobs before MPI initialization, unless the user already selected an order.
-The device log includes the effective mask and ordering.
-The scheduler's ``CUDA_VISIBLE_DEVICES`` is respected; no
-``CUDA_SELECT_GPU`` export is normally needed. KPM uses one GPU on its
-solver root. It checks its kernel image before k sampling or Hamiltonian
-assembly and reports incompatible binaries early. A toolkit that no
-longer supports an old GPU cannot generate native code for it.
+The main work is therefore sparse matrix--vector multiplication. For a large
+matrix, **random probes** estimate the trace by averaging
+``r^dagger T_m(H_scaled) r`` over random-phase vectors with
+``E[r r^dagger] = I``. More probes reduce sampling noise; more moments
+resolve finer energy features. These control different errors.
 
-Hamiltonian provider
---------------------
+Truncating the expansion creates oscillations near sharp spectral features.
+**Jackson damping** suppresses them by smoothing the spectrum. For M moments
+and physical half-bandwidth a, the broadening near the spectral center is
+roughly ``pi*a/M``. A finer output energy grid only samples that curve more
+densely; it does not improve the resolution. **Spectral bounds** must enclose
+the full spectrum for a stable recurrence, even for a narrow output window.
 
-Set ``hamiltonian`` to the simulation name of a module that provides a
-Hamiltonian through the standard TiberCAD matrix assembly and CSR export
-interface. The provider can be an ``empirical_tb`` simulation or another
-module implementing that interface. KPM reads the lattice vectors and the
-effective periodic directions directly from the device's Atomistic
-structure, including periodic directions set implicitly for 1D and 2D
-meshes. The DOS is integrated using the selected k-sampling method.
-KPM requests a Hamiltonian at each representative point. Run simulations that supply
-inputs such as strain or electrostatic potential before running KPM.
+Changing the projection gives atomic LDOS or momentum-resolved spectral
+weight. **Unfolding** projects supercell spectra onto reference-cell momenta.
+Optical response needs correlations between two energies and optical
+operators, so it has separate moments and a higher cost. Periodic systems
+also require k-point sampling, independently of moments and probes.
 
-The provider must supply a complete Hermitian matrix in an orthogonal
-basis. CSR can be full or include only the upper or lower triangle.
-Both zero-based and one-based CSR are supported. Under MPI, assembly and
-CSR export follow the provider's communicator rules and KPM evaluates the
-moments on its root rank. The provider must make the complete CSR
-available there.
+KPM is useful for spectra of large sparse Hamiltonians when individual
+eigenstates are unnecessary. It returns spectra with finite resolution,
+rather than a list of eigenpairs. Broadening, probe noise and k-point
+sampling must be checked separately when interpreting weak peaks, gaps
+or optical onsets.
 
-Use a dedicated provider instance if the same input also uses the
-provider's eigenstate results. The KPM calculation reinitializes the
-provider when it changes k-point.
+Quick start
+-----------
 
-Example
--------
-
-The following example uses a fully periodic 3D Atomistic structure
-named ``bulk`` and a region named ``Quantum``. The simulation named
-``tb_for_dos`` supplies the matrix to ``spectrum``. ::
+Use an existing Hamiltonian provider, for example::
 
   Module empirical_tb
   {
-    name = tb_for_dos
+    name = tb
     regions = Quantum
     atomistic_structure = bulk
   }
@@ -87,17 +64,23 @@ named ``bulk`` and a region named ``Quantum``. The simulation named
   Module kpm
   {
     name = spectrum
-    hamiltonian = tb_for_dos
-    energy_window = (-2.0, 4.0)
-    num_energy_points = 1501
-    num_moments = 2048
-    num_random_vectors = 8
+    hamiltonian = tb
 
     k-sampling
     {
-      atomistic_structure = bulk
-      method = wedge
       number_of_elements = (8, 8, 8)
+    }
+
+    Solver
+    {
+      num_moments = 2048
+      num_random_vectors = 8
+    }
+
+    DOS
+    {
+      energy_window = (-2, 4)
+      num_energy_points = 1501
     }
   }
 
@@ -107,1212 +90,660 @@ named ``bulk`` and a region named ``Quantum``. The simulation named
     resultpath = output
   }
 
-
-Optical response
-----------------
-
-Add optical outputs to the module-level ``plot`` list and put all optical
-settings in an ``optics`` block. For example, for bulk GaAs with a gap
-approximately between -0.8 and 0.6 eV ::
-
-  Module kpm
-  {
-    name = optical_spectrum
-    hamiltonian = tb_for_dos
-    plot = (optical_absorption, optical_transitions)
-    backend = cpu
-
-    k-sampling
-    {
-      atomistic_structure = bulk
-      method = wedge
-      number_of_elements = (4, 4, 4)
-    }
-
-    optics
-    {
-      valence_window = (-5.0, -0.1)
-      conduction_window = (0.1, 5.0)
-      photon_energy_window = (0.5, 4.0)
-      polarization = isotropic
-      num_moments = 256
-      num_random_vectors = 8
-      num_energy_bins = (512, 512)
-      num_photon_energy_points = 701
-      temperature = 300
-      # No Fermi option: filled VB / empty CB (default absorption).
-      refractive_index = 3.5
-      workspace_mb = 512
-      block_size = 32
-      save_cache = overwrite
-    }
-  }
-
-These are example discretizations, not converged parameters. Increase
-moments, probes and k-grid density separately to establish convergence.
-A smaller photon-energy step only samples the resulting curve more finely;
-it does not improve the Jackson energy resolution.
-
-The first version supports a fully periodic 3D ``empirical_tb`` Hamiltonian
-in an orthogonal basis. It calculates independent-electron, vertical
-(q approximately zero), interband transitions. Alloy disorder and relaxation
-enter through the Hamiltonian and optical operator. Excitons, phonon-assisted
-transitions, Drude/intraband response and photon transport are not included.
-Emission is the intrinsic spontaneous-emission rate, not a measured PL signal.
-With one equilibrium Fermi level and no injected carriers, the thermal rate
-can be extremely small even when absorption is strong. Use two physical
-quasi-Fermi levels to model carrier injection, not to hide numerical errors.
-The two energy windows define the initial valence and final conduction
-subspaces; they must not overlap. The code does not infer a band partition
-from DOS peaks. Include every initial/final state relevant to the requested
-photon range; truncated windows omit transitions and oscillator strength.
-
-The optical matrix is assembled using the same ``P_matrix``/``poldir``
-interface as ``opticstb``. Its eV angstrom matrix elements are converted to
-velocity, ``v = P / hbar``, with explicit eV-to-joule and angstrom-to-metre
-factors. This inherits the provider's tight-binding optical convention,
-including any intra-atomic contributions it does or does not implement.
-No eigenstates, finite-difference derivative or bare position difference
-between periodic images is introduced by KPM. The provider's H buffer is
-restored after P-matrix use. The volume is the determinant of its actual
-Atomistic lattice, not a reference primitive-cell volume. No extra spin
-multiplicity is applied: the trace counts the represented Hamiltonian basis.
-
-``optics`` options
-^^^^^^^^^^^^^^^^^^
-
-All energies and chemical potentials below are in eV on the Hamiltonian's
-energy reference.
-
-===============================  ====================  ====================================================
-Option                           Default               Meaning
-===============================  ====================  ====================================================
-``valence_window``               required              Initial electron energies, two increasing limits.
-``conduction_window``            required              Final electron energies, two increasing limits.
-``photon_energy_window``         required              Two increasing, strictly positive photon energies.
-``polarization``                 ``isotropic``         Average xx, yy, zz, or a real vector ``(ex,ey,ez)``.
-``num_moments``                  256                   Chebyshev orders along each energy axis.
-``num_random_vectors``           8                     Trace probes for each polarization channel.
-``seed``                         module ``seed``       Positive random seed.
-``num_energy_bins``              ``(2*M,2*M)``         Initial/final energy bins; one integer sets both.
-``num_photon_energy_points``     501                   Number of points in each one-dimensional output.
-``block_size``                   32                    Maximum contraction tile width; reduced to fit.
-``workspace_mb``                 512                   Recurrence-tile budget in MiB; see storage below.
-``temperature``                  300                   Carrier temperature in kelvin, including zero.
-``fermi_energy``                 unset                 Number, or auto for charge-neutral equilibrium.
-``electron_quasi_fermi_energy``  unset                 Electron chemical potential for final CB states.
-``valence_quasi_fermi_energy``   unset                 Electron chemical potential for initial VB states.
-``refractive_index``             required for spectra  Prescribed positive, real background index.
-``save_cache``                   ``none``              ``none``, ``overwrite`` or ``append``.
-``load_cache_from``              empty                 Optical moment-cache filename.
-===============================  ====================  ====================================================
-
-Here ``M`` is ``optics.num_moments``. The module-level DOS/LDOS energy
-window, moment count, probe count and tetrahedron setting do not control
-optical reconstruction. The existing module ``backend`` selects CPU or GPU;
-``cpu_parallel``, colored probes and ``gpu_sparse_format`` currently apply to
-the existing DOS/spectral kernels. The optical GPU kernel uses full CSR.
-
-A supplied real polarization vector is normalized automatically; complex
-circular polarizations are not supported. The isotropic result is the mean
-of three independently estimated Cartesian channels. Optical sampling uses
-the existing ``k-sampling`` settings but disables crystal symmetry reduction:
-a response at fixed polarization is not a scalar under arbitrary rotations.
-Wedge sampling therefore uses the full periodic reciprocal cell. GMP retains
-explicitly requested time reversal, whose validity remains the user's
-responsibility. DOS and LDOS sampling are unchanged. Optical integration is
-weighted k-point quadrature with Jackson broadening; the existing scalar
-KPM-quantile tetrahedron approximation is not applied to optical matrix
-correlations. ``write_k_mesh`` also writes ``kpm_optics_k_mesh.msh``.
-
-With no Fermi or quasi-Fermi option, occupation defaults to **filled VB and
-empty CB**. Absorption therefore needs no Fermi energy and no carrier-density
-prepass. Ground-state gain is minus absorption; spontaneous emission is exactly
-zero because there are no electron/hole pairs. A ground-state emission-only run
-skips the optical recurrences and moment cache.
-
-Set ``fermi_energy`` to a number for specified equilibrium occupation, or to
-``auto`` for the charge-neutrality solve described below. Alternatively, set
-**both** quasi-Fermi energies for injected carriers; these choices are mutually
-exclusive. Both quasi-Fermi energies describe **electron** occupations, also
-in the VB. For example ::
-
-  electron_quasi_fermi_energy = 0.65
-  valence_quasi_fermi_energy = -0.85
-
-The missing VB electron probability is the hole occupation; there is no
-sign reversal of the VB chemical potential. Transition density alone needs
-neither a chemical potential nor a refractive index. Absorption, gain and
-emission use a prescribed, frequency-independent real refractive index;
-they do not reconstruct the dispersive real dielectric function from a
-truncated Kramers--Kronig integral.
-
-Automatic equilibrium Fermi energy
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-To include equilibrium thermal occupation without guessing Fermi energy,
-add to the ``optics`` block ::
-
-  fermi_energy = auto
-  temperature = 300
-  ionized_doping = 0
-
-The default ``ionized_doping = 0`` assumes an intrinsic, neutral semiconductor
-and solves ``n = p``. For doped material this parameter is the **signed net
-ionized** donor-minus-acceptor density, in cm^-3, and the equation is
-``n - p = ionized_doping``. A positive value means n-type. It is not the total
-chemical dopant concentration: partial ionization, charged defects, electrostatics
-and dopant-level occupations must be supplied by an appropriate physical model.
-The code does not infer a charge state from the species labels alone.
-
-The limits ``valence_window[1]`` and ``conduction_window[0]`` must have a
-positive separation **inside an empty physical gap**. They define the VB/CB
-partition, not a Fermi search bracket. Carrier counting includes the full
-Hamiltonian bands, including states outside the outer optical energy-window
-limits. It counts only the represented basis, with no extra spin factor.
-
-The prepass evaluates matrix-function traces directly:
-
-.. math::
-
-   n(F,T)=\frac{1}{V}\operatorname{Tr}[P_C f(H;F,T)],\qquad
-   p(F,T)=\frac{1}{V}\operatorname{Tr}[P_V(1-f(H;F,T))].
-
-Smooth Chebyshev band-amplitude filters are flat within the VB and CB, and
-change only inside the declared empty separator. One filter supplies both
-projected probes, using ``S_C = I-S_V``. Band-projected stochastic Lanczos
-quadrature [KPMSLQ]_ then supplies positive weights for the Fermi functions.
-Only the small Lanczos tridiagonal is diagonalized; the full Hamiltonian's
-eigenstates are not solved. No DOS curve, energy histogram or Jackson-broadened
-DOS is built or integrated. The density solve is independent of
-``num_energy_bins``, ``num_photon_energy_points`` and ``tetrahedron``.
-
-The scalar root solve reuses quadrature nodes and weights for every trial
-Fermi energy; it performs no further H products. Electron and hole traces
-are accumulated separately in logarithmic form, avoiding subtraction of
-nearly equal total electron counts and underflow of tiny thermal populations.
-Two complete Lanczos reorthogonalization passes prevent ghost eigenvalues.
-The basis uses a temporary, automatically removed file mapping; CUDA uses
-bounded device tiles. The prepass follows the existing CPU/GPU ``backend``.
-The Fortran core also links LAPACK for the small tridiagonal eigensolve.
-
-Numerical controls, all inside ``optics``:
-
-* ``fermi_tolerance = 1e-6``: energy convergence tolerance in eV.
-* ``fermi_density_tolerance = 1e-3``: relative density/root-balance tolerance.
-* ``fermi_max_lanczos_steps = 512``: maximum quadrature order, from 16 to 4096.
-* ``fermi_num_random_vectors``: probe count, normally inherited from
-  ``optics.num_random_vectors``. Without an explicit value, H dimensions up
-  to 64 use all unit basis vectors, removing trace sampling noise. A supplied
-  count at least as large as the dimension also uses the complete basis.
-
-Lanczos starts at up to 64 steps. Nested quadratures must agree on both
-Fermi energy and densities; otherwise the order doubles up to the configured
-limit. Refinement repeats the band-projection/H assembly pass, with identical
-probes. Only the small quadratures survive between root evaluations, not all
-Hamiltonians or Lanczos vectors across the k-grid. Each pass assembles H once
-per k-point; it does not assemble P. Optical processing assembles H/P afterwards.
-This setup has a real cost and is skipped for default occupation. It does not
-alter DOS or LDOS sampling.
-
-The numerical convergence checks are distinct from stochastic sampling error.
-The log reports an estimated standard error in Fermi energy for random probes;
-increase ``fermi_num_random_vectors`` if it is too large. The root tolerance
-is not an accuracy guarantee for a finite probe count. The code rejects an
-unresolved band projection, a nonempty declared separator, or carrier densities
-below a conservative projected-Krylov precision scale; it does not invent an
-intrinsic Fermi level from in-gap tails. Tightening quadrature tolerances does
-not replace convergence in k-grid, probes and band-filter precision.
-
-At exactly zero temperature and zero ionized doping, any Fermi energy inside
-the gap has the same occupation. Auto uses the midpoint of the declared
-separator as a convention and returns ``n=p=0`` without a density prepass.
-Automatic Fermi with nonzero ionized doping requires positive temperature.
-
-The prepass writes ``kpm_optics_carriers.dat`` with columns
-``Fermi_eV n_cm^-3 p_cm^-3``. Its comments give temperature, ionized doping,
-logarithmic densities and the estimated sampling error. Optical output headers
-also record the chosen occupation mode and carrier data. Densities below the
-floating-point output range appear as zero, while their logarithms remain
-available.
-
-The carrier quadratures are transient and are recomputed for each auto run,
-even with an optical moment cache. Unweighted optical cache records still
-reuse normally. Emission cache records require the solved temperature/Fermi
-levels to match; changing k-sampling can change the automatically solved Fermi
-level and therefore require new weighted emission moments. Manual Fermi and
-quasi-Fermi options keep their existing behavior. Auto Fermi describes thermal
-equilibrium and does not infer laser-generated carriers or a PL pump level.
-
-Calculation and normalization
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Following the two-energy expansion of [KPMWeisse]_, define
-
-.. math::
-
-   \Phi(E_i,E_f) = \frac{1}{V}
-     \operatorname{Tr}\!\left[\delta(E_i-H)\,v^\dagger\,
-                              \delta(E_f-H)\,v\right].
-
-The optical moments are
-``Tr[T_m(H_scaled) v^dagger T_n(H_scaled) v]``. Per-k Gershgorin bounds
-safely scale H, and integrated Jackson basis functions reconstruct masses
-on a common physical-energy grid. Moments at different k-points are not
-averaged before converting their different energy scalings. The resulting
-``Phi`` is occupation independent. Absorption/gain use
-``f_v - f_c`` in post-processing. Spontaneous emission instead computes a
-separate population-weighted table **before** Jackson broadening. Applying
-``f_c * (1-f_v)`` to the already broadened, unweighted density is incorrect
-at finite resolution: small in-gap Jackson tails can overwhelm exponentially
-weak near-gap thermal emission and produce a spurious low-energy peak.
-
-The exact Jackson-broadened density is nonnegative. Its finite-probe
-stochastic trace estimate need not be nonnegative pointwise. Negative bins
-are retained and reported with their minimum and relative absolute weight;
-there is no clipping or promise of positivity at finite probe count.
-Check convergence before interpreting weak absorption or gain. Jackson
-broadening also produces tails near band edges: the photon/energy grid
-spacing is not the physical resolution. The log reports an approximate
-Jackson width ``pi * half_width / M`` on each energy axis. This is a
-broadening scale, not a guaranteed onset-energy error.
-
-For photon energy ``W`` in eV and ``omega = W * eV_to_J / hbar``, the
-implementation integrates
-
-.. math::
-
-   I_{net}(W)&=\int \Phi(E,E+W)[f_v(E)-f_c(E+W)]\,dE,\\
-   I_{em}(W)&=\int \Phi_{em}(E,E+W)\,dE.
-
-Here the exact, unbroadened emission density is
-
-.. math::
-
-   \Phi_{em}(E_i,E_f)=\frac{1}{V}\operatorname{Tr}
-     [h_v(H)\delta(E_i-H)v^\dagger f_c(H)\delta(E_f-H)v],
-   \qquad h_v(H)=1-f_v(H).
-
-The implementation uses Chebyshev amplitude filters for VB holes and CB
-electrons. Their band partition is constant in the selected windows and
-smoothly changes only in the interval between them. For emission this
-separation must be positive and lie inside the physical gap; it is not an
-inferred band gap or a photon-energy cutoff. No GaAs gap value is hardcoded.
-Fermi-operator Chebyshev expansion follows the same functional-calculus idea
-as [KPMYuan]_ (the population-specific two-energy contraction is given below).
-Finite-temperature filter order is chosen independently of the output
-moment count, using an oversampled polynomial-approximation check. The
-log summarizes the range of chosen orders; per-k-point orders appear only
-on stdout. Filters that cannot resolve the requested occupation functions
-fail explicitly. At zero temperature, partially filled
-bands use a separate Jackson occupation filter and its convergence must also
-be checked. An empty electron or hole window gives exactly zero emission.
-
-For each probe, start with ``u = sqrt(h_v(H)) r``, store
-``v T_m(H) u``, and contract against ``T_n(H) f_c(H) v u``. Electron filtering
-applies the square-root amplitude filter twice, improving accuracy for tiny
-populations. The weighted moment table is not symmetrized between initial
-and final energies. Occupation is not applied a second time to its reconstructed
-density. Jackson broadening is applied to those weighted moments during
-reconstruction. This ordering preserves weak thermal populations instead of
-exponentially amplifying in-gap tails. If the total thermal carrier weight
-is at the numerical filter floor, a log warning and the output header flag
-that the emission spectrum and its peak may be unresolved.
-
-Photon integration uses the bin-density interpolant. The unweighted net
-response is split at energy-grid and Fermi transitions; the emission density
-already contains its populations and needs only the energy-grid crossings. With
-``q = 1.602176634e-19 J/eV``, SI constants give
-
-.. math::
-
-   \sigma_1(\omega)&=\frac{\pi e^2}{\omega q}I_{net}(W),\\
-   \epsilon_2(\omega)&=\frac{\sigma_1}{\epsilon_0\omega},\\
-   \alpha(\omega)&=\frac{\sigma_1}{\epsilon_0 n_r c}.
-
-``alpha`` in this expression is in inverse metres; the file converts it
-to inverse centimetres. It is the net coefficient including stimulated
-emission, and ``gain = -alpha``. The optical relation uses the prescribed
-real index, appropriate as a background-index approximation.
-
-For isotropic ``Phi = (Phi_xx+Phi_yy+Phi_zz)/3``, the **total**, direction-
-and polarization-integrated spontaneous rate per volume per eV is
-
-.. math::
-
-   R(W)=\frac{n_r e^2\omega}{\pi\epsilon_0\hbar c^3}I_{em}(W).
-
-For a single real polarization it is instead the **differential** rate
-``dR/dOmega = n_r e^2 omega I_em / (8 pi^2 epsilon0 hbar c^3)`` per selected
-transverse polarization and solid angle; choose a propagation direction
-perpendicular to that vector. A single-polarization result is not labelled
-as angular-integrated emission. These rates assume a homogeneous optical
-background; cavity, extraction and local-field corrections are absent.
-
-Output files
-^^^^^^^^^^^^
-
-Only requested ``plot`` entries write files:
-
-* ``optical_transitions``: ``kpm_optical_transitions.dat`` has columns
-  ``E_initial E_final E_photon Phi``, with energy in eV and ``Phi`` in
-  ``(m/s)^2 / (m^3 eV^2)``. A blank line separates initial-energy rows;
-  final energy varies fastest. For example ::
-
-    set pm3d map
-    splot 'kpm_optical_transitions.dat' using 1:2:4 with pm3d
-
-* ``optical_absorption``: ``kpm_optical_absorption.dat`` has columns
-  ``E_photon sigma1 epsilon2 alpha``, in eV, S/m, dimensionless and cm^-1.
-* ``optical_gain``: ``kpm_optical_gain.dat`` has columns
-  ``E_photon gain``, in eV and cm^-1. Positive gain means amplification.
-* ``spontaneous_emission``: ``kpm_spontaneous_emission.dat`` has columns
-  ``E_photon rate power``. For isotropic output the units are eV,
-  photons/(s cm^3 eV), and W/(cm^3 eV). For single-polarization output,
-  rate and power are additionally per steradian, as stated in the header.
-
-Storage, performance and optical cache
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-At each integration k-point, H is built once and reused across the
-polarization channels. P matrices are assembled only for the required
-Cartesian components; a general linear direction combines the matrices
-before evaluating moments. The isotropic channels are averaged at the moment
-level for each k-point, so each table is reconstructed only once. Transition
-density, absorption and gain share unweighted moments. Emission requires
-its own weighted recurrences and contractions, while reusing H, P and
-the temporary history. An emission-only run skips unweighted moments.
-Amplitude filtering adds sparse products per probe; requesting both absorption
-and emission therefore costs more than absorption alone.
-The optical trace contains two operators and two energy indices, and its
-moments cannot be obtained from scalar DOS/LDOS moments. It therefore has
-its own stage and cannot reuse a scalar DOS cache.
-
-The CPU kernel uses OpenMP CSR matrix-vector products and BLAS tile
-contractions. With a CUDA build, the GPU kernel uses sparse products and
-cuBLAS contractions, reducing its tile width when device memory is limited.
-Increasing M is more expensive than in ordinary DOS KPM: contractions scale
-as ``O(R * D * M^2)`` in addition to the sparse recurrences. Isotropic output
-requires three channels. No speedup factor over eigenstate calculations is
-assumed for small systems.
-
-Only one probe's ``v T_m(H) r`` history (with a population-filtered source
-for emission) is retained, in a reclaimable file
-mapping of approximately ``16 * D * M`` bytes (complex doubles). The mapping
-is reused across probes, channels and k-points, then removed automatically;
-there must be enough free disk space in the output directory. This is a
-CPU/GPU memory tradeoff, not zero storage cost. ``workspace_mb`` bounds the
-explicit recurrence/contraction tiles, excluding CSR matrices, moment and
-energy arrays, BLAS internals and reclaimable mapped pages. It is not a
-hard limit on total process RSS. RAM also holds a few ``M*M`` moment tables, one two-energy grid per requested
-moment family, and the BLAS reconstruction workspace. The log reports the
-history size and chosen tile width. No eigenvector or probe history is saved
-in the persistent cache.
-
-``optics.save_cache`` controls the separate ``kpm_optics_cache.bin``.
-It stores averaged M-by-M moments for each k-point and polarization channel,
-their scaling bounds, dimension, coordinates and compact fingerprints of H
-and the optical matrix. Storage is approximately ``8*M*M`` bytes per record,
-plus small headers: at M=256, about 0.5 MiB per k-point per channel. A large
-k-grid or isotropic run can still produce a large cache. It is opt-in.
-
-``overwrite`` writes the current grid; ``append`` preserves compatible old
-records and adds missing ones; ``none`` saves nothing. Set
-``optics.load_cache_from`` explicitly to reuse another optical cache.
-Append automatically reads its existing output cache. Both modes use a
-lock and atomic replacement. An incompatible append leaves the old file
-unchanged and logs why saving was disabled.
-
-Before saving, the log reports the number of records, estimated temporary
-cache size and available disk space. Atomic replacement requires room for
-the entire new cache in addition to the existing file; append has this
-same staging cost. The recurrence history described above also needs disk
-space. For example, M=1000, 64 k-points, three polarizations and both
-unweighted/emission tables need about 2.86 GiB for the new cache alone.
-If free space is insufficient, saving is disabled before moment evaluation.
-Cache I/O failures during saving also disable it, report the system error
-when available and remove the incomplete temporary cache. The existing
-cache is preserved, compatible records remain readable, and computation and
-spectrum output continue. Free-space checks cannot predict concurrent disk
-usage or all filesystem quotas. To reuse a cache without staging a new one,
-set ``optics.save_cache = none`` and specify ``optics.load_cache_from``.
-
-Compatibility includes the algorithm version, polarization definition,
-atomic species/positions/lattice, dimension, optical moment/probe count,
-seed and backend. One seeded cached point is checked by rebuilding H and
-P. Every reused requested record also checks its H/P fingerprints and
-scaling. This does not store either matrix or their entries. Matrix assembly
-is still needed on cache hits; the expensive recurrences/contractions are
-skipped. Unweighted records remain compatible when changing k-grid, energy binning,
-energy windows, photon grid, temperature, occupations or refractive index.
-Emission records have a separate key containing temperature, both chemical
-potentials, band-partition limits and the population-filter algorithm version.
-Their populations are already included: old unweighted records cannot supply
-emission, and changing those carrier parameters requires new weighted moments.
-Existing absorption cache records remain usable. A change to outer energy
-limits or photon grids can still reuse compatible emission records if the
-band-partition limits are unchanged. Cache append can retain records for
-several populations. Each additional weighted table costs another
-``8*M*M`` bytes per k-point/channel. A changed moment count, probe count, seed,
-polarization, structure or Hamiltonian requires recomputation, with a reason
-in the log. Optical moments are not extended from a previous shorter recurrence.
-
-Atom-resolved LDOS
-------------------
-
-For example, add these module-level options to the example above ::
-
-  plot = (dos, ldos)
-  ldos_atom_list = (Ga, N, 25:40, 100)
-  tetrahedron = true
-
-The initial implementation supports ``empirical_tb`` with an identical,
-consecutive spin-orbital basis on every atom, without hydrogen passivation.
-LDOS sums all basis-orbital spectral measures of each selected atom.
-Jackson damping and IDOS differences give nonnegative bin-averaged LDOS,
-up to numerical roundoff. Selecting every atom costs one recurrence per
-Hamiltonian basis orbital and can be more expensive than stochastic DOS.
-Select only the atoms needed when working with large cells.
-
-Atomic LDOS is not generally invariant under spatial symmetries that
-permute atoms. LDOS therefore uses its own quadrature: for wedge sampling,
-it covers the full periodic reciprocal cell with the requested subdivisions;
-for GMP, it disables spatial symmetry reduction while retaining explicitly
-requested time reversal (which must be valid for the Hamiltonian).
-Enabling LDOS does not change the DOS grid, shift, weights or symmetry options.
-The log reports DOS and LDOS integration point counts separately. LDOS may
-need more points than DOS; these points never enter the DOS quadrature.
-
-LDOS tetrahedron integration evaluates a total-spectrum reference on its
-own mesh vertices. All selected atoms share that reference's quantile
-energies and gap splits; local CDF differences give the mass of each atom
-in those common intervals. DOS and LDOS retain their own tetrahedra and
-integration weights. The atomic projection is interpolated
-linearly at the tetrahedron vertices, using positive barycentric weights.
-This remains a KPM spectral-quantile approximation, not an eigenstate-resolved
-PDOS. Increase both ``num_moments`` and ``tetrahedron_quantiles`` to check
-its energy convergence, as well as refining the k-grid.
-
-LDOS is not saved in the moment cache. Its auxiliary total-spectrum moments
-can reuse matching total/spectral moments from the current run or the cache.
-Each reference k-point is computed only once even when outputs overlap.
-Each LDOS pass builds H(k) once for all selected atoms; a separate total-trace
-reference pass can be needed beforehand. Jackson-only LDOS skips that reference pass when
-``energy_window`` is explicit or the requested DOS already supplies the
-energy grid. With both DOS and LDOS requested, their output energy bins
-match; automatic limits are obtained from DOS without changing its sampling.
-The recurrence workspace and atom moment batches are bounded. Large output
-accumulators use automatically removed temporary disk storage, so sufficient
-free disk space is needed. No Chebyshev vectors are retained between batches.
-
-``kpm_ldos.dat`` contains geometry in comment records followed by one wide
-numeric table. Energy bins match ``kpm_dos.dat``. For selected atoms 1 (Ga)
-and 35 (N), the column header with tetrahedra enabled is ::
-
-  # columns: E_eV Ga1(J) N35(J) Ga1(T) N35(T)
-
-``J`` means Jackson and ``T`` means tetrahedron. All Jackson columns precede
-all tetrahedron columns. Atom indices retain their original 1-based values;
-geometry coordinates are in angstrom and LDOS is in states/eV/atom.
-DOS remains in ``kpm_dos.dat`` and always uses its original total-trace
-estimator and quadrature. LDOS never overwrites that file, even when all
-atoms are selected. The sum of all atomic LDOS approaches DOS as the two
-quadratures converge and trace/quantile errors decrease; their finite-grid
-results need not agree exactly. Selecting only some atoms gives a partial
-rather than total density of states.
-
-Gnuplot ignores the geometry comments, for example ::
-
-  plot 'kpm_ldos.dat' using 1:2 with lines title 'Ga1(J)'
-
-The generated ``kpm_ldos.spt`` reads this same data file in Jmol, reconstructs
-the selected atoms, and colors them by ``property_ldos`` at the nearest
-energy bin. Edit ``ldosEnergy`` and ``ldosMethod`` (``J`` or ``T``) at the top,
-then run from the output directory ::
-
-  jmol -s kpm_ldos.spt
-
-The property ``property_original_index`` preserves the input atom indices.
-The viewer shows atomic values, not a continuous real-space orbital density.
-
-Options
--------
-
-``plot``
-   List of outputs. The default is ``(dos)``. Select
-   ``(spectral_function)`` for a k-path spectrum or
-   ``(dos, spectral_function)`` for both. Add ``ldos`` for atom-resolved spectra,
-   for example ``plot = (dos, ldos)``. Optical values are
-   ``optical_transitions``, ``optical_absorption``, ``optical_gain`` and
-   ``spontaneous_emission``, configured in the ``optics`` block above.
-   DOS and LDOS use the Brillouin-zone
-   integration mesh and the ``tetrahedron`` option.
-
-``ldos_atom_list``
-   Module-level atom selection, default ``all``. Accepts chemical elements
-   such as ``(Ga, N)``, 1-based original atom indices such as ``(1, 25, 100)``,
-   or inclusive ranges such as ``(1:10, 13:19, 99)``. These forms may be mixed.
-   Repeated selections are deduplicated and sorted by original atom index.
-   Absent elements and out-of-range indices are ignored with warnings;
-   valid indices within a partially out-of-range interval are retained.
-   An empty selection skips LDOS. Ignored unless ``plot`` includes ``ldos``.
-
-``hamiltonian``
-   Required name of the Hamiltonian provider simulation.
-
-``save_cache``
-   Controls writing ``kpm_cache.bin`` in the output directory.
-
-   * ``none`` (default) does not write a cache.
-   * ``overwrite`` writes a cache for the k-points used in the current run.
-   * ``append`` creates the cache if it is missing. Otherwise it loads
-     the existing output cache and adds only new k-point and projection
-     entries after checking compatibility. An incompatible cache is
-     left intact and the log explains why append was skipped.
-
-``load_cache_from``
-   String, default empty. Path to an additional input cache. Matching
-   k-points reuse their moments. When both an append target and an
-   additional input cache have a point, the append target takes precedence.
-
-KPM compares metadata for the Hamiltonian provider, structure, spectral
-bounds and probe settings, moment and probe counts, and backend. It
-assembles the Hamiltonian at one randomly selected k-point per input
-cache and verifies its dimension and matrix fingerprint. Output energy
-settings and k-grids can change independently. Older caches remain
-readable with matching settings. For older files a shared k-point helps
-recover the original validation coordinates.
-
-
-DOS and the unprojected spectral function share moments at matching
-k-points. Unfolded projections use their own moment sets. KPM writes
-whichever output needs the fewest outstanding moment sets first.
-
-``energy_window``
-   Pair of lower and upper limits of the output grid, in eV, given as
-   ``(E_min, E_max)``. By default, the output grid spans the padded
-   spectral bounds across all k-points. KPM uses the full Hamiltonian spectrum for its
-   Chebyshev rescaling even when the output window is narrow.
-
-``backend``
-   Moment expansion backend. Default ``cpu``. Set ``backend = gpu`` to use
-   an NVIDIA GPU with a TiberCAD build configured with
-   ``--with-cuda=DIR``. Each MPI worker selects a GPU within its visible allocation. Use
-   ``CUDA_VISIBLE_DEVICES`` to restrict the devices. KPM reports an error if the requested CUDA backend is unavailable.
-
-``cpu_parallel``
-   Selects the CPU Chebyshev kernel. ``probe`` assigns independent matrix–vector
-   products to OpenMP workers. ``block`` applies the matrix to several probes
-   together when the workspace permits. ``auto`` (default) selects blocks when
-   enough work can be distributed across matrix rows to use at least as many
-   workers as the independent products. The option applies to grouped unfolding
-   and to single points. CUDA uses its own scheduling.
-
-``num_energy_points``
-   Number of equally spaced energy nodes, including both endpoints.
-   Default ``1001``. The spectral function uses these nodes. DOS and LDOS
-   use the bins between adjacent nodes. Finer sampling does not increase
-   energy resolution.
-
-``num_moments``
-   Number of Chebyshev moments, including order zero. Default ``1024``.
-   With ``M`` moments and rescaled half-bandwidth ``a``, the Jackson
-   broadening near the center of the spectrum is approximately
-   :math:`\pi a/M`. Increase the moment count to resolve narrower features.
-
-``num_random_vectors``
-   Number of random-phase vectors for the stochastic trace per k-point.
-   Default ``8``. Increase it to reduce trace sampling error. LDOS uses each
-   selected atom's orbital basis vectors, independently of this count.
-   A stochastic total trace can still be needed to set the common energy
-   range and tetrahedron quantiles.
-
-``spectral_bounds``
-   ``gershgorin`` (default) or ``lanczos``. Lanczos runs a short
-   pilot for each Hamiltonian (GPU for large matrices with a CUDA backend,
-   otherwise CPU, parallel for sufficiently large n/nnz) and uses padded Ritz estimates if they
-   tighten the Gershgorin interval. It uses the same Chebyshev–Jackson
-   reconstruction. The Ritz interval can miss eigenvalues. If the
-   moments are non-finite or exceed the bound implied by
-   :math:`|T_m(x)| \leq 1` (up to numerical tolerance), the expansion
-   repeats with the Gershgorin interval and the same random probes.
-   The moment check cannot certify the interval. Use Gershgorin when
-   weak spectral tails or isolated states are important.
-
-``lanczos_steps``
-   Maximum pilot iterations with ``spectral_bounds = lanczos``. Default
-   ``32``, minimum ``2``.
-
-``probe_mode``
-   ``random`` (default) or ``colored``. Colored probing greedily
-   assigns different colors to directly coupled orbitals at each k-point.
-   It multiplies one random phase vector per cycle by orthogonal
-   Hadamard sign patterns. A full cycle cancels cross-color terms in
-   the trace estimator. Its length is the next power of two greater
-   than or equal to the number of colors. KPM rounds
-   ``num_random_vectors`` up to a whole number of cycles, so the cost
-   can increase. Unfolded spectra retain the projected random probes.
-
-``gpu_overlap``
-   Boolean, default ``true``. For sufficiently large scalar-moment jobs,
-   overlap CPU assembly/export of the next K with GPU computation of the
-   current K in single-rank runs. Multi-rank runs use distributed moments
-   instead of this prefetch pipeline. MPI/provider calls remain on the main thread. A persistent
-   compute thread owns the GPU buffers. At most one extra exported CSR is
-   prefetched; small jobs stay synchronous. Worker startup/resource failure
-   disables overlap for that solve and retains synchronous computation.
-   The native executable requests MPI_THREAD_FUNNELED. If an embedding
-   application supplies only MPI_THREAD_SINGLE, overlap is disabled.
-
-``gpu_devices``
-   Positive integer (default ``1``) or ``auto``. Caps the number of CUDA-visible
-   GPUs used for large scalar moment jobs (DOS, LDOS and unfolding).
-   ``auto`` uses the visible allocation, subject to workload and memory limits.
-   Each GPU holds H and computes a disjoint range of the original probe
-   indices. Exact RNG jumps preserve colored cycles and projected/basis
-   probes; the total probe count is unchanged. Hardware bandwidth seeds the
-   workload split, then measured rates adjust it. Additional host moment
-   tables are capped at 256 MiB. A secondary-device failure retries the
-   complete probe set on the primary GPU and disables multi-GPU for that solve.
-   Request the GPUs through SLURM or CUDA_VISIBLE_DEVICES; physical GPU IDs
-   are never interpreted as visible ordinals. This is single-node replicated-H
-   parallelism, not distributed storage of H. In multi-rank DOS/spectral runs,
-   each active MPI worker uses its selected GPU instead of this intra-process
-   pool. Duplicate GPU identities on the same host are excluded from moment
-   work. Optics currently uses one GPU.
-
-``gpu_sparse_format``
-   ``csr`` (default) or ``bsr`` with ``backend = gpu``. The BSR path
-   groups consecutive ETB rows into orbital blocks using the matrix
-   dimension and atom count. If the dimensions do not give an integer
-   block size greater than one or the packed blocks would contain more
-   than twice as many entries as the full CSR, KPM uses CSR. Large-matrix
-   BSR batches use a shared-memory neighbor/probe tile when device limits
-   permit. This keeps independent probes and double-complex arithmetic.
-   The final log reports actual CSR/BSR calls, layout/padding fallbacks,
-   tiled/cooperative batches and the packed/full-CSR entry ratio. Long
-   streamed expansions automatically select baseline, cooperative CSR or
-   tiled BSR kernels using a bounded setup benchmark. Trials overwrite
-   first-step scratch without changing probes or accumulating moments.
-   Choices are cached for at most eight workload shapes per device workspace.
-   No extra user tuning is required.
-
-``seed``
-   Random seed, a positive integer.
-   Default ``12345``.
+The default output is DOS. Only ``hamiltonian`` is mandatory in KPM itself;
+the example sets an output window and starting discretizations explicitly.
+Run strain, electrostatics and other provider inputs before KPM. Use a
+dedicated provider if another task also needs its eigenstate results.
+
+The provider must export a complete Hermitian Hamiltonian in an orthogonal
+basis on its root rank. Full or triangular CSR, with either index base,
+is supported. KPM obtains the lattice and periodic axes from the provider's
+Atomistic structure; continuum providers use their normal Kspace setup.
+
+What must be specified?
+-----------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 42 40
+
+   * - Category
+     - Settings
+     - Meaning
+   * - Required
+     - ``hamiltonian``
+     - Name of the provider simulation.
+   * - Required for a task
+     - ``Dispersion.k-path``; optical windows; optical refractive index
+     - A path for spectral output; VB/CB/photon windows for optics;
+       refractive index for absorption, gain and emission.
+   * - Automatic from the problem
+     - Lattice, periodic axes, full-spectrum bounds, omitted output limits,
+       ETB orbital block size, optical energy-bin counts
+     - These are derived without additional input.
+   * - Automatic execution
+     - CPU scheduling, GPU sparse layout, visible GPU count, batch sizes,
+       eligible CPU/GPU overlap
+     - Leave defaults unless diagnosing performance.
+   * - Optional accuracy controls
+     - Moments, probes, k-grid, path nodes, tetrahedron quantiles
+     - Defaults are starting values, not an automatic convergence guarantee.
+   * - Optional physical choices
+     - Unfolding reference, selected atoms, polarization, occupations, doping
+     - The code cannot infer the intended experiment or observable.
+   * - Optional output/storage
+     - Energy grids, mesh export, cache
+     - These control sampling and reuse, independently of physical resolution.
+
+Input layout
+------------
+
+Block names are case-sensitive. ``Solver``, ``DOS`` and ``Dispersion``
+follow the existing quantum-module conventions. ``plot`` remains at module
+level, as in other TiberCAD modules. Each configuration block occurs at
+most once per scope.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 23 77
+
+   * - Location
+     - Purpose
+   * - Module level
+     - ``name``, ``hamiltonian``, ``plot`` and standard simulation options.
+   * - ``Solver``
+     - Scalar DOS/LDOS/spectral accuracy and CPU/GPU execution.
+   * - ``k-sampling``
+     - Brillouin-zone quadrature shared by DOS, LDOS and optics.
+   * - ``DOS``
+     - Shared DOS/LDOS energy bins and optional tetrahedron integration.
+   * - ``LDOS``
+     - Atom selection.
+   * - ``Dispersion``
+     - Spectral path, unfolding, its own energy grid and optional gap estimate.
+   * - ``optics``
+     - Optical windows, photon grid, polarization and populations.
+   * - ``optics.Solver``
+     - Optical accuracy, workspace and automatic-Fermi numerical controls.
+   * - ``cache``, ``optics.cache``
+     - Independent scalar and optical moment caches.
+
+Select outputs with ``plot`` (default ``(dos)``):
+``dos``, ``ldos``, ``spectral_function``, ``optical_transitions``,
+``optical_absorption``, ``optical_gain``, ``spontaneous_emission``.
+Blocks configure outputs; adding a block alone does not enable its output.
+
+Solver
+------
+
+All entries are optional. Scalar settings apply to DOS, LDOS and spectral
+functions. Optics has its own accuracy controls below.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 29 18 53
+
+   * - Keyword
+     - Default
+     - Use
+   * - ``num_moments``
+     - ``1024``
+     - Number of moments including order zero; integer >= 2.
+   * - ``num_random_vectors``
+     - ``8``
+     - Random-phase probes per k/projector; integer >= 1.
+   * - ``seed``
+     - ``12345``
+     - Positive random seed.
+   * - ``backend``
+     - ``cpu``
+     - ``cpu`` or ``gpu``. GPU requires a CUDA-enabled installation.
+   * - ``cpu_parallel``
+     - ``auto``
+     - Choose row/probe blocking automatically; overrides: ``probe``, ``block``.
+   * - ``gpu_sparse_format``
+     - ``auto``
+     - Try atom-aligned ETB BSR when eligible, otherwise CSR.
+       Overrides: ``csr``, ``bsr``; explicit BSR requires GPU.
+   * - ``gpu_devices``
+     - ``auto``
+     - Use eligible CUDA-visible devices for large scalar jobs.
+       A positive integer caps the device count.
+   * - ``gpu_overlap``
+     - ``true``
+     - Permit next-K assembly during GPU work when runtime conditions allow it.
+   * - ``spectral_bounds``
+     - ``gershgorin``
+     - Safe enclosing bounds; optional ``lanczos`` pilot gives tighter estimates.
+   * - ``lanczos_steps``
+     - ``32``
+     - Pilot limit with Lanczos bounds; integer >= 2.
+   * - ``probe_mode``
+     - ``random``
+     - Optional ``colored`` uses complete Hadamard cycles for unprojected traces.
+
+With half-bandwidth ``a`` and ``M`` moments, the central Jackson width is
+approximately ``pi*a/M``. Increasing energy-grid points samples this
+broadened spectrum more finely; it does not improve the resolution.
+A narrow output window does not narrow the Hamiltonian rescaling interval.
+
+Lanczos estimates can miss isolated eigenvalues. Detected moment-bound
+violations trigger a retry with Gershgorin bounds and identical probes,
+but this check cannot certify the Lanczos interval. Keep Gershgorin bounds
+when weak tails or isolated states matter.
+
+Colored probes round the requested count up to a complete cycle; that cost
+can exceed the requested count. Unfolding retains its independent projected
+random probes. LDOS uses orbital basis vectors, not stochastic local probes.
 
 K-space sampling
 ----------------
 
-Use the ``k-sampling`` block inside ``Module kpm``. Existing module-level
-sampling options and ``Dispersion`` blocks are still accepted. Values
-in the nested block take precedence.
+Use ``k-sampling`` for integration, independently of the spectral path.
 
-``method``
-   ``wedge`` (default) or ``gmp``. Wedge sampling uses TiberCAD's
-   k-space integration over the irreducible wedge. GMP generates a
-   periodic generalized Monkhorst–Pack grid for the Jackson DOS of a
-   fully periodic 3D Atomistic structure.
+.. list-table::
+   :header-rows: 1
+   :widths: 29 19 52
 
-``atomistic_structure``
-   Name of the structure used for the sampling cell. KPM defaults to the
-   provider's structure, or the sole Atomistic structure in the device
-   when the provider has none. With no Atomistic structure, the wedge
-   method uses the continuum k-space setup.
+   * - Keyword
+     - Default
+     - Use
+   * - ``method``
+     - ``wedge``
+     - TiberCAD irreducible-wedge mesh, or ``gmp`` periodic generalized
+       Monkhorst--Pack grid [KPMGmp]_.
+   * - ``atomistic_structure``
+     - Inferred
+     - Provider structure, or the sole device structure if the provider has none.
+   * - ``number_of_elements``
+     - ``(4, 4, 4)``
+     - Positive subdivisions for wedge sampling. Nonperiodic axes are ignored.
+       Isolated structures use Gamma; continuum 1D/2D uses the last entries.
+   * - ``write_k_mesh``
+     - ``false``
+     - Export integration points/mesh in Cartesian nm^-1 coordinates.
+   * - ``min_distance``
+     - ``0``
+     - GMP: minimum real-space sampling-superlattice distance, in angstrom.
+   * - ``min_total_kpoints``
+     - ``1``
+     - GMP: minimum full-grid point count before symmetry reduction.
+       Supply this or ``min_distance``.
+   * - ``shift``
+     - ``gamma``
+     - GMP: include Gamma, or ``auto`` to consider half-grid shifts.
+   * - ``symmetry``
+     - ``none``
+     - GMP: ``none``, ``time_reversal``, ``crystal`` or
+       ``crystal_and_time_reversal``.
+   * - ``symmetry_tolerance``
+     - ``1e-5``
+     - GMP structural-symmetry distance tolerance, in angstrom.
 
-``number_of_elements``
-   Three positive integers for ``method = wedge``. Default ``(4, 4, 4)``.
-   They divide the reciprocal-coordinate extents of the wedge along
-   each axis. Nonperiodic axes of an Atomistic structure are ignored.
-   Continuum calculations use the last one or two entries in 1D and
-   2D. Isolated structures use Gamma. The wedge mesh retains boundary
-   samples, and ``(1, 1, 1)`` uses the original wedge vertices.
-
-``write_k_mesh``
-   Boolean, default ``false``. Writes ``kpm_k_mesh.msh`` in the KPM
-   output directory with Cartesian reciprocal coordinates (nm\ :sup:`-1`).
-   The wedge method exports the mesh. GMP exports the full periodic
-   point set with the integration weight on each representative.
-   Export also works when ``dos`` is omitted from ``plot``. With LDOS enabled,
-   ``kpm_ldos_k_mesh.msh`` additionally records its separate quadrature mesh;
-   ``kpm_k_mesh.msh`` retains the requested DOS sampling.
-
-``tetrahedron``
-   Boolean. Set to ``true`` to add the tetrahedron DOS with either
-   ``method = wedge`` or ``method = gmp`` in 3D.
-
-Generalized Monkhorst–Pack grids
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-For example, for a nonmagnetic bulk crystal with the same spatial
-symmetry in its Hamiltonian and Atomistic structure ::
+GMP requires a fully periodic 3D Atomistic structure; do not combine it
+with ``number_of_elements``. Select only symmetries valid for the
+Hamiltonian, including applied fields. The code cannot infer this from
+atomic geometry alone. Lattice and orientation options retain the provider's
+Kspace conventions; ``k_space_dimension`` is inferred for Atomistic structures.
+Example::
 
   k-sampling
   {
     method = gmp
-    min_distance = 15.0
     min_total_kpoints = 64
-    shift = gamma
     symmetry = crystal_and_time_reversal
-    tetrahedron = true
-    write_k_mesh = true
   }
 
-The example distance is a starting point for a convergence study.
-GMP follows Wang et al. [KPMWang]_ and selects a grid locally. It
-minimizes the number of symmetry representatives, subject to the
-minimum point count and periodic distance.
+LDOS uses its own full-cell quadrature without spatial symmetry reduction.
+Optics also disables spatial reduction because a fixed polarization is
+not a scalar. Explicitly requested GMP time reversal is retained in both
+cases and must be physically valid. Neither output changes the DOS mesh.
 
-``min_distance``
-   Nonnegative lower bound on the shortest vector of the corresponding
-   real-space sampling superlattice, in angstroms. Default ``0``.
+DOS and LDOS
+------------
 
-``min_total_kpoints``
-   Positive lower bound on the number of points in the full periodic
-   grid, before symmetry reduction. Default ``1``. Specify at least one
-   of this option and ``min_distance``.
+``DOS`` sets a common energy grid for DOS and LDOS, even for an LDOS-only
+run. All settings are optional.
 
-``shift``
-   ``gamma`` (default) includes Gamma. ``auto`` also considers
-   symmetry-preserving half-grid shifts.
+.. list-table::
+   :header-rows: 1
+   :widths: 30 20 50
 
-``symmetry``
-   ``none`` (default) uses all grid points. ``time_reversal`` identifies
-   opposite k-points. ``crystal`` finds spatial symmetries of the
-   decorated periodic atomic structure, respecting species, site type,
-   label and region. ``crystal_and_time_reversal`` enables both.
-   Select only symmetries of the Hamiltonian, including applied fields
-   and other inputs to the Hamiltonian.
+   * - Keyword
+     - Default
+     - Use
+   * - ``energy_window``
+     - Full spectrum
+     - ``(lower, upper)`` output limits, increasing finite energies.
+   * - ``num_energy_points``
+     - ``1001``
+     - Equally spaced bin edges including endpoints; integer >= 2.
+   * - ``tetrahedron``
+     - ``false``
+     - Add experimental spectral-quantile tetrahedron DOS/LDOS in 3D.
+   * - ``tetrahedron_quantiles``
+     - Automatic
+     - Four per Hamiltonian state, bounded to 128--1024; override >= 2.
+   * - ``tetrahedron_gap_energy``
+     - Automatic search
+     - A candidate split energy inside a gap. It must pass an IDOS check.
 
-``symmetry_tolerance``
-   Positive Cartesian distance tolerance for detecting structural
-   symmetries, in angstroms. Default ``1e-5``.
+Tetrahedra interpolate equal-spectral-weight quantile energies, not explicit
+eigenstate bands. The method conserves spectral weight but needs convergence
+checks near crossings, curved edges and features with weak weight.
+Increasing quantiles cannot compensate for unresolved Jackson broadening.
 
+Select LDOS atoms separately::
 
-Experimental tetrahedron DOS
-----------------------------
+  plot = (dos, ldos)
 
-Set ``tetrahedron = true`` to integrate the full KPM spectrum on a
-3D tetrahedral mesh. The wedge method uses its existing irreducible
-mesh. GMP splits each periodic grid cell into six tetrahedra along its
-shortest body diagonal. The full reciprocal cell is integrated using
-the spectrum of the symmetry representative at each vertex. Both DOS
-columns use the same Hamiltonians and moments.
-
-KPM reconstructs the integrated DOS at each vertex and samples its
-inverse at equal spectral-weight intervals. The energies at the same
-quantile are interpolated linearly across each tetrahedron. The
-tetrahedron volume and the associated spectral weight determine its
-contribution to each energy bin. This accounts for dispersion inside
-the tetrahedron and preserves the total number of states.
-
-``energy_window`` sets the output limits. KPM searches the full
-spectrum at a resolution based on ``num_moments``. It uses all moments
-to locate and verify intervals where the IDOS is nearly constant at
-every vertex. The spectral groups on either side are interpolated
-independently, with quantiles outside the verified interval and weights
-from the original IDOS. Increase ``num_moments`` if Jackson broadening
-still covers a narrow gap. Increase ``num_energy_points`` if the gap
-is smaller than an output bin. If the gap is known,
-``tetrahedron_gap_energy`` can supply a single candidate in eV in place
-of the automatic search. It still has to pass the full-moment check.
-
-The former ``tetrahedron_window`` option enables tetrahedron
-integration for compatibility. Use ``tetrahedron = true`` in new
-inputs. Energy limits for plotting are supplied only through
-``energy_window``.
-
-``tetrahedron_quantiles`` controls the number of equal-weight samples
-per spectral interval. The default is four per Hamiltonian state,
-bounded between 128 and 1024. For a very large Hamiltonian, check
-convergence in this parameter when resolving features with small
-spectral weight.
-
-With tetrahedron integration, the header of ``kpm_dos.dat`` reports the
-number of integrated tetrahedra, the split energies, the verified gap
-intervals and the total spectral weight before applying the energy window.
-
-Matching by spectral rank approximates how bands evolve between grid
-points. Grid convergence is particularly important at curved band
-edges or crossings. Flat bands can retain narrow peaks.
-
-Output
-------
-
-The simulation log retains KPM backend/CPU affinity settings, sampling
-counts and unfolding endpoint coverage, warnings and cache compatibility
-reasons, final band edges/gap and Fermi/carrier results, output paths and
-stage wall times. Repeated cache-entry failures are summarized by source
-and reason. Optical filter orders are summarized as a range.
-
-Per-k-point progress, optical channel/cache-hit messages, intermediate
-cache checkpoints, unfolding representative tables and Fermi refinement
-progress are printed only to stdout, on the Hamiltonian provider's root
-rank. They bypass the TiberCAD simulation logger. Under SLURM, stdout is
-still captured by ``#SBATCH --output``; it is separate from the simulation
-``.log`` file. No additional keyword is needed.
-
-Displayed k coordinates are fractional reciprocal-lattice components,
-in cell-vector order for an Atomistic structure, with zeros in nonperiodic
-directions. The provider prints its setup information during initialization.
-Its raw stdout during repeated Hamiltonian assembly is suppressed in
-noninteractive runs. While KPM calls its provider, a scoped info filter
-suppresses only the exact messages ``Assign Virtual Species`` and
-``Printing upg file``. It restores normal logging on exit, including
-exceptions; warnings/errors and standalone ETB logging are unaffected.
-
-The DOS file ``kpm_dos.dat`` contains the energy bin midpoint in eV
-and the bin-averaged DOS in states/eV. With ``tetrahedron = true``,
-column 2 is the Jackson DOS, column 3 is the tetrahedron DOS,
-and column 4 is the tetrahedron IDOS at the upper bin edge in states.
-With ``tetrahedron = false``, column 2 is the Jackson DOS and the file
-has two columns. The quadrature weights sum to one, and the full DOS
-is normalized to the number of Hamiltonian states.
-
-Check convergence with respect to the k-grid density and the moment
-count. For a disordered system, also vary the number of random vectors
-and the number of disorder realizations independently. Small
-DOS values near a gap can include weight broadened from the bands by
-the Jackson kernel. The IDOS is the energy integral of the broadened
-DOS from below the spectrum, even if the reported energy window
-starts inside the spectrum.
-
-Spectral function
------------------
-
-Select ``plot = (spectral_function)`` and add a ``Dispersion`` block
-inside ``k-sampling``. The block uses the same named k-path and node
-options as the Hamiltonian provider's dispersion. For example ::
-
-  k-sampling
+  DOS
   {
-    Dispersion
+    energy_window = (-2, 4)
+  }
+
+  LDOS
+  {
+    atom_list = (Ga, N, 25:40, 100)
+  }
+
+``LDOS.atom_list`` defaults to ``all``. It accepts element symbols,
+original 1-based indices and inclusive ranges, in any combination.
+Duplicates are removed; invalid/missing atoms produce warnings. An empty
+selection skips LDOS. All atoms can be expensive: each selected orbital
+needs a recurrence.
+
+LDOS requires unpassivated ``empirical_tb`` with the same consecutive
+spin-orbital basis on every atom. It gives atomic, orbital-summed spectral
+weights. The sum over all atoms approaches DOS as the two quadratures
+and stochastic/quantile estimates converge; finite-grid results can differ.
+
+Spectral function and unfolding
+-------------------------------
+
+Set ``plot = (spectral_function)`` and add a module-level path block::
+
+  Dispersion
+  {
+    k-path = G-X-L-G
+    number_of_nodes = 100
+    energy_window = (-2, 4)
+    num_energy_points = 1501
+    unfold_to = Quantum
+  }
+
+Omit ``unfold_to`` for the simulation-cell spectrum. With unfolding,
+``Quantum`` names a region supplying the reference material. As in ETB,
+a named ``unfold_to`` material sub-block is also accepted.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 31 19 50
+
+   * - Keyword
+     - Default
+     - Use
+   * - ``k-path``
+     - Required
+     - Named symmetry points, with at least two distinct consecutive points.
+   * - ``number_of_nodes``
+     - ``20``
+     - Scalar distributed by path length, or a tuple of counts per segment.
+       Every segment retains both endpoints.
+   * - ``number_of_nodes_per_segment``
+     - Unset
+     - Uniform count per segment; each count must be >= 2.
+   * - ``unfold_to``
+     - Unset
+     - Reference region/material for ETB unfolding.
+   * - ``optimize_unfolding_nodes``
+     - ``false``
+     - Adjust counts to a nearby mesh that reuses folded Hamiltonians.
+   * - ``energy_window``
+     - Full spectrum
+     - Output limits for the path, independent of ``DOS.energy_window``.
+   * - ``num_energy_points``
+     - ``1001``
+     - Energy nodes per path point; integer >= 2.
+   * - ``guess_midgap_energy``
+     - Unset
+     - Enable a peak-based band-edge/gap estimate around this energy.
+   * - ``band_edge_peak_threshold``
+     - ``0.01``
+     - Minimum peak contrast relative to the local spectral maximum; [0,1).
+   * - ``write_PC_mesh``, ``write_SC_mesh``
+     - Unset
+     - Reference/supercell mesh export, with the same arguments as ETB.
+   * - ``write_k_points``
+     - Unset
+     - ETB-compatible path-point export filename.
+
+Unfolding uses actual atomic positions, the ETB strain transformation and
+one H per folded supercell K. It requires an unpassivated ETB supercell
+with a common ordered spin-orbital basis. Reference projectors keep
+independent seeds and moments while sharing H and bounded batches.
+For nonmagnetic ETB, representative grouping also uses time reversal.
+
+Node optimization checks folded branch endpoints as well as Hamiltonian
+reuse. Leave it disabled when exact user-specified path sampling is needed.
+The gap report identifies spectral-peak candidates on the sampled path;
+Jackson tails, weak weights and missing k-points can affect the result.
+It is not a guaranteed fundamental or optical gap.
+
+Optical response
+----------------
+
+Optics currently requires a fully periodic 3D ``empirical_tb`` provider.
+For absorption::
+
+  plot = (optical_absorption)
+
+  optics
+  {
+    valence_window = (-5, -0.1)
+    conduction_window = (0.1, 5)
+    photon_energy_window = (0.5, 4)
+    refractive_index = 3.5
+
+    Solver
     {
-      k-path = G-X-L-G
-      number_of_nodes = 100
+      num_moments = 256
+      num_random_vectors = 8
     }
   }
 
-By default, :math:`A(\mathbf{k},E)` is the trace of the Jackson-broadened
-spectral density at each point in the simulation cell Brillouin zone.
-For an atomistic ETB supercell, set ``unfold_to = region_name`` inside
-``Dispersion``, or define the reference material in an ``unfold_to``
-sub-block as in ETB. KPM builds the reference path, applies ETB's lattice
-transformation for strained supercells, and folds the path using the same
-reciprocal translations and Brillouin zone test. The options
-``write_PC_mesh``, ``write_SC_mesh``, and ``write_k_points`` have the same
-purpose as in ETB.
+The numbers are examples, not material-independent windows or converged
+settings. Windows must be ordered and disjoint. Emission and auto Fermi
+also require a positive VB/CB separation lying inside an empty physical gap.
 
-Set ``guess_midgap_energy = E`` (eV) in the KPM module to detect
-band-edge candidates from the spectral peaks along the sampled k-path,
-with or without unfolding. Detection is disabled when the keyword is
-omitted. KPM selects the highest peak below the guess and the lowest peak
-above it across all path points. Interior local maxima are filtered by
-their contrast above the higher of their two adjacent valleys. The minimum
-contrast is ``band_edge_peak_threshold`` times the maximum spectral value
-at that k (default ``0.01``, accepted range ``[0, 1)``). This suppresses
-small Jackson-tail ripples inside a gap. Lowering the threshold retains
-weaker unfolded features but admits more ripples. Flat maxima are represented
-by their midpoint. The log reports the threshold used.
+Physical and output settings in ``optics``:
 
-The log reports VBE/CBE energies with fractional k-path coordinates and
-the peak-to-peak gap as three lines labelled VBE, CBE and Gap. Gap type
-is direct, indirect or unresolved. Resolution warnings appear separately.
-Two energy-grid steps are used for near-edge comparisons and the warning
-that the guess may lie outside a gap. A common sampled k with a vertical
-gap within that tolerance of the minimum supports a direct classification.
-Adjacent near-edge k samples give an unresolved classification; separated
-candidate sets give an indirect classification on the sampled path.
-KPM broadening, stochastic noise and unsampled k points affect this estimate.
+.. list-table::
+   :header-rows: 1
+   :widths: 34 19 47
 
-Set ``optimize_unfolding_nodes = true`` inside ``Dispersion`` to adjust
-``number_of_nodes`` to a nearby mesh that reuses supercell Hamiltonians.
-The default is ``false``. A tuple specifies nodes per segment. A scalar
-is distributed by segment length.
+   * - Keyword
+     - Default
+     - Use
+   * - ``valence_window``, ``conduction_window``
+     - Required
+     - Initial/final electron-energy ranges.
+   * - ``photon_energy_window``
+     - Required
+     - Positive, increasing photon-energy limits.
+   * - ``refractive_index``
+     - Required for rates
+     - Positive real background index; not required for transition density alone.
+   * - ``polarization``
+     - ``isotropic``
+     - Average x/y/z, or a normalized real three-vector.
+   * - ``temperature``
+     - ``300``
+     - Temperature in kelvin, >= 0.
+   * - ``fermi_energy``
+     - Unset
+     - Equilibrium chemical potential, or ``auto`` for charge neutrality.
+   * - ``electron_quasi_fermi_energy``,
+       ``valence_quasi_fermi_energy``
+     - Unset
+     - Supply both for injected carriers; mutually exclusive with ``fermi_energy``.
+   * - ``ionized_doping``
+     - ``0``
+     - Signed ionized donor-minus-acceptor density in cm^-3; auto Fermi only.
+   * - ``num_photon_energy_points``
+     - ``501``
+     - Photon grid including endpoints; integer >= 2.
+   * - ``num_energy_bins``
+     - ``(2*M, 2*M)``
+     - Initial/final reconstruction bins. One integer uses the same count
+       on both axes; each >= 2. M is the optical moment count.
 
-The optimizer accounts for the three-dimensional supercell and strain.
-Every selected mesh must sample all folded branch endpoints, including
-Gamma and the supercell BZ boundary when crossed. Endpoint coverage takes
-priority over K count and K/k. The log reports node counts, distinct K
-counts and endpoint coverage for each segment.
+Numerical settings in ``optics.Solver``:
 
-For nonmagnetic ETB, reciprocal translations and time reversal allow
-common Hamiltonian representatives. KPM adjusts the projection phase
-accordingly and retains independent probes and moments for each reference k.
-With optimization disabled, grouping follows the ETB dispersion routine.
+.. list-table::
+   :header-rows: 1
+   :widths: 34 19 47
 
-For each folded supercell point, KPM builds and rescales one Hamiltonian
-and expands the probes for all its reference k-points together. Each
-reference k-point retains its own probes and projected moments. The
-phase uses the actual atom positions and the normalization is the
-number of unfolding translations, as in ETB. KPM requires an unpassivated supercell with a common ordered
-spin-orbital basis, so that orbital indices can be matched by their
-offset within each atom.
+   * - Keyword
+     - Default
+     - Use
+   * - ``num_moments``
+     - ``256``
+     - Optical order, 2--46340; independent of scalar KPM order.
+   * - ``num_random_vectors``
+     - ``8``
+     - Optical probes per k/channel; integer >= 1.
+   * - ``seed``
+     - Scalar seed
+     - Positive seed; inherits ``Solver.seed``.
+   * - ``workspace_mb``
+     - ``512``
+     - Positive tile-workspace budget, excluding H, mapped history and output arrays.
+   * - ``block_size``
+     - ``32``
+     - Positive maximum contraction tile; reduced automatically to fit workspace.
+   * - ``fermi_num_random_vectors``
+     - Optical probes
+     - Auto-Fermi trace probes; small matrices can use the complete basis.
+   * - ``fermi_max_lanczos_steps``
+     - ``512``
+     - Adaptive quadrature limit, 16--4096.
+   * - ``fermi_tolerance``
+     - ``1e-6``
+     - Positive Fermi-energy convergence tolerance, in eV.
+   * - ``fermi_density_tolerance``
+     - ``1e-3``
+     - Relative density convergence tolerance, strictly between 0 and 1.
 
-``kpm_A(k,E).dat`` contains one scan per k-point, separated by a blank
-line. The first three columns are cumulative k-path distance
-(nm\ :sup:`-1`), energy (eV) and spectral density (states/eV).
-The last three columns give the Cartesian k components (nm\ :sup:`-1`).
-In gnuplot, use ::
+With no occupation setting, VB is filled and CB empty: absorption needs
+no carrier prepass, emission is zero, and gain is minus absorption.
+Both quasi-Fermi energies describe electron occupations, including the VB;
+holes are missing VB electrons.
 
-  set view map
+With ``fermi_energy = auto``, stochastic Lanczos quadrature [KPMSLQ]_
+solves ``n - p = ionized_doping``. It counts the full represented
+Hamiltonian spectrum, not just the outer optical windows, and introduces
+no extra spin factor. Doping is a physical input, not inferred from species.
+At zero temperature and zero doping, the gap midpoint is a convention and
+no density prepass is needed. Nonzero doping requires positive temperature.
+Auto Fermi describes equilibrium, not photoexcited carrier populations.
+
+The prepass adaptively refines quadrature order, but its tolerances do not
+bound stochastic error. Check the reported Fermi sampling uncertainty.
+Unresolved band separation or carrier precision produces an explicit failure.
+Carrier quadratures are recomputed even when optical moments are cached.
+
+Optical moments have two energy indices and cannot reuse scalar moments.
+Absorption/gain apply occupation differences after reconstruction; emission
+includes electron/hole populations before Jackson broadening. This avoids
+populating broadened in-gap tails artificially. Finite-probe optical
+estimates may be negative; the code reports them without clipping.
+
+The background-index approximation excludes excitons, phonon-assisted
+transitions, cavities, extraction and local-field corrections.
+This is an independent-particle interband spectrum, not a full PL model.
+
+Cache and reproducibility
+-------------------------
+
+Both ``cache`` and ``optics.cache`` accept:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 18 54
+
+   * - Keyword
+     - Default
+     - Use
+   * - ``save_cache``
+     - ``none``
+     - ``none``, ``overwrite`` or ``append`` in the output directory.
+   * - ``load_cache_from``
+     - Empty
+     - Additional input-cache filename.
+
+Scalar storage is ``kpm_cache.bin``. Append preserves compatible old
+records and adds missing k/projector entries; incompatible output caches
+remain intact. The append target takes precedence over an additional source.
+Provider/structure metadata and a sampled Hamiltonian fingerprint are checked.
+Output energy grids and k-point sets can change without invalidating matching
+moments. A changed moment/probe count, seed or relevant algorithm settings
+requires recomputation. Scalar LDOS itself is not cached.
+
+Optical storage is separate: ``kpm_optics_cache.bin``. Unweighted optical
+moments can be reused for new photon grids and occupations; population-weighted
+emission records require matching temperature and chemical potentials.
+For emission, the VB/CB separator must also match. Optical moments are not
+extended from a shorter recurrence. See the log for rejection reasons.
+
+Execution and memory
+--------------------
+
+Use ``Solver { backend = gpu }`` to request GPUs; otherwise CPU is used.
+The CPU/GPU choice is explicit because availability alone does not determine
+which is faster. Threads come from ``OMP_NUM_THREADS``, or the native
+executable's ``SLURM_CPUS_PER_TASK`` default. GPU visibility and MPI/task
+binding belong to the scheduler or ``CUDA_VISIBLE_DEVICES``.
+
+For MPI GPU runs, prefer one task per allocated GPU. DOS and spectral
+moments are divided across independent probes/projectors; each worker
+holds H. Duplicate host/GPU identities are excluded from moment work.
+MPI does not combine device memory to store a larger single Hamiltonian.
+LDOS and optics remain on the provider root rank. In single-process scalar
+runs, ``gpu_devices = auto`` uses the existing workload/memory guards;
+optics uses one GPU. Overlap activates only for suitable single-rank jobs.
+
+Automatic sparse layout is a structural eligibility choice, not a promise
+that BSR is faster for every matrix. Explicit ``csr`` remains available.
+Runtime summaries report actual kernels, devices, reuse and overlap.
+
+Optics retains one probe history of about ``16 * D * M`` bytes in a
+temporary file mapping, where D is Hamiltonian dimension and M the optical
+order. It also needs moment tables of order ``M*M``; contractions scale
+as ``O(R*D*M*M)``. Ensure sufficient output-directory disk space.
+``workspace_mb`` is not a total-RSS limit. Device history caches and
+tiles are bounded; mapped storage is removed after the solve.
+
+Output reference
+----------------
+
+Only requested plots write their corresponding spectra. DOS and LDOS are
+bin averages; the spectral function is evaluated at energy nodes.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
+
+   * - File
+     - Columns / normalization
+   * - ``kpm_dos.dat``
+     - Energy midpoint, Jackson DOS (states/eV).
+       With tetrahedra: tetrahedron DOS and upper-edge IDOS (states).
+   * - ``kpm_ldos.dat``
+     - Energy midpoint, all selected atomic Jackson columns, then optional
+       tetrahedron columns; states/eV/atom. Original 1-based indices,
+       geometry comments in angstrom.
+   * - ``kpm_A(k,E).dat``
+     - Path distance (nm^-1), energy, A (states/eV), kx, ky, kz (nm^-1).
+       Blank lines separate path points.
+   * - ``kpm_optical_transitions.dat``
+     - Initial energy, final energy, photon energy, Phi.
+       Phi units: (m/s)^2 / (m^3 eV^2); final energy varies fastest.
+   * - ``kpm_optical_absorption.dat``
+     - Photon energy, sigma1 (S/m), epsilon2, net alpha (cm^-1).
+   * - ``kpm_optical_gain.dat``
+     - Photon energy, gain (cm^-1); positive means amplification.
+   * - ``kpm_spontaneous_emission.dat``
+     - Photon energy, rate, power. Isotropic: photons/(s cm^3 eV),
+       W/(cm^3 eV); a single polarization is additionally per steradian.
+   * - ``kpm_optics_carriers.dat``
+     - Auto-Fermi energy, n and p (cm^-3), with uncertainties in comments.
+   * - ``kpm_k_mesh.msh``
+     - Requested DOS mesh/points; separate ``kpm_ldos_k_mesh.msh``
+       and ``kpm_optics_k_mesh.msh`` describe their own quadratures.
+   * - ``kpm_ldos.spt``
+     - Jmol script using the LDOS table; edit ``ldosEnergy`` and
+       ``ldosMethod``, then run ``jmol -s kpm_ldos.spt``.
+
+Quadrature weights sum to one; full DOS integrates to the Hamiltonian
+dimension. Unfolding uses the ETB primitive-cell translation normalization.
+Isotropic emission is integrated over direction and polarization; a
+single-polarization rate is differential, as labelled in its header.
+
+For a spectral map in gnuplot::
+
+  set pm3d map
   splot 'kpm_A(k,E).dat' using 1:2:3 with pm3d
 
-Parallel execution
-------------------
+The simulation log contains final summaries, warnings, cache compatibility,
+band edges and carrier results. Per-k progress goes to stdout, including
+the scheduler's stdout file. GPU stream/task timers can overlap and must
+not be added to wall times.
 
-Set ``OMP_NUM_THREADS`` before launching TiberCAD to control CPU
-parallelism. The CSR export follows the Hamiltonian provider's MPI
-communicator. With multiple ranks, DOS and spectral/unfolding moments are
-partitioned over reference-k projectors and complete independent probe cycles.
-Every rank uses the same energy scaling. A missed spectral outlier triggers a
-collective retry with enclosing Gershgorin bounds, preserving the original probe
-streams. No eigenstate solve is introduced. H and recurrence workspaces are
-replicated; MPI does not combine RAM/VRAM to hold a larger single H. Rank 0
-also retains one raw CSR for a collective retry until the current K completes.
-LDOS and
-optical moments currently remain on the provider root rank.
+Convergence in practice
+-----------------------
 
-For CPU runs use MPI tasks with OpenMP threads per task. For GPU runs prefer
-one MPI task per allocated GPU, using the site's normal GPU binding. KPM selects
-a visible device per local rank and detects repeated host/GPU identities; ranks
-sharing the same GPU assist assembly but do not duplicate moment work. All MPI
-calls stay on the main thread. Output files and cache writes stay on rank 0.
-Timing details describe rank 0; the MPI summary includes numeric/wait time,
-communication time, active workers and common-bound retries.
+1. Increase ``Solver.num_moments`` to resolve narrower spectral features.
+2. Increase ``num_random_vectors`` to check stochastic error.
+3. Refine ``k-sampling`` and/or ``Dispersion`` nodes independently.
+4. For tetrahedra, also check quantiles. For optics, use its own moments,
+   probes and two-energy bins.
+5. For alloys, vary disorder realizations separately.
 
-Within each active process the CPU Chebyshev expansion runs independent
-sparse matrix-vector products across probes or applies CSR to blocks of up to
-eight probes (up to sixteen for large matrices with enough probes).
-The ``cpu_parallel`` option controls this choice. Recurrence pages are first-touched
-by their row workers for NUMA locality. Contiguous tiles are balanced by stored
-and implied Hermitian entries, with boundaries independent of thread count;
-complex SIMD products use explicit
-double-precision real/imaginary arithmetic. For triangular CSR
-the block path indexes the implied conjugate entries without copying the
-matrix values. If the extra workspace cannot be allocated, KPM uses the
-independent matrix-vector products. Both paths use the same random vector
-sequence. Floating-point results may differ in the last digits because
-the block path groups the row sums differently.
+Energy/photon grid refinement alone cannot remove Jackson tails. Fermi-root
+tolerances do not remove probe noise. No default parameter set guarantees
+a converged band gap or optical onset.
 
-Unfolding caches the fixed sublattice/orbital map and actual relaxed atom
-positions during a solve. Reference-k projectors are processed in batches
-limited to 64 projectors, 32 MiB of phase coefficients and 16 MiB of transient
-moments (at least one projector). H(K), its normalization and GPU operator
-are reused between batches. Each projector retains its own original seed,
-phase, moment table and energy scale; probes are not shared between k points.
-The unavoidable final moment tables are still retained for output/cache.
+Existing inputs
+---------------
 
-For irregular large CSR matrices, CUDA can schedule rows by descending length
-inside windows of 256 rows, inspired by SELL-C-sigma [KPMSELL]_. This changes scheduling
-only: vectors, column indices, atom/orbital labels and phases stay in their
-original order. There is no SELL padding. Bounded kernel timing compares
-ordinary/cooperative CSR and locally sorted variants, retaining a baseline
-unless another candidate is measurably faster. The log reports actual use.
-This is not a full RACE temporal-blocking implementation [KPMRACE]_. Such blocking needs
-graph dependency handling across Chebyshev orders. Reduced-precision Tensor
-Core products are not used; FP64 tensor microkernels require separate tuning
-for irregular complex ETB blocks.
+Flat inputs remain supported. New block values override their corresponding
+old values. Regrouping alone, with the same effective settings, does not
+change moment-cache metadata.
 
-The CUDA backend uploads the rescaled matrix for each k-point and keeps
-recurrences and reductions on the GPU. For small matrices (at most 1024
-rows and 65536 stored off-diagonal/BSR values), it can run a complete probe
-recurrence inside one CUDA block with
-both vectors in shared memory. Selection also checks shared-memory limits,
-probe occupancy, shared-memory space for at least two blocks per SM,
-temporary-memory budget and display-GPU timeouts. Tiny
-matrices avoid the occupancy restriction. This removes the per-order
-kernel launches; it does not change the polynomial order or probe count.
-Other matrices use the streamed path, with up to 32 interleaved probe lanes
-subject to available memory.
+.. list-table::
+   :header-rows: 1
+   :widths: 45 55
 
-Within each LDOS k-point, batches reuse the same compacted/scaled CSR,
-diagonal, bounds and Hermitian index, and retain the matrix on the GPU.
-Only basis probes and output moments change; no probes are shared between
-different estimators. The prepared state is released at the end of that
-k-point, including exceptions. A batch that exposes an insufficient Lanczos
-interval retries with the enclosing Gershgorin scale and reuploads H.
+   * - Old location
+     - Preferred location
+   * - Module numerical/backend keywords
+     - ``Solver``, with the same keyword names.
+   * - Module ``energy_window``, ``num_energy_points``
+     - ``DOS`` and/or ``Dispersion``; old common values still feed both.
+   * - Module tetrahedron controls; ``k-sampling.tetrahedron``
+     - ``DOS``; its explicit flag takes precedence over the old sampling flag.
+   * - Module ``ldos_atom_list``
+     - ``LDOS.atom_list``.
+   * - Module gap-estimate keywords
+     - ``Dispersion.guess_midgap_energy``, ``Dispersion.band_edge_peak_threshold``.
+   * - ``k-sampling.Dispersion``
+     - Module-level ``Dispersion``, which takes precedence.
+   * - Module integration-cell/subdivision keywords
+     - ``k-sampling``, which retains precedence over flat values.
+   * - Module cache keywords
+     - ``cache``.
+   * - Optical numerical/cache keywords
+     - ``optics.Solver`` / ``optics.cache``.
 
-KPM starts a new provider sweep at every solve. The ETB adapter initializes
-its structure/database once per sweep and updates k before each full matrix
-assembly; it reuses fixed potentials/strain and does not repeat UPG,
-potential-file output or library initialization for each k. Other
-providers retain their ordinary reinit/assembly unless they implement this
-optional fast path. CSR patterns are exported afresh at every k because
-Bloch cancellations can change the stored nonzeros. Consecutive requests
-for exactly the same K reuse the provider's resident H without retaining
-another matrix copy; optical-operator assembly invalidates that reuse.
+``k_path`` remains an alias for ``k-path``;
+``tetrahedron_window`` still opts into tetrahedra but does not set output
+limits. Use ``energy_window`` for those limits; ``energy_min`` and
+``energy_max`` are rejected. Integration uses ``k-sampling``, not
+``k_points_file`` or ``k_grid_density``.
+The GPU defaults are now ``gpu_devices = auto`` and
+``gpu_sparse_format = auto``; set ``1`` and ``csr`` explicitly to
+retain the former execution choices.
 
-Scalar CUDA matrix/work buffers and timing events are reused across
-k-points. GPU batch budgeting credits existing scratch allocations so the
-probe width does not shrink simply because previous buffers occupy VRAM.
-Optical calls reuse their cuBLAS context and H across polarization/occupation
-channels at one K; filter source additions are fused into SpMV. Optical and
-carrier history caches use a bounded prefix (up to one third of available
-VRAM), with a disk-backed host fallback. Carrier Lanczos still performs both
-reorthogonalization passes. Optical H2D tiles use two device buffers and a
-separate upload stream with ready/free events. Pinned staging, when feasible,
-uses at most one quarter of optics.workspace_mb, capped at 128 MiB total.
-Moments accumulate in a complete device table if it fits a 64 MiB budget;
-otherwise GPU slabs are downloaded once per right-hand tile and probe,
-instead of synchronizing after every small contraction.
-No recurrence history is retained across solves. All CUDA workspace and
-contexts are released at solve completion, including failure paths.
+References
+----------
 
-The GPU host prepares chunk-start seeds using an exact tabulated
-128-step xorshift transform, avoiding duplicate per-orbital random generation
-on the CPU. The random streams, independent projections and spectral bounds
-are unchanged. Moment values may differ in the last digits due to floating-point
-summation order. Hamiltonian assembly, DOS reconstruction and tetrahedron
-integration run on the CPU.
+.. [KPMWeisse] A. Weiße et al., *The kernel polynomial method*,
+   Rev. Mod. Phys. 78, 275 (2006). https://doi.org/10.1103/RevModPhys.78.275
 
-DOS evaluates only the integrated Jackson series and spectral output only
-the density series. When all DOS samples have exactly identical scaling,
-weighted moments are combined before a single reconstruction. Individual
-samples remain available for tetrahedron processing; moments from different
-energy scalings are never combined.
-
-One profiling summary is written per solve, not per k-point. It reports:
-
-* Actual collective Hamiltonian assembly/export wall time and counts of
-  full provider initialization versus structure-reusing k updates.
-* Prepared-operator reuse counts on CPU and GPU; actual CSR/BSR selection,
-  BSR fallback counts, packed-entry ratio and tiled-batch counts.
-* CPU CSR/projection preparation, spectral bounds and scalar recurrence
-  (the latter includes its probe initialization and workspace).
-* CUDA device initialization/kernel-image check, expansion wall time, setup,
-  CPU probe-seed generation, submit/wait/postprocessing remainder and
-  end-of-solve workspace release.
-* CUDA stream intervals for H2D uploads, kernels (including device-to-device
-  work and cuBLAS) and D2H downloads, measured with CUDA events.
-* Optical/carrier core wall time and CPU paths, reconstruction/output and
-  cache open/record read/write/checkpoint time.
-* Scalar dimensions, input CSR nonzero counts, actual probe counts, moment
-  orders, selected GPU paths,
-  explicit scalar kernel launches and numeric-core buffer allocation counts.
-
-Stream times are **included in** the respective GPU tasks/bounds. Intervals
-on different GPUs or upload/compute streams can overlap. Task times are sums
-across devices and can exceed expansion wall time; do not add them to wall
-time or to each other's parent categories. Prefetched assembly is included
-in the enclosing moment wait and in assembly time; the summary's residual
-time corrects for this double counting. Actual compute/assembly overlap is
-reported separately. They can include host-submission
-gaps and GPU contention, rather than representing exclusive hardware-active
-time. Optical core totals also contain their CPU/GPU subphases. Cache and
-reconstruction timers are root wall time; they are not sums of OpenMP
-worker CPU time. Events are recycled and their count is bounded; event
-collection waits at completion or bounded checkpoints, not every recurrence
-step. Existing high-level output timers include file writing/bookkeeping.
-The high-level assembly/export field is now measured directly, rather than
-estimated as the remainder of the solve time. The high-level other field
-contains remaining cache/preparation/bookkeeping work. CUDA initialization
-precedes that scalar sampling/solve interval and is reported separately.
-The profiling summary spans all requested outputs, including optics.
-
-DOS reconstruction and spectral quantiles run across k-points.
-Tetrahedron integration runs across tetrahedra, evaluating the
-cumulative contribution only over the energy bins where it varies.
-Floating-point reduction in post-processing can change the last
-digits with thread count. The log reports separate wall times for
-mesh generation, Hamiltonian assembly and export, moments, DOS
-reconstruction, and optional tetrahedron post-processing. It also reports
-the worker limits. A CPU run also creates one diagnostic OpenMP team
-and reports its actual thread count and, on Linux, the union of worker
-CPU affinity masks. This is CPU access, not measured utilization; individual
-kernels may use fewer workers. The primary thread's ``omp_get_num_procs()``
-can report one CPU under thread pinning even when the team spans many CPUs;
-it must not be interpreted as the entire job's allocation. A team with
-more threads than CPUs in its combined affinity produces a warning.
-
-For SLURM, the native TiberCAD executable prepares threading defaults
-before ``MPI_Init``. If ``OMP_NUM_THREADS`` is unset/empty and the job has a
-valid ``SLURM_CPUS_PER_TASK``, it uses that per-task count. Otherwise explicit
-OpenMP settings are retained; outside SLURM the existing defaults apply.
-For a single MPI rank using multiple threads, unset Intel MPI/Open MPI
-pinning policies default to unbound. Unset OpenMP binding defaults to false
-only when no explicit places/affinity settings are present. No CPU affinity
-mask is enlarged, and SLURM's allocation/cgroup restrictions remain in force.
-Multi-rank MPI binding remains under user/site control.
-
-For example, a CPU submit file can use the native binary directly ::
-
-  #!/bin/bash
-  #SBATCH --partition=idra
-  #SBATCH --nodes=1
-  #SBATCH --ntasks=1
-  #SBATCH --cpus-per-task=20
-  #SBATCH --output=../log/out.%j
-  #SBATCH --error=../log/err.%j
-
-  export TIBERCADROOT=/home/alphan/TiberCAD/tibercad
-  srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=cores \
-    "$TIBERCADROOT/x86_64-linux/bin/tibercad" GaAs.tib
-
-Adapt the partition, root and architecture to the installation. Keep
-``backend = cpu`` in the KPM block. This path avoids the extra ``mpiexec``
-started by ``bin/tibercad``; that launcher retains its existing defaults.
-Direct MPI launch requires the site's matching SLURM PMI/PMIx integration.
-The per-task CPU count and binding flags belong to SLURM, rather than a KPM
-input option. ``OMP_DISPLAY_AFFINITY=TRUE`` can show per-thread binding on
-supporting runtimes; ``srun --cpu-bind=verbose,cores`` shows the task mask.
-
-A libMesh build without its own threading backend receives one scheduler
-thread; the module OpenMP thread limit is restored after libMesh startup.
-This avoids the misleading libMesh threading warning while allowing KPM
-OpenMP kernels to use the allocated CPUs. Updating this startup behavior
-requires a normal top-level build of the core and executable; rebuilding
-only ``modules/kpm`` does not update it.
-
-The Chebyshev product identities and stochastic trace follow
-[KPMWeisse]_. The block sparse multiplication follows the data reuse
-strategy in [KPMKreutzer]_. GPU implementations and their memory access
-costs are discussed in [KPMZhang]_. Spectrum-adaptive Lanczos [KPMChen]_
-and Jacobi kernels [KPMRaikov]_ change spectral approximation choices.
-The implementation here retains the Chebyshev basis and Jackson kernel.
-Colored trace probes follow the grouped-probing idea in [KPMWang]_.
-
-.. [KPMWang] Z. Wang, G.-W. Chern, C. D. Batista and K. Barros,
-   *Gradient-based stochastic estimation of the density matrix*,
-   J. Chem. Phys. 148, 094107 (2018).
-   https://doi.org/10.1063/1.5017741
-
-.. [KPMWang] Y. Wang et al., Computational Materials Science **187**, 110100 (2021).
-   https://doi.org/10.1016/j.commatsci.2020.110100
-
-.. [KPMWeisse] A. Weiße, G. Wellein, A. Alvermann and H. Fehske,
-   *The kernel polynomial method*, Rev. Mod. Phys. 78, 275–306 (2006).
-   https://doi.org/10.1103/RevModPhys.78.275
-
+.. [KPMGmp] Y. Wang et al., Computational Materials Science 187, 110100
+   (2021). https://doi.org/10.1016/j.commatsci.2020.110100
 
 .. [KPMSLQ] S. Ubaru, J. Chen and Y. Saad, *Fast Estimation of tr(f(A)) via
-   Stochastic Lanczos Quadrature*, SIAM J. Matrix Anal. Appl. 38, 1075--1099
-   (2017). https://doi.org/10.1137/16M1104974
-
-.. [KPMYuan] S. Yuan, H. De Raedt and M. I. Katsnelson,
-   *Modeling electronic structure and transport properties of graphene with
-   resonant scattering centers*, Phys. Rev. B 82, 115448 (2010),
-   Sec. V and Appendix B. https://doi.org/10.1103/PhysRevB.82.115448
-
-.. [KPMZhang] S. Zhang et al., *Kernel Polynomial Method on GPU*,
-   Int. J. Parallel Prog. 41, 59–88 (2013).
-   https://doi.org/10.1007/s10766-012-0204-y
-
-.. [KPMKreutzer] M. Kreutzer et al., *Performance Engineering of the
-   Kernel Polynomial Method on Large-Scale CPU-GPU Systems*.
-   https://arxiv.org/abs/1410.5242
-
-.. [KPMSELL] M. Kreutzer et al., *A Unified Sparse Matrix Data Format for
-   Efficient General Sparse Matrix-Vector Multiply on Modern Processors with
-   Wide SIMD Units*. https://arxiv.org/abs/1307.6209
-
-.. [KPMRACE] C. Alappat et al., *Level-based Blocking for Sparse Matrices:
-   Sparse Matrix-Power-Vector Multiplication*. https://arxiv.org/abs/2205.01598
-
-.. [KPMChen] T. Chen, *A spectrum adaptive kernel polynomial method*,
-   J. Chem. Phys. 159, 114101 (2023).
-   https://doi.org/10.1063/5.0166678
-
-.. [KPMRaikov] I. O. Raikov and Y. M. Beltukov, *The kernel polynomial
-   method based on Jacobi polynomials*, Appl. Math. Comput. 490,
-   129207 (2025). https://doi.org/10.1016/j.amc.2024.129207
+   Stochastic Lanczos Quadrature*, SIAM J. Matrix Anal. Appl. 38, 1075 (2017).
+   https://doi.org/10.1137/16M1104974

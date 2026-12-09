@@ -82,7 +82,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     ModelOptions kspace_options(ModelOptions options, std::array<unsigned int, 3>& periodic_axes,
         bool& atomistic);
     std::vector<KPathPoint> build_k_path();
-    std::vector<double> energy_grid(const MomentCache& samples) const;
+    std::vector<double> energy_grid(const MomentCache& samples, bool spectral = false) const;
     void write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>& tetrahedra,
         const MomentCache& samples, const std::vector<double>& energies);
     void write_spectral_function(const std::vector<KPathPoint>& path, const MomentCache& samples,
@@ -153,7 +153,13 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     std::array<unsigned int, 3> _number_of_elements{};
     int _num_moments = 1024;
     int _num_probes = 8;
-    int _num_energies = 1001;
+    struct EnergyGridOptions
+    {
+      int points = 1001;
+      bool custom = false;
+      double lower = 0.0, upper = 0.0;
+    };
+    EnergyGridOptions _density_grid, _spectral_grid;
     int _seed = 12345;
     int _lanczos_steps = 0;
     enum class CacheSaveMode { none, overwrite, append };
@@ -170,10 +176,9 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     enum class CpuParallel { automatic = 0, probe = 1, block = 2 };
     CpuParallel _cpu_parallel = CpuParallel::automatic;
     bool _use_gpu = false;
-    int _gpu_devices = 1;
+    int _gpu_devices = 0; // Auto: only devices visible in the allocated job.
     bool _use_bsr = false;
     bool _colored_probes = false;
-    bool _custom_energy_range = false;
     bool _detect_band_gap = false;
     double _guess_midgap_energy = 0.0;
     double _band_edge_peak_threshold = 0.01;
@@ -181,8 +186,6 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     int _tetrahedron_quantiles = 0;
     bool _custom_tetrahedron_gap = false;
     bool _use_tetrahedra = false;
-    double _energy_min = 0.0;
-    double _energy_max = 0.0;
 };
 
 #endif

@@ -6,6 +6,7 @@
 #include "KpmLdos.h"
 #include "KpmLogging.h"
 #include "KpmTiming.h"
+#include "KpmOptions.h"
 #include "KpmParallelMoments.h"
 
 #include "tibercad/atomistic/AtomisticStructure.h"
@@ -810,24 +811,41 @@ const ModelOptions&
 Kpm::sampling_options() const
 {
   const auto& options = get_options();
-  if (options.has_submodel("k-sampling"))
-    return options.submodels_begin("k-sampling")->second;
+  if (const auto* sampling = kpm::option_block(options, "k-sampling"))
+    return *sampling;
   return options;
 }
 
 const ModelOptions&
 Kpm::dispersion_options() const
 {
-  const auto& sampling = sampling_options();
-  if (sampling.has_submodel("Dispersion"))
-    return sampling.submodels_begin("Dispersion")->second;
-  return get_options().submodels_begin("Dispersion")->second;
+  // Match ETB: Dispersion is a module block. Keep its former nested location.
+  if (const auto* dispersion = kpm::option_block(get_options(), "Dispersion"))
+    return *dispersion;
+  if (const auto* dispersion = kpm::option_block(sampling_options(), "Dispersion"))
+    return *dispersion;
+  throw InitFailedException("KPM spectral_function requires a Dispersion block with a k-path.");
 }
 
 void
 Kpm::do_init()
 {
+  const auto& options = get_options();
+  const auto solver = kpm::grouped_options(options, "Solver", {
+      "num_moments", "num_random_vectors", "seed", "backend", "cpu_parallel",
+      "gpu_overlap", "gpu_devices", "gpu_sparse_format", "spectral_bounds",
+      "lanczos_steps", "probe_mode"});
+  const auto dos = kpm::grouped_options(options, "DOS", {
+      "energy_window", "num_energy_points", "tetrahedron", "tetrahedron_window",
+      "tetrahedron_gap_energy", "tetrahedron_quantiles"});
+  const auto cache = kpm::grouped_options(options, "cache", {"save_cache", "load_cache_from"});
+  kpm::option_block(options, "LDOS");
+  kpm::option_block(options, "optics");
   const auto& sampling = sampling_options();
+  const auto* path_options = kpm::option_block(options, "Dispersion");
+  if (!path_options) path_options = kpm::option_block(sampling, "Dispersion");
+  const auto dispersion = kpm::inherited_options(options, path_options, {
+      "energy_window", "num_energy_points", "guess_midgap_energy", "band_edge_peak_threshold"});
   const auto sampling_option = [&](const std::string& key, const auto& fallback)
   {
     return sampling.find_option(key) ? sampling.get_option(key, fallback) : get_option(key, fallback);
@@ -878,12 +896,12 @@ Kpm::do_init()
           "or crystal_and_time_reversal.");
   }
 
-  const auto backend = get_option("backend", std::string("cpu"));
+  const auto backend = solver.get_option("backend", std::string("cpu"));
   if (backend != "cpu" && backend != "gpu")
     throw InitFailedException("KPM backend must be 'cpu' or 'gpu'.");
   _use_gpu = (backend == "gpu");
-  _gpu_overlap = get_option("gpu_overlap", true);
-  const auto devices = get_option("gpu_devices", std::string("1"));
+  _gpu_overlap = solver.get_option("gpu_overlap", true);
+  const auto devices = solver.get_option("gpu_devices", std::string("auto"));
   if (devices == "auto") _gpu_devices = 0;
   else
   {
@@ -894,7 +912,7 @@ Kpm::do_init()
       throw InitFailedException("KPM gpu_devices must be 'auto' or a positive integer.");
   }
 
-  const auto cpu_parallel = get_option("cpu_parallel", std::string("auto"));
+  const auto cpu_parallel = solver.get_option("cpu_parallel", std::string("auto"));
   if (cpu_parallel == "auto")
     _cpu_parallel = CpuParallel::automatic;
   else if (cpu_parallel == "probe")
@@ -904,25 +922,27 @@ Kpm::do_init()
   else
     throw InitFailedException("KPM cpu_parallel must be 'auto', 'probe' or 'block'.");
 
-  const auto sparse_format = get_option("gpu_sparse_format", std::string("csr"));
-  if (sparse_format != "csr" && sparse_format != "bsr")
-    throw InitFailedException("KPM gpu_sparse_format must be 'csr' or 'bsr'.");
-  _use_bsr = (sparse_format == "bsr");
-  if (_use_bsr && !_use_gpu)
-    throw InitFailedException("KPM gpu_sparse_format = bsr requires backend = gpu.");
+  const auto sparse_format = solver.get_option("gpu_sparse_format", std::string("auto"));
+  if (sparse_format != "auto" && sparse_format != "csr" && sparse_format != "bsr")
+    throw InitFailedException("KPM Solver.gpu_sparse_format must be 'auto', 'csr' or 'bsr'.");
+  if (sparse_format == "bsr" && !_use_gpu)
+    throw InitFailedException("KPM Solver.gpu_sparse_format = bsr requires backend = gpu.");
+  // Automatic packing is restricted to atom-aligned ETB blocks later, and the
+  // CUDA core rejects layouts with excessive padding. Other providers use CSR.
+  _use_bsr = _use_gpu && sparse_format != "csr";
 
-  const auto bounds = get_option("spectral_bounds", std::string("gershgorin"));
+  const auto bounds = solver.get_option("spectral_bounds", std::string("gershgorin"));
   if (bounds != "gershgorin" && bounds != "lanczos")
     throw InitFailedException("KPM spectral_bounds must be 'gershgorin' or 'lanczos'.");
   _lanczos_steps = 0;
   if (bounds == "lanczos")
   {
-    _lanczos_steps = get_option("lanczos_steps", 32);
+    _lanczos_steps = solver.get_option("lanczos_steps", 32);
     if (_lanczos_steps < 2)
       throw InitFailedException("KPM lanczos_steps must be at least two.");
   }
 
-  const auto probes = get_option("probe_mode", std::string("random"));
+  const auto probes = solver.get_option("probe_mode", std::string("random"));
   if (probes != "random" && probes != "colored")
     throw InitFailedException("KPM probe_mode must be 'random' or 'colored'.");
   _colored_probes = (probes == "colored");
@@ -937,11 +957,10 @@ Kpm::do_init()
   if (!_hamiltonian->is_initialized())
     _hamiltonian->init();
 
-  _num_moments = get_option("num_moments", _num_moments);
-  _num_probes = get_option("num_random_vectors", _num_probes);
-  _num_energies = get_option("num_energy_points", _num_energies);
-  _seed = get_option("seed", _seed);
-  const auto save_cache = get_option("save_cache", std::string("none"));
+  _num_moments = solver.get_option("num_moments", _num_moments);
+  _num_probes = solver.get_option("num_random_vectors", _num_probes);
+  _seed = solver.get_option("seed", _seed);
+  const auto save_cache = cache.get_option("save_cache", std::string("none"));
   if (save_cache == "none")
     _save_cache = CacheSaveMode::none;
   else if (save_cache == "overwrite")
@@ -950,9 +969,9 @@ Kpm::do_init()
     _save_cache = CacheSaveMode::append;
   else
     throw InitFailedException("KPM save_cache must be 'none', 'overwrite' or 'append'.");
-  _load_cache_from = get_option("load_cache_from", std::string());
-  if (_num_moments < 2 || _num_probes < 1 || _num_energies < 2)
-    throw InitFailedException("KPM requires at least two moments, one random vector and two energy points.");
+  _load_cache_from = cache.get_option("load_cache_from", std::string());
+  if (_num_moments < 2 || _num_probes < 1)
+    throw InitFailedException("KPM Solver requires at least two moments and one random vector.");
   if (_seed <= 0)
     throw InitFailedException("KPM seed must be a positive integer.");
 
@@ -961,25 +980,37 @@ Kpm::do_init()
   if (has_sampling_option("k_points_file"))
     throw InitFailedException("KPM builds its k-grid from the k-sampling options.");
 
-  _custom_energy_range = get_options().find_option("energy_window");
-  if (_custom_energy_range)
+  const auto read_grid = [](const ModelOptions& input, const std::string& scope)
   {
-    std::vector<double> window;
-    get_options().get_option("energy_window", window);
-    if (window.size() != 2 || !std::isfinite(window[0]) || !std::isfinite(window[1]) ||
-        window[0] >= window[1])
-      throw InitFailedException("KPM energy_window must contain two finite, increasing limits in eV.");
-    _energy_min = window[0];
-    _energy_max = window[1];
-  }
+    EnergyGridOptions grid;
+    grid.points = input.get_option("num_energy_points", grid.points);
+    if (grid.points < 2)
+      throw InitFailedException("KPM " + scope + ".num_energy_points must be at least two.");
+    grid.custom = input.find_option("energy_window");
+    if (grid.custom)
+    {
+      std::vector<double> window;
+      input.get_option("energy_window", window);
+      if (window.size() != 2 || !std::isfinite(window[0]) || !std::isfinite(window[1]) ||
+          window[0] >= window[1] || !std::isfinite(window[1] - window[0]))
+        throw InitFailedException("KPM " + scope + ".energy_window requires two finite increasing limits in eV.");
+      grid.lower = window[0];
+      grid.upper = window[1];
+    }
+    return grid;
+  };
+  // DOS/LDOS share bins; a path spectrum may request its own output grid.
+  // Legacy module-level limits still provide a common fallback to both.
+  _density_grid = read_grid(dos, "DOS");
+  _spectral_grid = read_grid(dispersion, "Dispersion");
 
-  _detect_band_gap = get_options().find_option("guess_midgap_energy");
+  _detect_band_gap = dispersion.find_option("guess_midgap_energy");
   if (_detect_band_gap)
   {
-    _guess_midgap_energy = get_option("guess_midgap_energy", 0.0);
+    _guess_midgap_energy = dispersion.get_option("guess_midgap_energy", 0.0);
     if (!std::isfinite(_guess_midgap_energy))
       throw InitFailedException("KPM guess_midgap_energy must be finite (eV).");
-    _band_edge_peak_threshold = get_option("band_edge_peak_threshold", 0.01);
+    _band_edge_peak_threshold = dispersion.get_option("band_edge_peak_threshold", 0.01);
     if (!std::isfinite(_band_edge_peak_threshold) ||
         _band_edge_peak_threshold < 0.0 || _band_edge_peak_threshold >= 1.0)
       throw InitFailedException("KPM band_edge_peak_threshold must be in [0, 1).");
@@ -990,21 +1021,26 @@ Kpm::do_init()
     throw InitFailedException("KPM spectral_function requires a Dispersion block with a k-path.");
 
   // Accept the previous keyword as an opt-in for existing input files.
-  _use_tetrahedra = (_plot_dos || _plot_ldos) &&
-      sampling_option("tetrahedron", has_sampling_option("tetrahedron_window"));
+  const auto* density_options = kpm::option_block(options, "DOS");
+  const bool tetrahedron_default = has_sampling_option("tetrahedron_window") ||
+      dos.find_option("tetrahedron_window");
+  const bool tetrahedron = density_options && density_options->find_option("tetrahedron") ?
+      density_options->get_option("tetrahedron", false) :
+      sampling_option("tetrahedron", tetrahedron_default);
+  _use_tetrahedra = (_plot_dos || _plot_ldos) && tetrahedron;
   if (_use_tetrahedra)
   {
 
-    _custom_tetrahedron_gap = get_options().find_option("tetrahedron_gap_energy");
+    _custom_tetrahedron_gap = dos.find_option("tetrahedron_gap_energy");
     if (_custom_tetrahedron_gap)
     {
-      _tetrahedron_gap_energy = get_option("tetrahedron_gap_energy", 0.0);
+      _tetrahedron_gap_energy = dos.get_option("tetrahedron_gap_energy", 0.0);
       if (!std::isfinite(_tetrahedron_gap_energy))
         throw InitFailedException("KPM tetrahedron_gap_energy must be finite.");
     }
-    if (get_options().find_option("tetrahedron_quantiles"))
+    if (dos.find_option("tetrahedron_quantiles"))
     {
-      _tetrahedron_quantiles = get_option("tetrahedron_quantiles", 0);
+      _tetrahedron_quantiles = dos.get_option("tetrahedron_quantiles", 0);
       if (_tetrahedron_quantiles < 2)
         throw InitFailedException("KPM tetrahedron_quantiles must be at least two.");
     }
@@ -2530,7 +2566,7 @@ Kpm::do_solve()
     return;
   }
 
-  if (_plot_ldos && !_plot_dos && !_plot_spectral_function && !_use_tetrahedra && _custom_energy_range &&
+  if (_plot_ldos && !_plot_dos && !_plot_spectral_function && !_use_tetrahedra && _density_grid.custom &&
       _save_cache == CacheSaveMode::none && _load_cache_from.empty())
   {
     MomentCache unused;
@@ -2573,7 +2609,7 @@ Kpm::do_solve()
   constexpr unsigned dos_output = 1u, spectral_output = 2u, ldos_output = 4u;
   // Jackson LDOS only needs a total trace to obtain automatic energy bounds
   // when DOS is absent. Tetrahedra also need the total spectrum at their vertices.
-  const bool ldos_reference = _plot_ldos && (_use_tetrahedra || (!_custom_energy_range && !_plot_dos));
+  const bool ldos_reference = _plot_ldos && (_use_tetrahedra || (!_density_grid.custom && !_plot_dos));
   std::map<kpm::MomentKey, std::size_t> job_indices;
   std::vector<MomentJob> jobs;
   const auto add_job = [&](const libMesh::Point& point, const libMesh::Point& scaled,
@@ -2907,7 +2943,7 @@ Kpm::do_solve()
       if (!(pending & bit)) continue;
       // Preserve DOS-derived automatic energy bins without adding LDOS points
       // to the DOS quadrature. Explicit energy_window needs no such dependency.
-      if (bit == ldos_output && (pending & dos_output) && !_custom_energy_range) continue;
+      if (bit == ldos_output && (pending & dos_output) && !_density_grid.custom) continue;
       const auto remaining = bit == ldos_output && !ldos_reference ? ldos_grid.size() : missing(bit);
       if (selected == 0 || remaining < best) { selected = bit; best = remaining; }
     }
@@ -3016,7 +3052,7 @@ Kpm::do_solve()
             (spectral_first ? path[i].cartesian : ldos_grid[i].cartesian);
         samples.emplace(point, &jobs[ids[i]].sample);
       }
-      energies = ldos_first && !dos_energies.empty() ? dos_energies : energy_grid(samples);
+      energies = ldos_first && !dos_energies.empty() ? dos_energies : energy_grid(samples, spectral_first);
       if (dos_first)
       {
         dos_energies = energies;
@@ -3069,11 +3105,12 @@ Kpm::do_solve()
 }
 
 std::vector<double>
-Kpm::energy_grid(const MomentCache& samples) const
+Kpm::energy_grid(const MomentCache& samples, bool spectral) const
 {
-  double lower = _energy_min;
-  double upper = _energy_max;
-  if (!_custom_energy_range)
+  const auto& grid = spectral ? _spectral_grid : _density_grid;
+  double lower = grid.lower;
+  double upper = grid.upper;
+  if (!grid.custom)
   {
     lower = std::numeric_limits<double>::infinity();
     upper = -lower;
@@ -3085,10 +3122,10 @@ Kpm::energy_grid(const MomentCache& samples) const
     }
   }
 
-  std::vector<double> energies(_num_energies);
-  for (int i = 0; i < _num_energies; ++i)
+  std::vector<double> energies(grid.points);
+  for (int i = 0; i < grid.points; ++i)
   {
-    const double fraction = double(i) / (_num_energies - 1);
+    const double fraction = double(i) / (grid.points - 1);
     energies[i] = (1.0 - fraction) * lower + fraction * upper;
     if (!std::isfinite(energies[i]) || (i > 0 &&
         (!(energies[i] > energies[i - 1]) || !std::isfinite(energies[i] - energies[i - 1]))))
@@ -3102,9 +3139,10 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
     const MomentCache& samples, const std::vector<double>& energies)
 {
   kpm::PhaseTimer reconstruction(kpm::Reconstruction);
+  const int num_energies = static_cast<int>(energies.size());
   const int workers = worker_count(points.size());
   using EnergyVector = std::vector<double>;
-  std::vector<double> idos_sum(_num_energies);
+  std::vector<double> idos_sum(num_energies);
   const auto* reference = points.empty() ? nullptr : samples.at(points.front().cartesian);
   const bool common_scale = reference && std::all_of(points.begin(), points.end(), [&](const KPoint& k)
   {
@@ -3114,21 +3152,21 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
   });
   if (common_scale)
   {
-    std::vector<double> combined(_num_moments), unused(_num_energies);
+    std::vector<double> combined(_num_moments), unused(num_energies);
     for (const auto& k : points)
     {
       const auto& moments = samples.at(k.cartesian)->moments;
       for (int m = 0; m < _num_moments; ++m) combined[m] += k.weight * moments[m];
     }
     const int status = kpm_reconstruct_jackson(_num_moments, combined.data(),
-        reference->center, reference->half_width, _num_energies, energies.data(),
+        reference->center, reference->half_width, num_energies, energies.data(),
         unused.data(), idos_sum.data(), 2);
     if (status) throw SolveFailedException(kpm_error(status));
     kpm_profile_count(kpm::CommonDosReconstructions, 1);
   }
   else
   {
-    std::vector<EnergyVector> idos_partials(workers, EnergyVector(_num_energies));
+    std::vector<EnergyVector> idos_partials(workers, EnergyVector(num_energies));
     auto dos_work = idos_partials;
     auto idos_work = idos_partials;
     parallel_jobs(points.size(), workers, [&](std::size_t index, int worker)
@@ -3137,12 +3175,12 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
       const auto& sample = *samples.at(k.cartesian);
       auto& idos = idos_work[worker];
       const int status = kpm_reconstruct_jackson(_num_moments, sample.moments.data(),
-          sample.center, sample.half_width, _num_energies, energies.data(), dos_work[worker].data(), idos.data(), 2);
+          sample.center, sample.half_width, num_energies, energies.data(), dos_work[worker].data(), idos.data(), 2);
       if (status) throw SolveFailedException(kpm_error(status));
-      for (int i = 0; i < _num_energies; ++i) idos_partials[worker][i] += k.weight * idos[i];
+      for (int i = 0; i < num_energies; ++i) idos_partials[worker][i] += k.weight * idos[i];
     });
     for (int worker = 0; worker < workers; ++worker)
-      for (int i = 0; i < _num_energies; ++i) idos_sum[i] += idos_partials[worker][i];
+      for (int i = 0; i < num_energies; ++i) idos_sum[i] += idos_partials[worker][i];
   }
 
   if (_use_tetrahedra)
@@ -3179,6 +3217,7 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
     const std::vector<double>& energies)
 {
   kpm::PhaseTimer reconstruction(kpm::Reconstruction);
+  const int num_energies = static_cast<int>(energies.size());
   const auto filename = get_output_directory() + "/kpm_A(k,E).dat";
   std::ofstream output(filename);
   if (!output)
@@ -3201,7 +3240,7 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
 
   // Reconstruct bounded batches in parallel and write them in path order.
   const int workers = worker_count(path.size());
-  std::vector<std::vector<double>> dos(workers, std::vector<double>(_num_energies));
+  std::vector<std::vector<double>> dos(workers, std::vector<double>(num_energies));
   auto idos = dos;
   for (std::size_t first = 0; first < path.size(); )
   {
@@ -3210,7 +3249,7 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
     {
       const auto& sample = *samples.at(path[first + i].cartesian);
       const int status = kpm_reconstruct_jackson(_num_moments, sample.moments.data(),
-          sample.center, sample.half_width, _num_energies, energies.data(), dos[i].data(), idos[worker].data(), 1);
+          sample.center, sample.half_width, num_energies, energies.data(), dos[i].data(), idos[worker].data(), 1);
       if (status != 0)
         throw SolveFailedException(kpm_error(status));
     });
@@ -3258,7 +3297,7 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
           begin = end + 1;
         }
       }
-      for (int j = 0; j < _num_energies; ++j)
+      for (int j = 0; j < num_energies; ++j)
         output << point.distance << ' ' << energies[j] << ' ' << dos[i][j] << ' '
                << point.cartesian(0) << ' ' << point.cartesian(1) << ' ' << point.cartesian(2) << '\n';
       output << '\n';
@@ -3670,7 +3709,13 @@ Kpm::select_ldos_atoms()
             "'; valid matches, if any, were retained.");
       };
       std::vector<std::string> entries{"all"};
-      if (get_options().find_option("ldos_atom_list"))
+      const auto* local = kpm::option_block(get_options(), "LDOS");
+      if (local && local->find_option("atom_list"))
+      {
+        entries.clear();
+        local->get_option("atom_list", entries);
+      }
+      else if (get_options().find_option("ldos_atom_list"))
       {
         entries.clear();
         get_options().get_option("ldos_atom_list", entries);

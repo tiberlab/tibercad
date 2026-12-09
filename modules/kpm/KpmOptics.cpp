@@ -5,6 +5,7 @@
 #include "KpmFermi.h"
 #include "KpmLogging.h"
 #include "KpmTiming.h"
+#include "KpmOptions.h"
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/base/InitFailedException.h"
 #include "tibercad/base/SolveFailedException.h"
@@ -286,7 +287,12 @@ void Kpm::init_optics()
   if(!get_options().has_submodel("optics"))throw InitFailedException("KPM optical outputs require an optics block.");
   if(_hamiltonian->get_type()!="empirical_tb" || !_hamiltonian->get_atomistic_structure())
     throw InitFailedException("KPM optics currently requires an empirical_tb Hamiltonian and Atomistic structure.");
-  const auto& input=get_options().submodels_begin("optics")->second;
+  const auto& input=*kpm::option_block(get_options(), "optics");
+  const auto solver=kpm::grouped_options(input, "Solver", {
+      "num_moments", "num_random_vectors", "seed", "block_size", "workspace_mb",
+      "fermi_num_random_vectors", "fermi_max_lanczos_steps", "fermi_tolerance",
+      "fermi_density_tolerance"});
+  const auto cache=kpm::grouped_options(input, "cache", {"save_cache", "load_cache_from"});
   const auto read_window=[&](const std::string& name,std::array<double,2>& target){
     std::vector<double> v;input.get_option(name,v);
     if(v.size()!=2 || !std::isfinite(v[0]) || !std::isfinite(v[1]) || v[0]>=v[1])
@@ -312,16 +318,16 @@ void Kpm::init_optics()
     _optics.isotropic=false;
     for(int a=0;a<3;++a)_optics.polarization[a]=v[a]/std::sqrt(norm);
   }
-  _optics.moments=input.get_option("num_moments",_optics.moments);
-  _optics.probes=input.get_option("num_random_vectors",_optics.probes);
-  _optics.seed=input.get_option("seed",_seed);
+  _optics.moments=solver.get_option("num_moments",_optics.moments);
+  _optics.probes=solver.get_option("num_random_vectors",_optics.probes);
+  _optics.seed=solver.get_option("seed",_seed);
   _optics.photon_points=input.get_option("num_photon_energy_points",_optics.photon_points);
-  _optics.block_size=input.get_option("block_size",_optics.block_size);
-  _optics.workspace_mb=input.get_option("workspace_mb",_optics.workspace_mb);
+  _optics.block_size=solver.get_option("block_size",_optics.block_size);
+  _optics.workspace_mb=solver.get_option("workspace_mb",_optics.workspace_mb);
   _optics.temperature=input.get_option("temperature",_optics.temperature);
   _optics.refractive_index=input.get_option("refractive_index",1.0);
-  _optics.save_cache=input.get_option("save_cache",std::string("none"));
-  _optics.load_cache_from=input.get_option("load_cache_from",std::string());
+  _optics.save_cache=cache.get_option("save_cache",std::string("none"));
+  _optics.load_cache_from=cache.get_option("load_cache_from",std::string());
   if(_optics.moments<2 || _optics.moments>46340 || _optics.probes<1 || _optics.seed<=0 ||
       _optics.photon_points<2 || _optics.block_size<1 || !std::isfinite(_optics.workspace_mb) || _optics.workspace_mb<=0 ||
       !std::isfinite(_optics.temperature) || _optics.temperature<0 ||
@@ -346,11 +352,11 @@ void Kpm::init_optics()
   _optics.ground_state=!eq && !ec;
   if(eq && !_optics.auto_fermi)_optics.mu_v=_optics.mu_c=input.get_option("fermi_energy",0.0);
   _optics.ionized_doping=input.get_option("ionized_doping",0.0);
-  _optics.fermi_probes_explicit=input.find_option("fermi_num_random_vectors");
-  _optics.fermi_probes=input.get_option("fermi_num_random_vectors",_optics.probes);
-  _optics.fermi_max_steps=input.get_option("fermi_max_lanczos_steps",512);
-  _optics.fermi_tolerance=input.get_option("fermi_tolerance",1e-6);
-  _optics.density_tolerance=input.get_option("fermi_density_tolerance",1e-3);
+  _optics.fermi_probes_explicit=solver.find_option("fermi_num_random_vectors");
+  _optics.fermi_probes=solver.get_option("fermi_num_random_vectors",_optics.probes);
+  _optics.fermi_max_steps=solver.get_option("fermi_max_lanczos_steps",512);
+  _optics.fermi_tolerance=solver.get_option("fermi_tolerance",1e-6);
+  _optics.density_tolerance=solver.get_option("fermi_density_tolerance",1e-3);
   if(!std::isfinite(_optics.ionized_doping) || _optics.fermi_probes<1 ||
       _optics.fermi_max_steps<16 || _optics.fermi_max_steps>4096 ||
       !std::isfinite(_optics.fermi_tolerance) || _optics.fermi_tolerance<=0 ||
