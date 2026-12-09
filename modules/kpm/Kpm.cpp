@@ -1959,6 +1959,12 @@ Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
   const bool root = comm.rank() == 0;
   int dimension;
   {
+    // Hide only these repetitive provider info messages during KPM assembly.
+    // The RAII scope restores logging even if reinit/assembly/export throws.
+    Messages::ScopedInfoFilter provider_log([](const std::string& message)
+    {
+      return message == "Assign Virtual Species" || message == "Printing upg file";
+    });
     QuietOutput quiet;
     if (options == nullptr)
     {

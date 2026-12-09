@@ -82,6 +82,25 @@ class Messages
     static void error(const std::string& msg);
 
 
+    //! Temporarily suppress selected info messages on the calling thread.
+    /*! Nested scopes compose; warning/error output is never filtered. */
+    class ScopedInfoFilter
+    {
+      public:
+        using Predicate = bool (*)(const std::string&);
+        explicit ScopedInfoFilter(Predicate suppress) noexcept;
+        ~ScopedInfoFilter() noexcept;
+        ScopedInfoFilter(const ScopedInfoFilter&) = delete;
+        ScopedInfoFilter& operator=(const ScopedInfoFilter&) = delete;
+
+      private:
+        friend class Messages;
+        Predicate _suppress;
+        const ScopedInfoFilter* _previous;
+        static thread_local const ScopedInfoFilter* _current;
+    };
+
+
     //! Print an info
     static void info(const std::string& msg, bool newline = true);
 

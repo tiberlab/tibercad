@@ -895,8 +895,10 @@ Displayed k coordinates are fractional reciprocal-lattice components,
 in cell-vector order for an Atomistic structure, with zeros in nonperiodic
 directions. The provider prints its setup information during initialization.
 Its raw stdout during repeated Hamiltonian assembly is suppressed in
-noninteractive runs; messages emitted by other modules through TiberCAD's
-logger retain their normal behavior.
+noninteractive runs. While KPM calls its provider, a scoped info filter
+suppresses only the exact messages ``Assign Virtual Species`` and
+``Printing upg file``. It restores normal logging on exit, including
+exceptions; warnings/errors and standalone ETB logging are unaffected.
 
 The DOS file ``kpm_dos.dat`` contains the energy bin midpoint in eV
 and the bin-averaged DOS in states/eV. With ``tetrahedron = true``,
@@ -1032,14 +1034,44 @@ can report one CPU under thread pinning even when the team spans many CPUs;
 it must not be interpreted as the entire job's allocation. A team with
 more threads than CPUs in its combined affinity produces a warning.
 
-For SLURM, allocate one task with ``--cpus-per-task=N``, export
-``OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK``, and pass the same CPU count to
-``srun --cpu-bind=verbose,cores``. ``OMP_DISPLAY_AFFINITY=TRUE`` can also
-show per-thread binding on supporting OpenMP runtimes. If diagnosing
-inherited binding, temporarily use ``OMP_PROC_BIND=FALSE`` and unset
-``OMP_PLACES`` and ``GOMP_CPU_AFFINITY``. With Open MPI, use
-``mpiexec --report-bindings`` to inspect MPI rank binding. Disabling MPI
-binding does not enlarge SLURM's CPU allocation or cgroup limits.
+For SLURM, the native TiberCAD executable prepares threading defaults
+before ``MPI_Init``. If ``OMP_NUM_THREADS`` is unset/empty and the job has a
+valid ``SLURM_CPUS_PER_TASK``, it uses that per-task count. Otherwise explicit
+OpenMP settings are retained; outside SLURM the existing defaults apply.
+For a single MPI rank using multiple threads, unset Intel MPI/Open MPI
+pinning policies default to unbound. Unset OpenMP binding defaults to false
+only when no explicit places/affinity settings are present. No CPU affinity
+mask is enlarged, and SLURM's allocation/cgroup restrictions remain in force.
+Multi-rank MPI binding remains under user/site control.
+
+For example, a CPU submit file can use the native binary directly ::
+
+  #!/bin/bash
+  #SBATCH --partition=idra
+  #SBATCH --nodes=1
+  #SBATCH --ntasks=1
+  #SBATCH --cpus-per-task=20
+  #SBATCH --output=../log/out.%j
+  #SBATCH --error=../log/err.%j
+
+  export TIBERCADROOT=/home/alphan/TiberCAD/tibercad
+  srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=cores \
+    "$TIBERCADROOT/x86_64-linux/bin/tibercad" GaAs.tib
+
+Adapt the partition, root and architecture to the installation. Keep
+``backend = cpu`` in the KPM block. This path avoids the extra ``mpiexec``
+started by ``bin/tibercad``; that launcher retains its existing defaults.
+Direct MPI launch requires the site's matching SLURM PMI/PMIx integration.
+The per-task CPU count and binding flags belong to SLURM, rather than a KPM
+input option. ``OMP_DISPLAY_AFFINITY=TRUE`` can show per-thread binding on
+supporting runtimes; ``srun --cpu-bind=verbose,cores`` shows the task mask.
+
+A libMesh build without its own threading backend receives one scheduler
+thread; the module OpenMP thread limit is restored after libMesh startup.
+This avoids the misleading libMesh threading warning while allowing KPM
+OpenMP kernels to use the allocated CPUs. Updating this startup behavior
+requires a normal top-level build of the core and executable; rebuilding
+only ``modules/kpm`` does not update it.
 
 The Chebyshev product identities and stochastic trace follow
 [KPMWeisse]_. The block sparse multiplication follows the data reuse

@@ -113,9 +113,9 @@ namespace
 int main (int argc, char** argv)
 {
 
-  /*
-   * As first thing, we start MPI
-   */
+  // MPI pinning defaults must be chosen before MPI_Init, not inside a
+  // simulation module after the process has already been pinned to a core.
+  TiberCad::prepare_parallel_environment();
   MPI_Init(&argc, &argv);
 
   int my_rank;

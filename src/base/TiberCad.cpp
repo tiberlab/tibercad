@@ -36,6 +36,13 @@
 #include "petscsys.h"
 #include "petscerror.h"
 
+#include <cerrno>
+#include <cctype>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+
 //#ifdef _WIN32
  #include "omp.h"
 //#endif
@@ -177,6 +184,76 @@ TiberCad::git_hash(void)
 
 
 void
+TiberCad::prepare_parallel_environment(void)
+{
+#ifndef _WIN32
+  const auto configured = [](const char* name)
+  {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0';
+  };
+  if (!configured("SLURM_JOB_ID") && !configured("SLURM_JOBID"))
+    return;
+
+  const auto positive_integer = [](const char* value, bool thread_list = false)
+  {
+    if (value == nullptr || *value == '\0') return 0;
+    char* end = nullptr;
+    errno = 0;
+    const long count = std::strtol(value, &end, 10);
+    while (std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (errno != 0 || end == value || count < 1 || count > INT_MAX ||
+        (*end != '\0' && !(thread_list && *end == ','))) return 0;
+    return static_cast<int>(count);
+  };
+  const int allocated = positive_integer(std::getenv("SLURM_CPUS_PER_TASK"));
+  if (allocated == 0)
+    return; // No per-task allocation to infer safely; retain normal defaults.
+
+  const auto set_default = [&](const char* name, const char* value)
+  {
+    if (!configured(name) && ::setenv(name, value, 1) != 0)
+    {
+      std::cerr << "TiberCAD: cannot set " << name << ": " << std::strerror(errno) << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  };
+  const bool automatic = !configured("OMP_NUM_THREADS");
+  const auto count = std::to_string(allocated);
+  if (automatic) set_default("OMP_NUM_THREADS", count.c_str());
+  const int threads = positive_integer(std::getenv("OMP_NUM_THREADS"), true);
+
+  // A rank started by mpiexec may have a different world size from the SLURM
+  // step. Do not change MPI binding policy for a user-specified multi-rank run.
+  const char* ranks = nullptr;
+  for (const char* name : {"OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "SLURM_STEP_NUM_TASKS", "SLURM_NTASKS"})
+    if (configured(name)) { ranks = std::getenv(name); break; }
+  const int rank_count = ranks != nullptr ? positive_integer(ranks) : 1;
+  if (threads > 1 && rank_count == 1)
+  {
+    // These are fallback policies only. An explicit affinity/pinning setting
+    // remains authoritative, including settings inherited from a site module.
+    set_default("I_MPI_PIN", "0");
+    set_default("OMPI_MCA_hwloc_base_binding_policy", "none");
+    set_default("PRTE_MCA_hwloc_default_binding_policy", "none");
+    if (!configured("OMP_PLACES") && !configured("GOMP_CPU_AFFINITY") && !configured("KMP_AFFINITY"))
+      set_default("OMP_PROC_BIND", "FALSE");
+  }
+#ifdef _OPENMP
+  // Some OpenMP runtimes read OMP_NUM_THREADS before main. Update the ICV as
+  // well as the environment when we inferred it, preserving explicit lists.
+  if (automatic) omp_set_num_threads(allocated);
+  if (!configured("OMP_DYNAMIC"))
+  {
+    set_default("OMP_DYNAMIC", "FALSE");
+    omp_set_dynamic(0);
+  }
+#endif
+#endif
+}
+
+
+void
 TiberCad::init(const std::string& inputfile)
 {
   if (_is_initialized)
@@ -187,7 +264,7 @@ TiberCad::init(const std::string& inputfile)
   if (root != NULL)
     _tiberroot = std::string(root);
 
-  Messages::debug("Using TIBERCADROOT=" + std::string(root));
+  Messages::debug("Using TIBERCADROOT=" + _tiberroot);
 
   if (_tiberroot.size() != 0)
   {
@@ -216,12 +293,16 @@ TiberCad::init(const std::string& inputfile)
   __empty_argv[0] = __executable;
   __empty_argv[1] = __option;
 
-  // Note: it is the responsability of the user to define OMP_NUM_THREADS correctly
-  // in case of MPI parallel runs
-  int omp_procs = omp_get_max_threads();
-
-  // prepare libMesh
-  _libmeshinit = new libMesh::LibMeshInit(__empty_argc, __empty_argv, _mpi_comm.get(), omp_procs);
+  // libMesh's task scheduler and explicit module OpenMP regions are separate.
+  // A serial libMesh build must not force module OpenMP kernels to one thread.
+  const int omp_procs = omp_get_max_threads();
+#if defined(LIBMESH_USING_THREADS) && LIBMESH_USING_THREADS
+  const int libmesh_threads = omp_procs;
+#else
+  const int libmesh_threads = 1;
+#endif
+  _libmeshinit = new libMesh::LibMeshInit(__empty_argc, __empty_argv, _mpi_comm.get(), libmesh_threads);
+  omp_set_num_threads(omp_procs);
 
   // do not pass all arguments to slepc
   __empty_argc = 1;
