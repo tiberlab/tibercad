@@ -1,13 +1,15 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
 ! Two-energy current matrix-element density, Weisse et al., RMP 78, Eq.155.
 function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
-    tile, gpu, hole_orders, hole, electron_orders, electron, history, moments, error, error_size) result(status) bind(C)
+    tile, gpu, hole_orders, hole, electron_orders, electron, history, moments, error, error_size, workspace_mb, operator_tag) &
+    result(status) bind(C)
   use, intrinsic :: iso_c_binding
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
   integer(c_int) :: status
   integer(c_int), value :: n, orders, probes, tile, gpu, hole_orders, electron_orders, error_size
-  integer(c_int64_t), value :: seed
+  real(c_double), value :: workspace_mb
+  integer(c_int64_t), value :: seed, operator_tag
   integer(c_int), intent(in) :: hr(*), hc(*), pr(*), pc(*)
   complex(c_double_complex), intent(in) :: hv(*), pv(*)
   real(c_double), intent(in) :: hole(*), electron(*)
@@ -26,11 +28,13 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
 #ifdef KPM_WITH_CUDA
   interface
     function kpm_optical_cuda(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, tile, &
-        hole_orders, hole, electron_orders, electron, history, moments, error, error_size) result(status) bind(C)
+        hole_orders, hole, electron_orders, electron, history, moments, error, error_size, workspace_mb, operator_tag) &
+        result(status) bind(C)
       import
       integer(c_int) :: status
       integer(c_int), value :: n, orders, probes, tile, hole_orders, electron_orders, error_size
-      integer(c_int64_t), value :: seed
+      real(c_double), value :: workspace_mb
+      integer(c_int64_t), value :: seed, operator_tag
       integer(c_int), intent(in) :: hr(*), hc(*), pr(*), pc(*)
       complex(c_double_complex), intent(in) :: hv(*), pv(*)
       real(c_double), intent(in) :: hole(*), electron(*)
@@ -49,7 +53,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
   if (gpu /= 0) then
 #ifdef KPM_WITH_CUDA
     status = kpm_optical_cuda(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, tile, &
-        hole_orders, hole, electron_orders, electron, history, moments, error, error_size)
+        hole_orders, hole, electron_orders, electron, history, moments, error, error_size, workspace_mb, operator_tag)
     if (status /= 0) return
 #else
     status = 4

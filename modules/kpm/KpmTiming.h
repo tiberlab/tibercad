@@ -5,22 +5,27 @@
 #include <vector>
 
 // These indices also appear in KpmTiming.fh. All values are accumulated on
-// the solver root outside OpenMP worker regions; clocks are monotonic wall time.
+// compute/provider threads with serialized updates; clocks are monotonic wall time.
 namespace kpm {
 enum Phase {
   Assembly, Prepare, Bounds, CpuExpansion, GpuWall, GpuSetup, GpuSeeds,
   GpuUpload, GpuKernels, GpuDownload, GpuRelease,
   OpticalWall, OpticalCpu, CarrierWall, CarrierCpu, Reconstruction, CacheIo,
-  GpuInit, PhaseCount
+  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, PhaseCount
 };
 enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension,
-  MaxDimension, MinProbes, MaxProbes, MinOrders, MaxOrders, MinNnz, MaxNnz, CounterCount };
+  MaxDimension, MinProbes, MaxProbes, MinOrders, MaxOrders, MinNnz, MaxNnz,
+  OperatorReuses, GpuOperatorReuses, ProviderReinits, ProviderKUpdates, ProviderHReuses,
+  CsrCalls, BsrCalls, BsrFallbacks, BsrStoredEntries, BsrLogicalEntries, BsrTiledBatches, CsrCooperativeBatches, CsrSortedBatches, CpuBoundsCalls, GpuBoundsCalls, GpuBoundsFallbacks,
+  PipelineJobs, MultiGpuCalls, MultiGpuFallbacks, OpticalCachedOrders, OpticalHistoryCalls, CommonDosReconstructions, MaxGpuDevices, OpticalOverlapTiles, CarrierHistoryCalls, CarrierCachedSteps, OpticalHReuses, MpiCalls, MpiWorkers, MpiBoundRetries, CounterCount };
 }
 extern "C" {
 double kpm_wall_seconds();
 void kpm_profile_add(int phase, double seconds);
 double kpm_profile_value(int phase);
 void kpm_profile_count(int counter, long long value);
+void kpm_profile_max(int counter, long long value);
+void kpm_profile_multi_fallback(const char* reason);
 void kpm_profile_scalar(int dimension, int nonzeros, int probes, int orders);
 void kpm_profile_reset();
 void kpm_profile_finish();

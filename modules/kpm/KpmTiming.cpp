@@ -4,31 +4,75 @@
 #include <array>
 #include <chrono>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <utility>
 #ifdef KPM_WITH_CUDA
 extern "C" void kpm_cuda_release_workspace();
+extern "C" int kpm_cuda_set_worker_device(int);
+extern "C" int kpm_cuda_device_identity(char*,int);
 extern "C" void kpm_optical_cuda_release_workspace();
 #endif
 namespace {
-thread_local std::array<double,kpm::PhaseCount> times{};
-thread_local std::array<long long,kpm::CounterCount> counts{};
-thread_local bool active=false;
+// Provider assembly and compute-only GPU workers can overlap.
+std::mutex profile_mutex;
+std::array<double,kpm::PhaseCount> times{};
+std::array<long long,kpm::CounterCount> counts{};
+bool active=false;
+std::string multi_gpu_reason;
+}
+extern "C" int kpm_reconstruct_jackson(int,const double*,double,double,int,const double*,double*,double*,int);
+// Preserve the existing public numeric-core entry point.
+extern "C" int kpm_reconstruct_dos(int orders,const double* moments,double center,double width,
+    int count,const double* energies,double* dos,double* idos) {
+  return kpm_reconstruct_jackson(orders,moments,center,width,count,energies,dos,idos,3);
 }
 extern "C" double kpm_wall_seconds() {
   using Clock=std::chrono::steady_clock;
   return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
 }
 extern "C" void kpm_profile_add(int phase,double seconds) {
+  std::lock_guard<std::mutex> lock(profile_mutex);
   if(active && phase>=0 && phase<kpm::PhaseCount)times[phase]+=std::max(0.0,seconds);
 }
 extern "C" double kpm_profile_value(int phase) {
+  std::lock_guard<std::mutex> lock(profile_mutex);
   return phase>=0 && phase<kpm::PhaseCount?times[phase]:0;
 }
 extern "C" void kpm_profile_count(int counter,long long value) {
+  std::lock_guard<std::mutex> lock(profile_mutex);
   if(active && counter>=0 && counter<kpm::CounterCount)counts[counter]+=value;
 }
+extern "C" void kpm_profile_max(int counter,long long value) {
+  std::lock_guard<std::mutex> lock(profile_mutex);
+  if(active && counter>=0 && counter<kpm::CounterCount)counts[counter]=std::max(counts[counter],value);
+}
+extern "C" void kpm_profile_multi_fallback(const char* reason) {
+  std::lock_guard<std::mutex> lock(profile_mutex);
+  if(active){++counts[kpm::MultiGpuFallbacks];multi_gpu_reason=reason?reason:"device worker failed";}
+}
+extern "C" int kpm_set_worker_device(int device) {
+#ifdef KPM_WITH_CUDA
+  return kpm_cuda_set_worker_device(device);
+#else
+  (void)device;return 4;
+#endif
+}
+extern "C" int kpm_device_identity(char* identity,int size) {
+#ifdef KPM_WITH_CUDA
+  return kpm_cuda_device_identity(identity,size);
+#else
+  (void)identity;(void)size;return 4;
+#endif
+}
+extern "C" void kpm_profile_bounds(int backend) {
+  kpm_profile_count(backend<0?kpm::GpuBoundsFallbacks:kpm::CpuBoundsCalls,1);
+}
+extern "C" void kpm_profile_operator_reuse() {
+  kpm_profile_count(kpm::OperatorReuses,1);
+}
 extern "C" void kpm_profile_scalar(int dimension,int nonzeros,int probes,int orders) {
+  std::lock_guard<std::mutex> lock(profile_mutex);
   if(!active)return;
   if(counts[kpm::ScalarCalls]++==0) {
     counts[kpm::MinDimension]=counts[kpm::MaxDimension]=dimension;
@@ -55,9 +99,12 @@ extern "C" void kpm_profile_finish() {
 #endif
 }
 extern "C" void kpm_profile_reset() {
-  kpm_profile_finish();times.fill(0);counts.fill(0);active=true;
+  kpm_profile_finish();
+  std::lock_guard<std::mutex> lock(profile_mutex);
+  times.fill(0);counts.fill(0);multi_gpu_reason.clear();active=true;
 }
 std::vector<std::string> kpm::timing_report() {
+  std::lock_guard<std::mutex> lock(profile_mutex);
   std::vector<std::string> result;
   const auto line=[&](const char* title,const std::vector<std::pair<const char*,double>>& entries) {
     std::ostringstream s;s<<title<<std::fixed<<std::setprecision(6);
@@ -74,20 +121,65 @@ std::vector<std::string> kpm::timing_report() {
   if(times[Assembly] || times[Prepare] || times[Bounds] || times[CpuExpansion])
     line("KPM host times (s): ",{{"assembly/export",times[Assembly]},{"preparation",times[Prepare]},
         {"bounds",times[Bounds]},{"CPU recurrence",times[CpuExpansion]}});
+  if(counts[ProviderReinits] || counts[ProviderKUpdates]) {
+    std::ostringstream s;s<<"KPM provider: full initialization="<<counts[ProviderReinits]
+      <<", structure-reusing k updates="<<counts[ProviderKUpdates]
+      <<", resident H reused="<<counts[ProviderHReuses];result.push_back(s.str());
+  }
+  if(counts[OperatorReuses]) {
+    std::ostringstream s;s<<"KPM prepared operator: CPU preparation/bounds reused="<<counts[OperatorReuses]
+      <<", GPU matrix uploads reused="<<counts[GpuOperatorReuses];result.push_back(s.str());
+  }
+  if(counts[CpuBoundsCalls] || counts[GpuBoundsCalls] || counts[GpuBoundsFallbacks]) {
+    std::ostringstream s;s<<"KPM bounds paths: CPU="<<counts[CpuBoundsCalls]<<", GPU="<<counts[GpuBoundsCalls]
+      <<", GPU resource/numerical fallbacks="<<counts[GpuBoundsFallbacks];result.push_back(s.str());
+  }
+  if(counts[PipelineJobs])
+    line("KPM pipeline (s, included in moments/assembly): ",{{"prefetched assembly",times[PipelineAssembly]},
+      {"compute/assembly overlap",times[PipelineOverlap]},{"jobs",double(counts[PipelineJobs])}});
+  if(counts[CommonDosReconstructions])result.push_back("KPM DOS reconstructed once from weighted moments (identical energy scale).");
   if(times[OpticalWall] || times[CarrierWall])
     line("KPM optics times (s): ",{{"optical moments",times[OpticalWall]},{"optical CPU",times[OpticalCpu]},
         {"carrier Lanczos",times[CarrierWall]},{"carrier CPU",times[CarrierCpu]},
         {"reconstruction",times[Reconstruction]}});
   if(times[GpuWall] || times[GpuInit]) {
-    line("KPM CUDA wall times (s): ",{{"init/check",times[GpuInit]},{"expansions",times[GpuWall]},{"setup",times[GpuSetup]},
-      {"probe seeds",times[GpuSeeds]},{"submit/wait/post",std::max(0.0,times[GpuWall]-times[GpuSetup]-times[GpuSeeds])},
-      {"workspace release",times[GpuRelease]}});
-    // Stream intervals are INCLUDED in CUDA wall time. They are not additive
-    // with host times and include any gaps in feeding the stream from the host.
-    line("KPM CUDA stream times (s, included in wall): ",{{"H2D",times[GpuUpload]},
+    line("KPM CUDA wall times (s): ",{{"init/check",times[GpuInit]},{"expansions",times[GpuWall]},
+      {"GPU bounds (included in host bounds)",times[GpuBounds]},{"workspace release",times[GpuRelease]}});
+    line("KPM CUDA task times (s, sum across overlapping devices): ",{{"total",times[GpuWork]},
+      {"setup",times[GpuSetup]},{"probe seeds",times[GpuSeeds]},{"kernel selection (included)",times[GpuTune]},
+      {"submit/wait/post",std::max(0.0,times[GpuWork]-times[GpuSetup]-times[GpuSeeds])}});
+    // Intervals can overlap across GPUs and upload/compute streams.
+    line("KPM CUDA stream times (s, sum, included in GPU tasks/bounds): ",{{"H2D",times[GpuUpload]},
       {"kernels",times[GpuKernels]},{"D2H",times[GpuDownload]}});
     std::ostringstream s;s<<"KPM CUDA paths: scalar fused="<<counts[Fused]<<", scalar streamed="<<counts[Streamed]
       <<", buffer allocations="<<counts[Allocations]<<", scalar kernel launches="<<counts[Launches];result.push_back(s.str());
+    std::ostringstream f;f<<"KPM CUDA sparse formats actually used: CSR calls="<<counts[CsrCalls]
+      <<", BSR calls="<<counts[BsrCalls]<<", BSR fallbacks to CSR (layout/padding)="<<counts[BsrFallbacks]
+      <<", BSR tiled batches="<<counts[BsrTiledBatches]
+      <<", CSR cooperative batches="<<counts[CsrCooperativeBatches]
+      <<", locally sorted CSR batches="<<counts[CsrSortedBatches];
+    if(counts[BsrLogicalEntries]) f<<", BSR stored/logical entries="<<std::fixed<<std::setprecision(3)
+      <<double(counts[BsrStoredEntries])/counts[BsrLogicalEntries];
+    result.push_back(f.str());
+    if(counts[MaxGpuDevices] || counts[MultiGpuFallbacks]) {
+      std::ostringstream m;m<<"KPM multi-GPU: maximum devices="<<counts[MaxGpuDevices]
+        <<", partitioned calls="<<counts[MultiGpuCalls]<<", single-device fallbacks="<<counts[MultiGpuFallbacks];
+      if(!multi_gpu_reason.empty())m<<"; reason: "<<multi_gpu_reason;result.push_back(m.str());
+    }
+    if(counts[OpticalHistoryCalls] || counts[CarrierHistoryCalls]) {
+      std::ostringstream o;o<<"KPM GPU history reuse: optical cached orders (sum/calls)="
+        <<counts[OpticalCachedOrders]<<"/"<<counts[OpticalHistoryCalls]
+        <<", carrier cached steps (sum/calls)="<<counts[CarrierCachedSteps]<<"/"<<counts[CarrierHistoryCalls]
+        <<", overlapped optical uploads="<<counts[OpticalOverlapTiles]<<", optical H reuse="<<counts[OpticalHReuses];
+      result.push_back(o.str());
+    }
+  }
+  if(counts[MpiCalls]) {
+    line("KPM MPI moment times (s, rank 0 wall): ",{{"total",times[MpiWall]},
+      {"numeric/wait",times[MpiCompute]},{"communication",times[MpiCommunication]}});
+    std::ostringstream s;s<<"KPM MPI moments: batches="<<counts[MpiCalls]
+      <<", maximum active workers="<<counts[MpiWorkers]<<", common-bound retries="<<counts[MpiBoundRetries];
+    result.push_back(s.str());
   }
   if(times[Reconstruction] && !times[OpticalWall] && !times[CarrierWall])
     line("KPM reconstruction/output time (s): ",{{"total",times[Reconstruction]}});

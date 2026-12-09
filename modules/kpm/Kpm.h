@@ -6,6 +6,7 @@
 #include "GmpKGrid.h"
 #include "KpmMomentFile.h"
 #include "KpmOptics.h"
+#include "KpmTaskWorker.h"
 #include "tibercad/module/SimulationInterface.h"
 
 #include "libmesh/point.h"
@@ -14,6 +15,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -114,7 +117,8 @@ class TC_DLLOCAL Kpm : public SimulationInterface
 
     std::string compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
         double& moment_seconds, std::size_t processed, std::size_t total,
-        const kpm::MomentFileRecord* validate = nullptr);
+        const kpm::MomentFileRecord* validate = nullptr,
+        const std::function<void()>& while_gpu = std::function<void()>());
 
     std::size_t compiled_object_size() const;
     void init_optics();
@@ -125,6 +129,25 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     kpm::OpticalOptions _optics;
 
     EigenvalueProblem* _hamiltonian = nullptr;
+    // Reset at every solve; environment changes between solves require reinit.
+    bool _provider_sweep_ready = false;
+    bool _provider_has_h = false;
+    libMesh::Point _provider_point;
+    struct PrefetchedCsr {
+      bool ready = false;
+      libMesh::Point point;
+      int dimension = 0;
+      std::vector<int> rows, columns;
+      std::vector<libMesh::Complex> values;
+    };
+    PrefetchedCsr _prefetched;
+    std::unique_ptr<kpm::TaskWorker> _gpu_worker;
+    int _gpu_ordinal = 0;
+    std::vector<int> _moment_ranks;
+    std::vector<int> _unfold_group;
+    std::vector<libMesh::Point> _unfold_positions;
+    int _unfold_groups = 0, _unfold_orbitals = 0, _unfold_dimension = 0;
+    bool _gpu_overlap = true, _pipeline_enabled = false, _gpu_worker_failed = false;
     std::string _atomistic_name;
     std::string _load_cache_from;
     std::array<unsigned int, 3> _number_of_elements{};
@@ -147,6 +170,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     enum class CpuParallel { automatic = 0, probe = 1, block = 2 };
     CpuParallel _cpu_parallel = CpuParallel::automatic;
     bool _use_gpu = false;
+    int _gpu_devices = 1;
     bool _use_bsr = false;
     bool _colored_probes = false;
     bool _custom_energy_range = false;

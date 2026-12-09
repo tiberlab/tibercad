@@ -18,7 +18,7 @@ else ifeq ($(target_os),darwin)
 else
   core_cxx_runtime := -lstdc++
 endif
-core_libs := $(if $(strip $(BLASLAPACK_LDFLAGS)),$(BLASLAPACK_LDFLAGS),-llapack -lblas) $(core_cxx_runtime)
+core_libs := $(if $(strip $(BLASLAPACK_LDFLAGS)),$(BLASLAPACK_LDFLAGS),-llapack -lblas) $(core_cxx_runtime) -pthread
 installed_core := $(topdir)/$(ARCH)/modules/kpm/$(core)
 
 # build_module's dependency parser skips lines containing more than three
@@ -43,7 +43,7 @@ ifeq ($(have_cuda),yes)
   core_objects += $(CUDA_OBJECTS)
   core_cppflags := -DKPM_WITH_CUDA
   core_libs += $(CUDA_LDFLAGS) -lcublas
-  $(CUDA_OBJECTS): KpmTiming.h KpmCudaTiming.h
+  $(CUDA_OBJECTS): KpmTiming.h KpmCudaTiming.h KpmTaskWorker.h
 endif
 
 .PHONY: modules clean-core
@@ -75,6 +75,6 @@ $(installed_core): $(core)
 clean distclean: clean-core
 
 clean-core:
-	$(RM) $(core) $(installed_core)
+	$(RM) $(core) $(installed_core) *.mod
 
 include $(topdir)/Make.rules

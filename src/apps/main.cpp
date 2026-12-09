@@ -116,7 +116,10 @@ int main (int argc, char** argv)
   // Choose MPI pinning and CUDA device-order defaults before MPI_Init.
   // CUDA-aware MPI may initialize CUDA before any simulation module runs.
   TiberCad::prepare_parallel_environment();
-  MPI_Init(&argc, &argv);
+  // Compute-only workers never call MPI. FUNNELED permits their execution
+  // while all MPI calls remain on this main thread; MULTIPLE is unnecessary.
+  int mpi_thread_support = MPI_THREAD_SINGLE;
+  MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &mpi_thread_support);
 
   int my_rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);

@@ -32,7 +32,7 @@
 extern "C" {
 int kpm_optical_moments(int, const int*, const int*, const libMesh::Complex*,
     const int*, const int*, const libMesh::Complex*, int, int, std::int64_t,
-    int, int, int, const double*, int, const double*, libMesh::Complex*, double*, char*, int);
+    int, int, int, const double*, int, const double*, libMesh::Complex*, double*, char*, int, double, std::int64_t);
 int kpm_carrier_lanczos(int,const int*,const int*,const libMesh::Complex*,int,const double*,int,int,
     std::int64_t,int,libMesh::Complex*,double*,double*,double*,int*,char*,int);
 int kpm_carrier_quadrature(int,const double*,const double*,double*,double*);
@@ -728,7 +728,7 @@ void Kpm::solve_optics()
                       p.rows.data(),p.columns.data(),p.values.data(),o.moments,o.probes,seed,tile,_use_gpu,
                       weighted?static_cast<int>(filters->sqrt_hole.size()):0,weighted?filters->sqrt_hole.data():&identity,
                       weighted?static_cast<int>(filters->sqrt_electron.size()):0,weighted?filters->sqrt_electron.data():&identity,
-                      reinterpret_cast<Complex*>(history->data()),moments.data(),error.data(),error.size());
+                      reinterpret_cast<Complex*>(history->data()),moments.data(),error.data(),error.size(),o.workspace_mb,static_cast<std::int64_t>(k)+1);
                   optical_time.stop();
                   if(status)throw std::runtime_error(error[0]?error.data():
                       (status==2?"Cannot allocate KPM optical recurrence workspace.":"Non-finite or invalid KPM optical moments."));

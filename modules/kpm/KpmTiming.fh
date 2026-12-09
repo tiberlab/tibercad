@@ -27,6 +27,12 @@ interface
     integer(c_int), value :: phase
     real(c_double), value :: seconds
   end subroutine
+  subroutine kpm_profile_bounds(backend) bind(C)
+    import c_int
+    integer(c_int), value :: backend
+  end subroutine
+  subroutine kpm_profile_operator_reuse() bind(C)
+  end subroutine
   subroutine kpm_profile_scalar(dimension, nonzeros, probes, orders) bind(C)
     import c_int
     integer(c_int), value :: dimension, nonzeros, probes, orders

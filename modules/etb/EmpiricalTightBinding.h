@@ -143,6 +143,9 @@ class ETB : public TightBinding
   //! compute projected density of states for each atom
   void compute_pdos(void);
 
+  //! Reuse initialized structure/database during a fixed-structure k sweep.
+  bool assemble_k_point(const Point& point, bool reuse_structure = false) override;
+
   //! print out H in matlab format 
   void print_H(const std::string& outpath) const;
 
@@ -311,6 +314,9 @@ class ETB : public TightBinding
 
   //! flag to decide whether assemble the matrix again on not
   bool _assemble;
+
+  //! Scoped fixed-environment reuse, enabled only by assemble_k_point().
+  bool _reuse_k_fields = false;
 
   //! flag to decide whether to read a structure from file
   std::string _upg_filename;

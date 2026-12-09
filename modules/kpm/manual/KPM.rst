@@ -697,9 +697,8 @@ whichever output needs the fewest outstanding moment sets first.
 ``backend``
    Moment expansion backend. Default ``cpu``. Set ``backend = gpu`` to use
    an NVIDIA GPU with a TiberCAD build configured with
-   ``--with-cuda=DIR``. The GPU must be visible to the Hamiltonian
-   provider's root MPI rank. Use ``CUDA_VISIBLE_DEVICES`` to select the
-   device. KPM reports an error if the requested CUDA backend is unavailable.
+   ``--with-cuda=DIR``. Each MPI worker selects a GPU within its visible allocation. Use
+   ``CUDA_VISIBLE_DEVICES`` to restrict the devices. KPM reports an error if the requested CUDA backend is unavailable.
 
 ``cpu_parallel``
    Selects the CPU Chebyshev kernel. ``probe`` assigns independent matrix–vector
@@ -729,8 +728,9 @@ whichever output needs the fewest outstanding moment sets first.
    range and tetrahedron quantiles.
 
 ``spectral_bounds``
-   ``gershgorin`` (default) or ``lanczos``. Lanczos runs a short CPU
-   pilot for each Hamiltonian and uses padded Ritz estimates if they
+   ``gershgorin`` (default) or ``lanczos``. Lanczos runs a short
+   pilot for each Hamiltonian (GPU for large matrices with a CUDA backend,
+   otherwise CPU, parallel for sufficiently large n/nnz) and uses padded Ritz estimates if they
    tighten the Gershgorin interval. It uses the same Chebyshev–Jackson
    reconstruction. The Ritz interval can miss eigenvalues. If the
    moments are non-finite or exceed the bound implied by
@@ -753,12 +753,49 @@ whichever output needs the fewest outstanding moment sets first.
    ``num_random_vectors`` up to a whole number of cycles, so the cost
    can increase. Unfolded spectra retain the projected random probes.
 
+``gpu_overlap``
+   Boolean, default ``true``. For sufficiently large scalar-moment jobs,
+   overlap CPU assembly/export of the next K with GPU computation of the
+   current K in single-rank runs. Multi-rank runs use distributed moments
+   instead of this prefetch pipeline. MPI/provider calls remain on the main thread. A persistent
+   compute thread owns the GPU buffers. At most one extra exported CSR is
+   prefetched; small jobs stay synchronous. Worker startup/resource failure
+   disables overlap for that solve and retains synchronous computation.
+   The native executable requests MPI_THREAD_FUNNELED. If an embedding
+   application supplies only MPI_THREAD_SINGLE, overlap is disabled.
+
+``gpu_devices``
+   Positive integer (default ``1``) or ``auto``. Caps the number of CUDA-visible
+   GPUs used for large scalar moment jobs (DOS, LDOS and unfolding).
+   ``auto`` uses the visible allocation, subject to workload and memory limits.
+   Each GPU holds H and computes a disjoint range of the original probe
+   indices. Exact RNG jumps preserve colored cycles and projected/basis
+   probes; the total probe count is unchanged. Hardware bandwidth seeds the
+   workload split, then measured rates adjust it. Additional host moment
+   tables are capped at 256 MiB. A secondary-device failure retries the
+   complete probe set on the primary GPU and disables multi-GPU for that solve.
+   Request the GPUs through SLURM or CUDA_VISIBLE_DEVICES; physical GPU IDs
+   are never interpreted as visible ordinals. This is single-node replicated-H
+   parallelism, not distributed storage of H. In multi-rank DOS/spectral runs,
+   each active MPI worker uses its selected GPU instead of this intra-process
+   pool. Duplicate GPU identities on the same host are excluded from moment
+   work. Optics currently uses one GPU.
+
 ``gpu_sparse_format``
    ``csr`` (default) or ``bsr`` with ``backend = gpu``. The BSR path
    groups consecutive ETB rows into orbital blocks using the matrix
    dimension and atom count. If the dimensions do not give an integer
    block size greater than one or the packed blocks would contain more
-   than twice as many entries as the full CSR, KPM uses CSR.
+   than twice as many entries as the full CSR, KPM uses CSR. Large-matrix
+   BSR batches use a shared-memory neighbor/probe tile when device limits
+   permit. This keeps independent probes and double-complex arithmetic.
+   The final log reports actual CSR/BSR calls, layout/padding fallbacks,
+   tiled/cooperative batches and the packed/full-CSR entry ratio. Long
+   streamed expansions automatically select baseline, cooperative CSR or
+   tiled BSR kernels using a bounded setup benchmark. Trials overwrite
+   first-step scratch without changing probes or accumulating moments.
+   Choices are cached for at most eight workload shapes per device workspace.
+   No extra user tuning is required.
 
 ``seed``
    Random seed, a positive integer.
@@ -1026,14 +1063,56 @@ Parallel execution
 
 Set ``OMP_NUM_THREADS`` before launching TiberCAD to control CPU
 parallelism. The CSR export follows the Hamiltonian provider's MPI
-communicator. On its root rank the CPU Chebyshev expansion runs independent
+communicator. With multiple ranks, DOS and spectral/unfolding moments are
+partitioned over reference-k projectors and complete independent probe cycles.
+Every rank uses the same energy scaling. A missed spectral outlier triggers a
+collective retry with enclosing Gershgorin bounds, preserving the original probe
+streams. No eigenstate solve is introduced. H and recurrence workspaces are
+replicated; MPI does not combine RAM/VRAM to hold a larger single H. Rank 0
+also retains one raw CSR for a collective retry until the current K completes.
+LDOS and
+optical moments currently remain on the provider root rank.
+
+For CPU runs use MPI tasks with OpenMP threads per task. For GPU runs prefer
+one MPI task per allocated GPU, using the site's normal GPU binding. KPM selects
+a visible device per local rank and detects repeated host/GPU identities; ranks
+sharing the same GPU assist assembly but do not duplicate moment work. All MPI
+calls stay on the main thread. Output files and cache writes stay on rank 0.
+Timing details describe rank 0; the MPI summary includes numeric/wait time,
+communication time, active workers and common-bound retries.
+
+Within each active process the CPU Chebyshev expansion runs independent
 sparse matrix-vector products across probes or applies CSR to blocks of up to
-eight probes. The ``cpu_parallel`` option controls this choice. For triangular CSR
+eight probes (up to sixteen for large matrices with enough probes).
+The ``cpu_parallel`` option controls this choice. Recurrence pages are first-touched
+by their row workers for NUMA locality. Contiguous tiles are balanced by stored
+and implied Hermitian entries, with boundaries independent of thread count;
+complex SIMD products use explicit
+double-precision real/imaginary arithmetic. For triangular CSR
 the block path indexes the implied conjugate entries without copying the
 matrix values. If the extra workspace cannot be allocated, KPM uses the
 independent matrix-vector products. Both paths use the same random vector
 sequence. Floating-point results may differ in the last digits because
 the block path groups the row sums differently.
+
+Unfolding caches the fixed sublattice/orbital map and actual relaxed atom
+positions during a solve. Reference-k projectors are processed in batches
+limited to 64 projectors, 32 MiB of phase coefficients and 16 MiB of transient
+moments (at least one projector). H(K), its normalization and GPU operator
+are reused between batches. Each projector retains its own original seed,
+phase, moment table and energy scale; probes are not shared between k points.
+The unavoidable final moment tables are still retained for output/cache.
+
+For irregular large CSR matrices, CUDA can schedule rows by descending length
+inside windows of 256 rows, inspired by SELL-C-sigma [KPMSELL]_. This changes scheduling
+only: vectors, column indices, atom/orbital labels and phases stay in their
+original order. There is no SELL padding. Bounded kernel timing compares
+ordinary/cooperative CSR and locally sorted variants, retaining a baseline
+unless another candidate is measurably faster. The log reports actual use.
+This is not a full RACE temporal-blocking implementation [KPMRACE]_. Such blocking needs
+graph dependency handling across Chebyshev orders. Reduced-precision Tensor
+Core products are not used; FP64 tensor microkernels require separate tuning
+for irregular complex ETB blocks.
 
 The CUDA backend uploads the rescaled matrix for each k-point and keeps
 recurrences and reductions on the GPU. For small matrices (at most 1024
@@ -1047,10 +1126,36 @@ kernel launches; it does not change the polynomial order or probe count.
 Other matrices use the streamed path, with up to 32 interleaved probe lanes
 subject to available memory.
 
+Within each LDOS k-point, batches reuse the same compacted/scaled CSR,
+diagonal, bounds and Hermitian index, and retain the matrix on the GPU.
+Only basis probes and output moments change; no probes are shared between
+different estimators. The prepared state is released at the end of that
+k-point, including exceptions. A batch that exposes an insufficient Lanczos
+interval retries with the enclosing Gershgorin scale and reuploads H.
+
+KPM starts a new provider sweep at every solve. The ETB adapter initializes
+its structure/database once per sweep and updates k before each full matrix
+assembly; it reuses fixed potentials/strain and does not repeat UPG,
+potential-file output or library initialization for each k. Other
+providers retain their ordinary reinit/assembly unless they implement this
+optional fast path. CSR patterns are exported afresh at every k because
+Bloch cancellations can change the stored nonzeros. Consecutive requests
+for exactly the same K reuse the provider's resident H without retaining
+another matrix copy; optical-operator assembly invalidates that reuse.
+
 Scalar CUDA matrix/work buffers and timing events are reused across
-k-points. Optical calls reuse their cuBLAS context; filter source additions
-are fused into SpMV. Optical moment tiles accumulate on the device when a
-bounded (at most 64 MiB) table fits; otherwise they use host accumulation.
+k-points. GPU batch budgeting credits existing scratch allocations so the
+probe width does not shrink simply because previous buffers occupy VRAM.
+Optical calls reuse their cuBLAS context and H across polarization/occupation
+channels at one K; filter source additions are fused into SpMV. Optical and
+carrier history caches use a bounded prefix (up to one third of available
+VRAM), with a disk-backed host fallback. Carrier Lanczos still performs both
+reorthogonalization passes. Optical H2D tiles use two device buffers and a
+separate upload stream with ready/free events. Pinned staging, when feasible,
+uses at most one quarter of optics.workspace_mb, capped at 128 MiB total.
+Moments accumulate in a complete device table if it fits a 64 MiB budget;
+otherwise GPU slabs are downloaded once per right-hand tile and probe,
+instead of synchronizing after every small contraction.
 No recurrence history is retained across solves. All CUDA workspace and
 contexts are released at solve completion, including failure paths.
 
@@ -1061,9 +1166,18 @@ are unchanged. Moment values may differ in the last digits due to floating-point
 summation order. Hamiltonian assembly, DOS reconstruction and tetrahedron
 integration run on the CPU.
 
+DOS evaluates only the integrated Jackson series and spectral output only
+the density series. When all DOS samples have exactly identical scaling,
+weighted moments are combined before a single reconstruction. Individual
+samples remain available for tetrahedron processing; moments from different
+energy scalings are never combined.
+
 One profiling summary is written per solve, not per k-point. It reports:
 
-* Actual collective Hamiltonian assembly/export wall time.
+* Actual collective Hamiltonian assembly/export wall time and counts of
+  full provider initialization versus structure-reusing k updates.
+* Prepared-operator reuse counts on CPU and GPU; actual CSR/BSR selection,
+  BSR fallback counts, packed-entry ratio and tiled-batch counts.
 * CPU CSR/projection preparation, spectral bounds and scalar recurrence
   (the latter includes its probe initialization and workspace).
 * CUDA device initialization/kernel-image check, expansion wall time, setup,
@@ -1077,8 +1191,13 @@ One profiling summary is written per solve, not per k-point. It reports:
   orders, selected GPU paths,
   explicit scalar kernel launches and numeric-core buffer allocation counts.
 
-Stream times are **included in** CUDA wall time; do not add them to wall
-time or to each other’s parent categories. They can include host-submission
+Stream times are **included in** the respective GPU tasks/bounds. Intervals
+on different GPUs or upload/compute streams can overlap. Task times are sums
+across devices and can exceed expansion wall time; do not add them to wall
+time or to each other's parent categories. Prefetched assembly is included
+in the enclosing moment wait and in assembly time; the summary's residual
+time corrects for this double counting. Actual compute/assembly overlap is
+reported separately. They can include host-submission
 gaps and GPU contention, rather than representing exclusive hardware-active
 time. Optical core totals also contain their CPU/GPU subphases. Cache and
 reconstruction timers are root wall time; they are not sums of OpenMP
@@ -1182,6 +1301,13 @@ Colored trace probes follow the grouped-probing idea in [KPMWang]_.
 .. [KPMKreutzer] M. Kreutzer et al., *Performance Engineering of the
    Kernel Polynomial Method on Large-Scale CPU-GPU Systems*.
    https://arxiv.org/abs/1410.5242
+
+.. [KPMSELL] M. Kreutzer et al., *A Unified Sparse Matrix Data Format for
+   Efficient General Sparse Matrix-Vector Multiply on Modern Processors with
+   Wide SIMD Units*. https://arxiv.org/abs/1307.6209
+
+.. [KPMRACE] C. Alappat et al., *Level-based Blocking for Sparse Matrices:
+   Sparse Matrix-Power-Vector Multiplication*. https://arxiv.org/abs/2205.01598
 
 .. [KPMChen] T. Chen, *A spectrum adaptive kernel polynomial method*,
    J. Chem. Phys. 159, 114101 (2023).

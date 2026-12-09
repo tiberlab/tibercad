@@ -6,6 +6,7 @@
 #include "KpmLdos.h"
 #include "KpmLogging.h"
 #include "KpmTiming.h"
+#include "KpmParallelMoments.h"
 
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/atomistic/BulkCrystal.h"
@@ -55,6 +56,7 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <mpi.h>
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -67,6 +69,9 @@ extern "C" {
   void kpm_flush_fortran_output();
 
   int kpm_check_cuda(char* error, int error_size);
+  void kpm_release_operator();
+  int kpm_set_worker_device(int ordinal);
+  int kpm_device_identity(char* identity, int size);
 
   int kpm_compute_moments(int n, int nnz, int* row_ptr, int* column,
       libMesh::Complex* values, int num_moments, int num_probes,
@@ -74,10 +79,14 @@ extern "C" {
       double* center, double* half_width, double* moments,
       int use_cuda, int cpu_parallel, char* error, int error_size, int groups, const int* group,
       const libMesh::Complex* phase, int orbitals_per_atom, double norm_squared,
-      int lanczos_steps, int color_period, const int* color, int block_size);
+      int lanczos_steps, int color_period, const int* color, int block_size, int prepared, int gpu_devices,
+      double fixed_center, double fixed_width);
 
   int kpm_reconstruct_dos(int num_moments, const double* moments, double center,
       double half_width, int num_energies, const double* energies, double* dos, double* idos);
+
+  int kpm_reconstruct_jackson(int num_moments, const double* moments, double center,
+      double half_width, int num_energies, const double* energies, double* dos, double* idos, int mode);
 
   int kpm_sample_idos(int num_moments, const double* moments, double center, double half_width,
       int num_energies, const double* energies, double* idos);
@@ -873,6 +882,17 @@ Kpm::do_init()
   if (backend != "cpu" && backend != "gpu")
     throw InitFailedException("KPM backend must be 'cpu' or 'gpu'.");
   _use_gpu = (backend == "gpu");
+  _gpu_overlap = get_option("gpu_overlap", true);
+  const auto devices = get_option("gpu_devices", std::string("1"));
+  if (devices == "auto") _gpu_devices = 0;
+  else
+  {
+    std::size_t consumed = 0;
+    try { _gpu_devices = std::stoi(devices, &consumed); }
+    catch (...) { throw InitFailedException("KPM gpu_devices must be 'auto' or a positive integer."); }
+    if (consumed != devices.size() || _gpu_devices < 1)
+      throw InitFailedException("KPM gpu_devices must be 'auto' or a positive integer.");
+  }
 
   const auto cpu_parallel = get_option("cpu_parallel", std::string("auto"));
   if (cpu_parallel == "auto")
@@ -1959,6 +1979,16 @@ Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = comm.rank() == 0;
+  bool prefetched = options == nullptr && _prefetched.ready;
+  for (unsigned int axis=0;axis<3;++axis) prefetched = prefetched && point(axis) == _prefetched.point(axis);
+  if (prefetched)
+  {
+    const int dimension = _prefetched.dimension;
+    rows = std::move(_prefetched.rows);columns = std::move(_prefetched.columns);values = std::move(_prefetched.values);
+    _prefetched.ready = false;
+    return dimension;
+  }
+  _prefetched = PrefetchedCsr();
   kpm::PhaseTimer assembly(kpm::Assembly, root);
   int dimension;
   {
@@ -1971,12 +2001,25 @@ Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
     QuietOutput quiet;
     if (options == nullptr)
     {
-      _hamiltonian->set_k_point(point);
-      _hamiltonian->reinit();
-      _hamiltonian->assemble();
+      bool resident = _provider_sweep_ready && _provider_has_h;
+      for (unsigned int axis = 0; axis < 3; ++axis)
+        resident = resident && point(axis) == _provider_point(axis);
+      if (!resident)
+      {
+        const bool reused = _hamiltonian->assemble_k_point(point, _provider_sweep_ready);
+        _provider_sweep_ready = true;
+        _provider_has_h = true;
+        _provider_point = point;
+        if (root) kpm_profile_count(reused ? kpm::ProviderKUpdates : kpm::ProviderReinits, 1);
+      }
+      else if (root) kpm_profile_count(kpm::ProviderHReuses, 1);
     }
     else
+    {
+      // Optical operator assembly may replace the provider's resident H.
+      _provider_has_h = false;
       _hamiltonian->assemble(*options);
+    }
 
     // Some providers only set their overlap flag during assembly.
     int has_overlap = _hamiltonian->is_generalized();
@@ -2004,7 +2047,8 @@ Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
 
 std::string
 Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
-    double& moment_seconds, std::size_t processed, std::size_t total, const kpm::MomentFileRecord* validate)
+    double& moment_seconds, std::size_t processed, std::size_t total, const kpm::MomentFileRecord* validate,
+    const std::function<void()>& while_gpu)
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
@@ -2013,6 +2057,22 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
   const int dimension = assemble_csr(folded, rows, columns, values);
 
   std::string rejection, failure;
+  const bool distributed = comm.size() > 1 && _moment_ranks.size() > 1;
+  kpm::MpiMomentState mpi_state;
+  libMesh::Parallel::Communicator moment_comm;
+  const auto* numeric_comm=&comm;
+  const bool selected=std::find(_moment_ranks.begin(),_moment_ranks.end(),static_cast<int>(comm.rank()))!=_moment_ranks.end();
+  std::vector<int> numeric_ranks=_moment_ranks;
+  if(distributed && _moment_ranks.size()!=comm.size())
+  {
+    // Exclude duplicate GPU ranks from replicated-H buffers and collectives.
+    // They still enter provider assembly and the lightweight action protocol.
+    comm.split(selected?0:1,comm.rank(),moment_comm);
+    numeric_comm=&moment_comm;
+    std::iota(numeric_ranks.begin(),numeric_ranks.end(),0);
+  }
+  bool pipeline_announced = false;
+  int pipeline_started = 0;
   if (root)
   {
     try
@@ -2098,7 +2158,7 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
         const auto start = KpmClock::now();
         int groups = 0;
         int orbitals_per_atom = dimension;
-        std::vector<int> group;
+        auto& group = _unfold_group;
         std::vector<libMesh::Complex> phase;
         double norm_squared = dimension;
         if (cells > 0.0)
@@ -2109,71 +2169,165 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
               static_cast<std::size_t>(dimension) < atoms.size() || dimension % atoms.size() != 0)
             throw SolveFailedException("KPM unfolding requires a uniform ETB orbital basis without passivation.");
 
-          // ETB stores each atom's spin-orbitals consecutively, all with the same Bloch phase.
-          orbitals_per_atom = dimension / atoms.size();
-          std::map<Atom::label_t, int> sublattices;
-          const double amplitude = 1.0 / std::sqrt(cells);
-          group.reserve(dimension);
-          for (const auto& atom : atoms)
+          // Labels and actual relaxed positions are fixed during one solve.
+          // Preserve ETB's orbital order; only schedule projectors in batches.
+          if (_unfold_positions.empty())
           {
-            const auto [it, inserted] = sublattices.try_emplace(atom.get_label(), groups);
-            if (inserted)
-              groups += orbitals_per_atom;
-            for (int orbital = 0; orbital < orbitals_per_atom; ++orbital)
-              group.push_back(it->second + orbital + 1);
+            _unfold_dimension=dimension;
+            _unfold_orbitals=dimension/atoms.size();
+            std::map<Atom::label_t,int> sublattices;
+            group.clear();group.reserve(dimension);
+            _unfold_positions.reserve(atoms.size());
+            for (const auto& atom:atoms)
+            {
+              const auto [it,inserted]=sublattices.try_emplace(atom.get_label(),_unfold_groups);
+              if(inserted)_unfold_groups+=_unfold_orbitals;
+              for(int orbital=0;orbital<_unfold_orbitals;++orbital)group.push_back(it->second+orbital+1);
+              _unfold_positions.emplace_back(atom.get_position());
+            }
           }
-          phase.reserve(atoms.size() * requests.size());
-          for (const auto& request : requests)
-          {
-            const double phase_scale = request.time_reversed ? -0.1 : 0.1;
-            for (const auto& atom : atoms)
-              phase.push_back(std::polar(amplitude, phase_scale * (request.point * libMesh::Point(atom.get_position()))));
-          }
+          if (_unfold_dimension!=dimension || _unfold_positions.size()!=atoms.size())
+            throw SolveFailedException("KPM unfolding basis changed during the k sweep.");
+          orbitals_per_atom=_unfold_orbitals;
+          groups=_unfold_groups;
 
           // ETB divides each weight by the number of unfolding translations.
           // A sublattice with fewer atoms contributes only its occupied sites.
           norm_squared = static_cast<double>(dimension) / cells;
         }
 
+        // Bound both phase and transient moment tables independently of the
+        // number of reference k points folded onto this K.
+        const std::size_t phase_bytes=groups?sizeof(libMesh::Complex)*_unfold_positions.size():1;
+        const auto batch_limit=std::min<std::size_t>({64,
+            std::max<std::size_t>(1,(32u*1024u*1024u)/phase_bytes),
+            std::max<std::size_t>(1,(16u*1024u*1024u)/sizeof(double)/_num_moments)});
         std::vector<std::int64_t> seeds;
-        seeds.reserve(requests.size());
-        for (const auto& request : requests)
-          seeds.push_back(request.seed);
-        // Keep the Lanczos interval independent of which projections were loaded from cache.
-        const auto bounds_seed = groups ? _seed : seeds.front();
-        std::vector<double> grouped_moments;
-        auto& moments = projections == 1 ? requests.front().sample.moments : grouped_moments;
-        moments.resize(static_cast<std::size_t>(_num_moments) * projections);
-        double center, half_width;
+        const std::int64_t bounds_seed=groups?_seed:requests.front().seed;
+        std::vector<double> moments;
+        double center=0.0, half_width=0.0;
         libMesh::Complex unused_value{};
         int unused_column = 1;
         const int no_group = 0;
         std::array<char, 256> error{};
         preparation.stop();
-        const int status = kpm_compute_moments(dimension, nonzeros, rows.data(),
-            nonzeros ? columns.data() : &unused_column, nonzeros ? values.data() : &unused_value,
-            _num_moments, num_probes, projections, seeds.data(), bounds_seed, &center, &half_width,
-            moments.data(), _use_gpu, static_cast<int>(_cpu_parallel), error.data(), error.size(), groups,
-            groups ? group.data() : &no_group, groups ? phase.data() : &unused_value, orbitals_per_atom,
-            norm_squared, _lanczos_steps, color_period, color_period > 1 ? color.data() : &no_group, block_size);
+        double compute_begin=0, compute_end=0;
+        const auto expansion = [&]
+        {
+          compute_begin = kpm_wall_seconds();
+          struct OperatorScope { ~OperatorScope(){kpm_release_operator();} } operator_scope;
+          for(std::size_t first=0;first<requests.size();first+=batch_limit)
+          {
+            const int count=std::min(batch_limit,requests.size()-first);
+            {
+              kpm::PhaseTimer batch_preparation(kpm::Prepare);
+              seeds.resize(count);moments.resize(static_cast<std::size_t>(_num_moments)*count);
+              phase.resize(groups?_unfold_positions.size()*count:0);
+              for(int p=0;p<count;++p)
+              {
+                const auto& request=requests[first+p];seeds[p]=request.seed;
+                if(groups)
+                {
+                  const double sign=request.time_reversed?-0.1:0.1;
+                  const double amplitude=1.0/std::sqrt(cells);
+                  for(std::size_t a=0;a<_unfold_positions.size();++a)
+                    phase[static_cast<std::size_t>(p)*_unfold_positions.size()+a]=
+                        std::polar(amplitude,sign*(request.point*_unfold_positions[a]));
+                }
+              }
+            }
+            int result=0;
+            if(distributed)
+            {
+              kpm::MomentInput input;
+              input.n=dimension;input.orders=_num_moments;input.probes=num_probes;input.projections=count;
+              input.groups=groups;input.orbitals=orbitals_per_atom;input.cuda=_use_gpu;
+              input.cpu=static_cast<int>(_cpu_parallel);input.lanczos=_lanczos_steps;
+              input.period=color_period;input.block=block_size;input.bounds_seed=bounds_seed;input.trace=norm_squared;
+              input.rows=&rows;input.columns=&columns;input.values=&values;input.seeds=&seeds;
+              input.group=&group;input.phase=&phase;input.color=&color;
+              int action=1;comm.broadcast(action);
+              kpm::mpi_moments(*numeric_comm,numeric_ranks,input,mpi_state,moments.data(),center,half_width);
+            }
+            else
+              result=kpm_compute_moments(dimension, nonzeros, rows.data(),
+                  nonzeros?columns.data():&unused_column, nonzeros?values.data():&unused_value,
+                  _num_moments,num_probes,count,seeds.data(),bounds_seed,&center,&half_width,moments.data(),
+                  _use_gpu,static_cast<int>(_cpu_parallel),error.data(),error.size(),groups,
+                  groups?group.data():&no_group,groups?phase.data():&unused_value,orbitals_per_atom,
+                  norm_squared,_lanczos_steps,color_period,color_period>1?color.data():&no_group,
+                  block_size,requests.size()>batch_limit?(first==0?1:2):0,_gpu_devices,0.0,0.0);
+            if(result){compute_end=kpm_wall_seconds();return result;}
+            for(int p=0;p<count;++p)
+            {
+              auto& sample=requests[first+p].sample;
+              sample.center=center;sample.half_width=half_width;
+              const auto begin=moments.begin()+static_cast<std::size_t>(p)*_num_moments;
+              sample.moments.assign(begin,begin+_num_moments);
+              requests[first+p].record=record;
+              requests[first+p].record.center=center;requests[first+p].record.half_width=half_width;
+            }
+          }
+          compute_end=kpm_wall_seconds();
+          return 0;
+        };
+        int status = 0;
+        bool use_worker = _pipeline_enabled && while_gpu && !_gpu_worker_failed &&
+            (dimension >= 4096 || nonzeros >= 65536);
+        if (use_worker && !_gpu_worker)
+        {
+          try
+          {
+            const int ordinal = _gpu_ordinal;
+            int workers = 1;
+#ifdef _OPENMP
+            workers = std::max(1, omp_get_max_threads() / 2);
+#endif
+            // Transfer workspace ownership to the persistent compute thread;
+            // otherwise an idle preceding LDOS/optical stage can occupy VRAM.
+            kpm_profile_finish();
+            _gpu_worker.reset(new kpm::TaskWorker([ordinal,workers]
+            {
+              if (kpm_set_worker_device(ordinal)) throw std::runtime_error("Cannot activate KPM compute-worker GPU.");
+#ifdef _OPENMP
+              omp_set_num_threads(workers);
+#else
+              (void)workers;
+#endif
+            }, [] { kpm_profile_finish(); }));
+            // Validate worker context ownership before touching numeric CSR.
+            _gpu_worker->submit([] { return 0; }).get();
+          }
+          catch (const std::exception& e)
+          {
+            _gpu_worker.reset();_gpu_worker_failed = true;use_worker = false;
+            Messages::info("KPM GPU overlap disabled; continuing synchronously: " + std::string(e.what()));
+          }
+        }
+        if (use_worker)
+        {
+          auto result = _gpu_worker->submit(expansion);
+          // Ensure completion on every exit before captured CSR/probe data dies.
+          struct Wait { std::future<int>& value; ~Wait(){if(value.valid())value.wait();} } wait{result};
+          pipeline_started = 1;
+          comm.broadcast(pipeline_started);
+          pipeline_announced = true;
+          std::exception_ptr assembly_error;
+          const double begin = kpm_wall_seconds();
+          try { while_gpu(); } catch (...) { assembly_error = std::current_exception(); }
+          const double end = kpm_wall_seconds();
+          status = result.get();
+          kpm_profile_add(kpm::PipelineAssembly, end-begin);
+          kpm_profile_add(kpm::PipelineOverlap,
+              std::max(0.0, std::min(end,compute_end)-std::max(begin,compute_begin)));
+          kpm_profile_count(kpm::PipelineJobs,1);
+          if (assembly_error) std::rethrow_exception(assembly_error);
+        }
+        else status = expansion();
         moment_seconds += elapsed_seconds(start);
         if (status != 0)
           throw SolveFailedException(error.front() ? std::string(error.data()) : kpm_error(status));
 
-        record.center = center;
-        record.half_width = half_width;
-        auto first = moments.begin();
-        for (const auto& request : requests)
-        {
-          request.sample.center = center;
-          request.sample.half_width = half_width;
-          if (projections > 1)
-          {
-            request.sample.moments.assign(first, first + _num_moments);
-            first += _num_moments;
-          }
-          request.record = record;
-        }
         return {};
       };
       rejection = compute();
@@ -2182,8 +2336,46 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
     {
       failure = error.what();
     }
+    catch (...) { failure = "Unknown KPM moment preparation/compute failure."; }
   }
-  comm.broadcast(failure);
+  if (distributed)
+  {
+    if (root)
+    {
+      int action=0;comm.broadcast(action);
+    }
+    else
+    {
+      for (;;)
+      {
+        int action=0;comm.broadcast(action);
+        if (!action) break;
+        double center=0.0, width=0.0;
+        if(selected)
+        {
+          try { kpm::mpi_moments(*numeric_comm,numeric_ranks,kpm::MomentInput(),mpi_state,nullptr,center,width); }
+          catch (const std::exception& e) { failure=e.what(); }
+        }
+      }
+    }
+  }
+  if (while_gpu && !pipeline_announced)
+  {
+    comm.broadcast(pipeline_started);
+    if (pipeline_started)
+    {
+      // Only provider/MPI work executes here; the compute worker never calls MPI.
+      try { while_gpu(); } catch (const std::exception& e) { failure = e.what(); }
+      catch (...) { failure = "Unknown Hamiltonian prefetch failure."; }
+    }
+  }
+  if (while_gpu)
+  {
+    int origin = failure.empty() ? static_cast<int>(comm.size()) : static_cast<int>(comm.rank());
+    comm.min(origin);
+    if (origin < static_cast<int>(comm.size())) comm.broadcast(failure, origin);
+  }
+  else comm.broadcast(failure);
   if (!failure.empty())
     throw SolveFailedException(failure);
   comm.broadcast(rejection);
@@ -2193,9 +2385,33 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
 void
 Kpm::do_solve()
 {
+  _provider_sweep_ready = false;
+  _unfold_group.clear();_unfold_positions.clear();
+  _unfold_groups=0;_unfold_orbitals=0;_unfold_dimension=0;
+  _prefetched = PrefetchedCsr();
+  _gpu_worker.reset();
+  _gpu_worker_failed = false;
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
   kpm::TimingRun timing(root, [](const std::string& line) { Messages::info(line); });
+  struct WorkerScope {
+    std::unique_ptr<kpm::TaskWorker>& worker;PrefetchedCsr& prefetched;
+    ~WorkerScope(){worker.reset();prefetched=PrefetchedCsr();}
+  } worker_scope{_gpu_worker,_prefetched};
+  int thread_support = MPI_THREAD_SINGLE, main_thread = 0;
+  MPI_Query_thread(&thread_support);MPI_Is_thread_main(&main_thread);
+  int pipeline_ok = _use_gpu && _gpu_overlap && comm.size() == 1 &&
+      main_thread && thread_support >= MPI_THREAD_FUNNELED;
+  _moment_ranks.resize(comm.size());
+  std::iota(_moment_ranks.begin(), _moment_ranks.end(), 0);
+  comm.min(pipeline_ok);
+  _pipeline_enabled = pipeline_ok != 0;
+  if (_use_gpu && thread_support < MPI_THREAD_FUNNELED)
+  {
+    if (root && (_gpu_overlap || _gpu_devices != 1))
+      Messages::info("KPM GPU worker overlap/multiple devices disabled: MPI provides THREAD_SINGLE.");
+    _gpu_devices = 1;
+  }
   const auto clean_empty_scratch = [&]
   {
     if (!root)
@@ -2225,14 +2441,15 @@ Kpm::do_solve()
   }
   if (_use_gpu && (optical_stage || _plot_dos || _plot_ldos || _plot_spectral_function))
   {
-    std::string failure;
-    if (root)
+    std::string failure, device_description;
     {
       kpm::PhaseTimer initialization(kpm::GpuInit);
       try
       {
         const auto device = CudaRuntime::select_device();
-        Messages::info(CudaRuntime::describe(device));
+        _gpu_ordinal = device.ordinal;
+        device_description=CudaRuntime::describe(device);
+        if (root) Messages::info(device_description);
         std::array<char, 1024> error{};
         if (kpm_check_cuda(error.data(), error.size()) != 0)
           failure = error.front() ? error.data() : "KPM CUDA backend is unavailable in this build.";
@@ -2242,9 +2459,47 @@ Kpm::do_solve()
         failure = error.what();
       }
     }
-    comm.broadcast(failure);
-    if (!failure.empty()) throw SolveFailedException(failure);
+    int origin=failure.empty()?static_cast<int>(comm.size()):static_cast<int>(comm.rank());
+    comm.min(origin);
+    if (origin<static_cast<int>(comm.size()))
+    {
+      comm.broadcast(failure,origin);
+      throw SolveFailedException(failure);
+    }
+    if (comm.size()>1)
+    {
+      // A rank-local visible ordinal is not a physical GPU identity. Distinct
+      // masks may each expose ordinal 0, including separate MIG instances.
+      std::array<char,128> device{};
+      if (kpm_device_identity(device.data(),device.size())) failure="Cannot identify selected CUDA device.";
+      origin=failure.empty()?static_cast<int>(comm.size()):static_cast<int>(comm.rank());
+      comm.min(origin);
+      if(origin<static_cast<int>(comm.size()))
+      {comm.broadcast(failure,origin);throw SolveFailedException(failure);}
+      char node[MPI_MAX_PROCESSOR_NAME];int length=0;
+      MPI_Get_processor_name(node,&length);
+      const std::string identity=std::string(node,length)+":"+device.data();
+      std::set<std::string> seen;
+      _moment_ranks.clear();
+      for (unsigned rank=0;rank<comm.size();++rank)
+      {
+        std::string id=comm.rank()==rank?identity:std::string();comm.broadcast(id,rank);
+        std::string description=comm.rank()==rank?std::string(node,length)+": "+device_description:std::string();
+        comm.broadcast(description,rank);
+        if(seen.insert(id).second)
+        {
+          _moment_ranks.push_back(rank);
+          if(root && rank>0)Messages::info("KPM MPI GPU worker rank "+std::to_string(rank)+" on "+description);
+        }
+      }
+      if(root)Messages::info("KPM MPI CUDA workers: "+std::to_string(_moment_ranks.size())+
+          " distinct GPU(s); duplicate GPU ranks assist provider assembly only.");
+    }
   }
+  if (root && comm.size()>1 && (_plot_dos || _plot_spectral_function))
+    Messages::info("KPM MPI moments: "+std::to_string(_moment_ranks.size())+
+        " worker rank(s), reference-k projectors and independent probe cycles; one replicated H per worker. "
+        "LDOS/optical moments remain on provider rank 0; timing details describe rank 0.");
   if (optical_stage)
     solve_optics();
 
@@ -2708,8 +2963,9 @@ Kpm::do_solve()
           " for " + std::to_string(count) + " reference k-points.");
 
     std::size_t computed = 0;
-    for (const auto& group : folded_jobs)
+    for (std::size_t group_index=0;group_index<folded_jobs.size();++group_index)
     {
+      const auto& group = folded_jobs[group_index];
       std::vector<kpm::MomentFileRecord> records(group.size());
       std::vector<MomentRequest> requests;
       requests.reserve(group.size());
@@ -2719,7 +2975,20 @@ Kpm::do_solve()
         requests.push_back({job.point, job.scaled, job.cells, moment_seed(_seed, job.key),
             job.sample, records[i], job.time_reversed});
       }
-      compute_moments(jobs[group.front()].folded, requests, moment_seconds, computed, count);
+      std::function<void()> prefetch;
+      if (_pipeline_enabled && group_index+1<folded_jobs.size())
+      {
+        const auto next = jobs[folded_jobs[group_index+1].front()].folded;
+        prefetch = [&,next]
+        {
+          PrefetchedCsr prepared;
+          prepared.point = next;
+          prepared.dimension = assemble_csr(next,prepared.rows,prepared.columns,prepared.values);
+          prepared.ready = true;
+          _prefetched = std::move(prepared);
+        };
+      }
+      compute_moments(jobs[group.front()].folded, requests, moment_seconds, computed, count, nullptr, prefetch);
       computed += group.size();
       if (save_requested)
         root_operation([&]
@@ -2794,7 +3063,8 @@ Kpm::do_solve()
         ", moments " + std::to_string(moment_seconds) +
         ", output " + std::to_string(output_seconds) +
         ", other " + std::to_string(std::max(0.0, elapsed_seconds(start) -
-            grid_seconds - assembly_seconds - moment_seconds - output_seconds)));
+            grid_seconds - assembly_seconds - moment_seconds - output_seconds +
+            kpm_profile_value(kpm::PipelineAssembly))));
   clean_empty_scratch();
 }
 
@@ -2834,27 +3104,46 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
   kpm::PhaseTimer reconstruction(kpm::Reconstruction);
   const int workers = worker_count(points.size());
   using EnergyVector = std::vector<double>;
-  std::vector<EnergyVector> idos_partials(workers, EnergyVector(_num_energies));
-  auto dos_work = idos_partials;
-  auto idos_work = idos_partials;
-  parallel_jobs(points.size(), workers, [&](std::size_t index, int worker)
-  {
-    const auto& k = points[index];
-    const auto& sample = *samples.at(k.cartesian);
-    auto& dos = dos_work[worker];
-    auto& idos = idos_work[worker];
-    const int status = kpm_reconstruct_dos(_num_moments, sample.moments.data(),
-        sample.center, sample.half_width, _num_energies, energies.data(), dos.data(), idos.data());
-    if (status != 0)
-      throw SolveFailedException(kpm_error(status));
-    for (int i = 0; i < _num_energies; ++i)
-      idos_partials[worker][i] += k.weight * idos[i];
-  });
-
   std::vector<double> idos_sum(_num_energies);
-  for (int worker = 0; worker < workers; ++worker)
-    for (int i = 0; i < _num_energies; ++i)
-      idos_sum[i] += idos_partials[worker][i];
+  const auto* reference = points.empty() ? nullptr : samples.at(points.front().cartesian);
+  const bool common_scale = reference && std::all_of(points.begin(), points.end(), [&](const KPoint& k)
+  {
+    const auto& sample = *samples.at(k.cartesian);
+    // Exact equality: no mixing of different Chebyshev energy coordinates.
+    return sample.center == reference->center && sample.half_width == reference->half_width;
+  });
+  if (common_scale)
+  {
+    std::vector<double> combined(_num_moments), unused(_num_energies);
+    for (const auto& k : points)
+    {
+      const auto& moments = samples.at(k.cartesian)->moments;
+      for (int m = 0; m < _num_moments; ++m) combined[m] += k.weight * moments[m];
+    }
+    const int status = kpm_reconstruct_jackson(_num_moments, combined.data(),
+        reference->center, reference->half_width, _num_energies, energies.data(),
+        unused.data(), idos_sum.data(), 2);
+    if (status) throw SolveFailedException(kpm_error(status));
+    kpm_profile_count(kpm::CommonDosReconstructions, 1);
+  }
+  else
+  {
+    std::vector<EnergyVector> idos_partials(workers, EnergyVector(_num_energies));
+    auto dos_work = idos_partials;
+    auto idos_work = idos_partials;
+    parallel_jobs(points.size(), workers, [&](std::size_t index, int worker)
+    {
+      const auto& k = points[index];
+      const auto& sample = *samples.at(k.cartesian);
+      auto& idos = idos_work[worker];
+      const int status = kpm_reconstruct_jackson(_num_moments, sample.moments.data(),
+          sample.center, sample.half_width, _num_energies, energies.data(), dos_work[worker].data(), idos.data(), 2);
+      if (status) throw SolveFailedException(kpm_error(status));
+      for (int i = 0; i < _num_energies; ++i) idos_partials[worker][i] += k.weight * idos[i];
+    });
+    for (int worker = 0; worker < workers; ++worker)
+      for (int i = 0; i < _num_energies; ++i) idos_sum[i] += idos_partials[worker][i];
+  }
 
   if (_use_tetrahedra)
   {
@@ -2920,8 +3209,8 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
     parallel_jobs(count, workers, [&](std::size_t i, int worker)
     {
       const auto& sample = *samples.at(path[first + i].cartesian);
-      const int status = kpm_reconstruct_dos(_num_moments, sample.moments.data(),
-          sample.center, sample.half_width, _num_energies, energies.data(), dos[i].data(), idos[worker].data());
+      const int status = kpm_reconstruct_jackson(_num_moments, sample.moments.data(),
+          sample.center, sample.half_width, _num_energies, energies.data(), dos[i].data(), idos[worker].data(), 1);
       if (status != 0)
         throw SolveFailedException(kpm_error(status));
     });
@@ -3464,6 +3753,9 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
     const MomentCache& samples, const std::vector<double>& energies, double& moment_seconds,
     double& output_seconds)
 {
+  // LDOS owns its prepared operator on the calling thread, not the prefetch
+  // worker. Release that worker's idle VRAM before allocating LDOS vectors.
+  if (_hamiltonian->get_communicator().rank() == 0) _gpu_worker.reset();
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = comm.rank() == 0;
   const std::vector<Atom> no_atoms;
@@ -3618,6 +3910,12 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
       if (_use_tetrahedra) queries.insert(queries.end(), vertices[k].edges.begin(), vertices[k].edges.end());
       const int max_workers = worker_count(std::min(batch_limit, count));
       std::vector<std::vector<double>> local_idos(max_workers, std::vector<double>(queries.size()));
+      // Own one compacted/scaled operator for this K, including GPU residency.
+      // Scope cleanup also runs if recurrence or reconstruction throws.
+      work_rows = std::move(rows);
+      work_columns = std::move(columns);
+      work_values = std::move(values);
+      struct OperatorScope { ~OperatorScope() { kpm_release_operator(); } } operator_scope;
       for (std::size_t first = 0; first < count; first += batch_limit)
       {
         kpm::PhaseTimer preparation(kpm::Prepare);
@@ -3628,9 +3926,6 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
         seeds.assign(width, _seed);
         for (std::size_t a = 0; a < width; ++a) starts[a] = _ldos_atoms[first + a] * orbitals + 1;
         moments.resize(width * _num_moments);
-        // The core compacts/scales its private CSR copy; preserve the raw H for
-        // subsequent batches. No H or recurrence vectors are retained per atom.
-        work_rows = rows; work_columns = columns; work_values = values;
         libMesh::Complex unused_value{};
         int unused_column = 1, no_color = 0;
         double center, half_width;
@@ -3641,7 +3936,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
             nonzeros ? work_columns.data() : &unused_column, nonzeros ? work_values.data() : &unused_value,
             _num_moments, orbitals, width, seeds.data(), _seed, &center, &half_width, moments.data(),
             _use_gpu, static_cast<int>(_cpu_parallel), error.data(), error.size(), -1, starts.data(),
-            &unused_value, orbitals, orbitals, _lanczos_steps, 1, &no_color, _use_bsr ? orbitals : 1);
+            &unused_value, orbitals, orbitals, _lanczos_steps, 1, &no_color, _use_bsr ? orbitals : 1, first == 0 ? 1 : 2, _gpu_devices, 0.0, 0.0);
         moment_seconds += elapsed_seconds(started);
         if (status) throw SolveFailedException(error.front() ? error.data() : kpm_error(status));
         kpm::PhaseTimer reconstruction(kpm::Reconstruction);

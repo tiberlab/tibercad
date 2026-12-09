@@ -4,8 +4,12 @@
 
 #include <cuda_runtime.h>
 #include <cuComplex.h>
+#include <cublas_v2.h>
+#include "KpmTaskWorker.h"
+#include <stdexcept>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstddef>
 #include <cmath>
@@ -88,6 +92,7 @@ namespace
       DeviceArray& operator=(const DeviceArray&) = delete;
 
       T* get() const { return _data; }
+      std::size_t capacity() const { return _capacity; }
 
       void upload(const void* data, std::size_t count, cudaStream_t stream) const
       {
@@ -101,24 +106,39 @@ namespace
       std::size_t _capacity = 0;
   };
 
+  struct KernelChoice
+  {
+    int n, degree, lanes, probes, separate, block_size, mirror, sorted, kernel;
+  };
+
   struct Workspace
   {
     Stream stream;
-    DeviceArray<int> rows, columns, mirror_rows, mirror_columns, mirror_entries, group, color;
+    DeviceArray<int> rows, columns, mirror_rows, mirror_columns, mirror_entries, group, color, row_order;
     DeviceArray<cuDoubleComplex> values, phase, current, previous;
     DeviceArray<double> diagonal, products, fused_products;
     DeviceArray<std::uint64_t> seeds;
     DeviceArray<double2> partial;
-    kpm::CudaEventPool events;
+    kpm::CudaEventPool events, tuning_events;
+    std::vector<KernelChoice> kernel_choices;
     cudaDeviceProp properties{};
-    int device = 0;
+    cublasHandle_t bounds_blas = nullptr;
+    int device = 0, kernel_timeout = 0;
+    bool operator_ready = false, operator_blocks = false, operator_sorted = false;
+    std::uint64_t operator_epoch = ~std::uint64_t(0);
+    int operator_n = 0, operator_nnz = 0, operator_block_size = 1;
+    std::size_t operator_rows = 0, operator_columns = 0, operator_values = 0;
     Workspace()
     {
       check_cuda(cudaGetDevice(&device), "inspect workspace device");
       check_cuda(cudaGetDeviceProperties(&properties, device), "inspect workspace limits");
+      check_cuda(cudaDeviceGetAttribute(&kernel_timeout,cudaDevAttrKernelExecTimeout,device),
+          "inspect kernel watchdog");
     }
+    ~Workspace() { if (bounds_blas) cublasDestroy(bounds_blas); }
   };
   thread_local std::unique_ptr<Workspace> workspace;
+  thread_local std::uint64_t operator_epoch = 0;
 
   void release_workspace()
   {
@@ -138,6 +158,33 @@ namespace
     return *workspace;
   }
 
+  double device_bandwidth(int device)
+  {
+    // Attribute APIs remain available when CUDA 13 removes legacy struct fields.
+    int clock=0,bits=0;
+    check_cuda(cudaDeviceGetAttribute(&clock,cudaDevAttrMemoryClockRate,device),"inspect GPU memory clock");
+    check_cuda(cudaDeviceGetAttribute(&bits,cudaDevAttrGlobalMemoryBusWidth,device),"inspect GPU memory bus");
+    return std::max(1.0,static_cast<double>(clock)*bits);
+  }
+
+  struct DeviceWorkers
+  {
+    std::vector<std::pair<int,std::unique_ptr<kpm::TaskWorker>>> workers;
+    std::vector<std::pair<int,double>> rates;
+    int dimension = 0;
+    kpm::TaskWorker& get(int device)
+    {
+      for (auto& entry : workers) if (entry.first == device) return *entry.second;
+      std::unique_ptr<kpm::TaskWorker> worker(new kpm::TaskWorker(
+          [device] { check_cuda(cudaSetDevice(device), "select secondary GPU"); },
+          [] { release_workspace(); }));
+      workers.emplace_back(device, std::move(worker));
+      return *workers.back().second;
+    }
+  };
+  thread_local std::unique_ptr<DeviceWorkers> secondary_workers;
+  thread_local bool multi_gpu_disabled = false;
+
   struct SparseMatrix
   {
     const int* rows;
@@ -147,7 +194,9 @@ namespace
     const int* mirror_rows;
     const int* mirror_columns;
     const int* mirror_entries;
-    int block_size;
+    int block_size, nonzeros;
+    std::size_t shared_limit;
+    const int* row_order = nullptr;
   };
 
   struct BlockCsr
@@ -242,6 +291,27 @@ namespace
     return bsr;
   }
 
+  // Share host BSR conversion among GPU replicas. Release its storage after
+  // every consumer has completed upload (or reused an existing device copy).
+  struct SharedBlocks
+  {
+    explicit SharedBlocks(int consumers):remaining(consumers){}
+    std::once_flag once;
+    BlockCsr data;
+    std::exception_ptr error;
+    std::atomic<int> remaining;
+    const BlockCsr& get(const std::function<BlockCsr()>& build)
+    {
+      std::call_once(once,[&] {try{data=build();}catch(...){error=std::current_exception();}});
+      if(error)std::rethrow_exception(error);
+      return data;
+    }
+    void consumed()
+    {
+      if(remaining.fetch_sub(1,std::memory_order_acq_rel)==1)data=BlockCsr();
+    }
+  };
+
   __host__ __device__ std::uint64_t next_random_state(std::uint64_t state)
   {
     // The same xorshift64 stream as in ChebyshevKpm.f90.
@@ -274,6 +344,28 @@ namespace
     std::uint64_t result = 0;
     for (int byte = 0; byte < 8; ++byte) result ^= table[byte][(state >> (byte * 8)) & 255];
     return result;
+  }
+
+  // Exact jump in the same xorshift stream, used only to partition probes.
+  // powers[p] represents 2**p RNG steps over GF(2).
+  std::uint64_t jump_random_state(std::uint64_t state, std::uint64_t steps)
+  {
+    const auto apply = [](const std::array<std::uint64_t,64>& basis, std::uint64_t x)
+    {
+      std::uint64_t result=0;
+      for(int bit=0;bit<64;++bit) if(x & (std::uint64_t(1)<<bit)) result^=basis[bit];
+      return result;
+    };
+    static const auto powers = [apply]
+    {
+      std::array<std::array<std::uint64_t,64>,64> result{};
+      for(int bit=0;bit<64;++bit) result[0][bit]=next_random_state(std::uint64_t(1)<<bit);
+      for(int p=1;p<64;++p) for(int bit=0;bit<64;++bit)
+        result[p][bit]=apply(result[p-1],result[p-1][bit]);
+      return result;
+    }();
+    for(int p=0;steps;++p,steps>>=1) if(steps & 1) state=apply(powers[p],state);
+    return state;
   }
 
   __global__ void fill_probes(int n, int lanes, int probes, std::size_t seed_count,
@@ -411,7 +503,7 @@ namespace
     return sum;
   }
 
-  template <int Lanes>
+  template <int Lanes, bool Sorted = false>
   __global__ void advance_probes(SparseMatrix matrix, int n, int probes, bool first_step,
       bool separate_projections, const cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial)
   {
@@ -423,8 +515,9 @@ namespace
 
     if (lane < probes)
     {
-      for (std::size_t row = first_row; row < static_cast<std::size_t>(n); row += stride)
+      for (std::size_t slot = first_row; slot < static_cast<std::size_t>(n); slot += stride)
       {
+        const auto row = Sorted ? static_cast<std::size_t>(matrix.row_order[slot]) : slot;
         const auto index = row * Lanes + lane;
         const auto input = current[index];
         auto sum = sparse_product<Lanes>(matrix, row, current, lane);
@@ -452,6 +545,134 @@ namespace
       const auto sums = block_sum(products);
       if (threadIdx.x == 0)
         partial[blockIdx.x] = sums;
+    }
+  }
+
+  // Split long CSR rows across disjoint entry groups; retain independent probes.
+  template <int Lanes, int Workers, bool Sorted = false>
+  __global__ void advance_cooperative_probes(SparseMatrix matrix, int n, int probes, bool first_step,
+      bool separate_projections, const cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial)
+  {
+    constexpr int row_teams = threads / (Lanes * Workers);
+    __shared__ cuDoubleComplex sums[threads];
+    const int lane = threadIdx.x % Lanes;
+    const int worker = (threadIdx.x / Lanes) % Workers;
+    const int local_row = threadIdx.x / (Lanes * Workers);
+    double2 products = make_double2(0.0, 0.0);
+    for (std::size_t base = static_cast<std::size_t>(blockIdx.x) * row_teams;
+        base < static_cast<std::size_t>(n); base += static_cast<std::size_t>(gridDim.x) * row_teams)
+    {
+      const auto slot = base + local_row;
+      const auto row = Sorted && slot < static_cast<std::size_t>(n) ?
+          static_cast<std::size_t>(matrix.row_order[slot]) : slot;
+      auto sum = make_cuDoubleComplex(0.0, 0.0);
+      if (row < static_cast<std::size_t>(n) && lane < probes)
+      {
+        if (worker == 0)
+        {
+          const auto input = current[row * Lanes + lane];
+          sum = make_cuDoubleComplex(matrix.diagonal[row] * input.x, matrix.diagonal[row] * input.y);
+        }
+        for (int entry = matrix.rows[row] - 1 + worker; entry < matrix.rows[row + 1] - 1; entry += Workers)
+          sum = cuCadd(sum, cuCmul(matrix.values[entry],
+              current[static_cast<std::size_t>(matrix.columns[entry] - 1) * Lanes + lane]));
+        if (matrix.mirror_rows)
+          for (int entry = matrix.mirror_rows[row] - 1 + worker;
+              entry < matrix.mirror_rows[row + 1] - 1; entry += Workers)
+            sum = cuCadd(sum, cuCmul(cuConj(matrix.values[matrix.mirror_entries[entry] - 1]),
+                current[static_cast<std::size_t>(matrix.mirror_columns[entry] - 1) * Lanes + lane]));
+      }
+      sums[threadIdx.x] = sum;
+      __syncthreads();
+      if (worker == 0 && row < static_cast<std::size_t>(n) && lane < probes)
+      {
+        for (int other = 1; other < Workers; ++other)
+          sum = cuCadd(sum, sums[threadIdx.x + other * Lanes]);
+        const auto index = row * Lanes + lane;
+        const auto input = current[index];
+        if (!first_step)
+        {
+          const auto old = previous[index];
+          sum = make_cuDoubleComplex(2.0 * sum.x - old.x, 2.0 * sum.y - old.y);
+        }
+        previous[index] = sum;
+        products.x += input.x * sum.x + input.y * sum.y;
+        products.y += sum.x * sum.x + sum.y * sum.y;
+      }
+      __syncthreads();
+    }
+    if (separate_projections)
+    {
+      const auto total = block_sum<Lanes>(products);
+      if (threadIdx.x < Lanes) partial[blockIdx.x * Lanes + lane] = total;
+    }
+    else
+    {
+      const auto total = block_sum(products);
+      if (threadIdx.x == 0) partial[blockIdx.x] = total;
+    }
+  }
+
+  // A CTA owns a tile of orbital rows and independent probe lanes.
+  // Cache each neighbor atom's probe block once in shared memory and reuse it
+  // across all orbital rows in the tile. The matrix remains double complex.
+  template <int Lanes>
+  __global__ void advance_block_probes(SparseMatrix matrix, int n, int probes, bool first_step,
+      bool separate_projections, const cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial)
+  {
+    extern __shared__ cuDoubleComplex neighbor[];
+    constexpr int row_lanes = threads / Lanes;
+    const int lane = threadIdx.x % Lanes;
+    const int local_row = threadIdx.x / Lanes;
+    const int size = matrix.block_size;
+    const int tiles = 1 + (size - 1) / row_lanes;
+    const std::size_t groups = static_cast<std::size_t>(n / size) * tiles;
+    double2 products = make_double2(0.0, 0.0);
+    for (std::size_t group = blockIdx.x; group < groups; group += gridDim.x)
+    {
+      const auto block = group / tiles;
+      const int orbital = (group % tiles) * row_lanes + local_row;
+      const auto row = block * size + orbital;
+      const bool active = orbital < size && lane < probes;
+      auto sum = make_cuDoubleComplex(0.0, 0.0);
+      for (int entry = matrix.rows[block]; entry < matrix.rows[block + 1]; ++entry)
+      {
+        const auto col = static_cast<std::size_t>(matrix.columns[entry]) * size;
+        for (int i = threadIdx.x; i < size * Lanes; i += threads)
+          neighbor[i] = i % Lanes < probes ? current[col * Lanes + i] : make_cuDoubleComplex(0.0, 0.0);
+        __syncthreads();
+        if (active)
+        {
+          const auto* values = matrix.values +
+              (static_cast<std::size_t>(entry) * size + orbital) * size;
+          for (int j = 0; j < size; ++j)
+            sum = cuCadd(sum, cuCmul(values[j], neighbor[j * Lanes + lane]));
+        }
+        __syncthreads(); // All readers finish before the next neighbor overwrites it.
+      }
+      if (active)
+      {
+        const auto index = row * Lanes + lane;
+        const auto input = current[index];
+        if (!first_step)
+        {
+          const auto old = previous[index];
+          sum = make_cuDoubleComplex(2.0 * sum.x - old.x, 2.0 * sum.y - old.y);
+        }
+        previous[index] = sum;
+        products.x += input.x * sum.x + input.y * sum.y;
+        products.y += sum.x * sum.x + sum.y * sum.y;
+      }
+    }
+    if (separate_projections)
+    {
+      const auto sums = block_sum<Lanes>(products);
+      if (threadIdx.x < Lanes) partial[blockIdx.x * Lanes + lane] = sums;
+    }
+    else
+    {
+      const auto sums = block_sum(products);
+      if (threadIdx.x == 0) partial[blockIdx.x] = sums;
     }
   }
 
@@ -490,16 +711,93 @@ namespace
       double* products, cudaStream_t stream)
   {
     const auto rows_per_block = threads / Lanes;
-    const int blocks = std::min(max_blocks, 1 + (n - 1) / rows_per_block);
+    const std::size_t shared_bytes = static_cast<std::size_t>(matrix.block_size) * Lanes * sizeof(cuDoubleComplex);
+    const bool tiled = matrix.block_size > 1 && Lanes >= 4 &&
+        shared_bytes + (threads / warp_size) * (Lanes + 1) * sizeof(double2) <= matrix.shared_limit;
+    const auto block_count = [&](int kernel)
+    {
+      const int workers = kernel == 6 ? 2 : (kernel == 2 || kernel == 4 ? kernel : 1);
+      const auto groups = kernel == 1 ? static_cast<std::size_t>(n / matrix.block_size) *
+          (1 + (matrix.block_size - 1) / rows_per_block) :
+          static_cast<std::size_t>(1 + (n - 1) / (rows_per_block / workers));
+      return static_cast<int>(std::min<std::size_t>(max_blocks, groups));
+    };
+    const auto launch = [&](int kernel, bool first_step, double2* destination)
+    {
+      const auto blocks = block_count(kernel);
+      if (kernel == 1)
+        advance_block_probes<Lanes><<<blocks, threads, shared_bytes, stream>>>(matrix, n, probes, first_step,
+            projections > 1, current, previous, destination);
+      else if (kernel == 2)
+        advance_cooperative_probes<Lanes, 2><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
+            projections > 1, current, previous, destination);
+      else if (kernel == 4)
+        advance_cooperative_probes<Lanes, 4><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
+            projections > 1, current, previous, destination);
+      else if (kernel == 5)
+        advance_probes<Lanes,true><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
+            projections > 1, current, previous, destination);
+      else if (kernel == 6)
+        advance_cooperative_probes<Lanes,2,true><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
+            projections > 1, current, previous, destination);
+      else
+        advance_probes<Lanes><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
+            projections > 1, current, previous, destination);
+      check_cuda(cudaGetLastError(), "launch Chebyshev recurrence");
+    };
+    int kernel = 0;
     const int num_steps = num_moments / 2;
+    if (num_steps >= 64)
+    {
+      auto& work = get_workspace();
+      // This key reuses only a performance choice, never matrix values/pattern.
+      const int average = static_cast<int>((static_cast<std::size_t>(matrix.nonzeros) *
+          (matrix.mirror_rows ? 2 : 1) + n) / n);
+      int degree = 1;
+      while (degree < average && degree < (1 << 29)) degree *= 2;
+      const auto found = std::find_if(work.kernel_choices.begin(), work.kernel_choices.end(),
+          [&](const KernelChoice& c) { return c.n == n && c.degree == degree && c.lanes == Lanes &&
+              c.probes == probes && c.separate == (projections > 1) &&
+              c.block_size == matrix.block_size && c.mirror == (matrix.mirror_rows != nullptr) &&
+              c.sorted == (matrix.row_order != nullptr); });
+      if (found != work.kernel_choices.end()) kernel = found->kernel;
+      else
+      {
+        kpm::PhaseTimer tuning(kpm::GpuTune);
+        // Trials read the same probes and overwrite first-step scratch only.
+        // No RNG advance, moment accumulation or current-vector mutation.
+        const std::array<int, 5> candidates{{0, matrix.block_size > 1 ? 1 : 2, 4, 5, 6}};
+        const int count = matrix.block_size > 1 ? (tiled ? 2 : 1) : (matrix.row_order ? 5 : 3);
+        float best = std::numeric_limits<float>::max();
+        const auto start = work.tuning_events.at(0);
+        const auto stop = work.tuning_events.at(1);
+        for (int candidate = 0; candidate < count; ++candidate)
+        {
+          launch(candidates[candidate], true, partial);
+          check_cuda(cudaEventRecord(start, stream), "start sparse kernel selection");
+          for (int repeat = 0; repeat < 3; ++repeat) launch(candidates[candidate], true, partial);
+          check_cuda(cudaEventRecord(stop, stream), "stop sparse kernel selection");
+          check_cuda(cudaEventSynchronize(stop), "finish sparse kernel selection");
+          float milliseconds = 0;
+          check_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "time sparse kernel selection");
+          kpm_profile_count(kpm::Launches, 4);
+          if (milliseconds < best * 0.95f) { best = milliseconds; kernel = candidates[candidate]; }
+        }
+        if (work.kernel_choices.size() == 8) work.kernel_choices.erase(work.kernel_choices.begin());
+        work.kernel_choices.push_back({n, degree, Lanes, probes, projections > 1,
+            matrix.block_size, matrix.mirror_rows != nullptr, matrix.row_order != nullptr, kernel});
+      }
+    }
+    const int blocks = block_count(kernel);
+    if (kernel == 1) kpm_profile_count(kpm::BsrTiledBatches, 1);
+    if (kernel == 2 || kernel == 4 || kernel == 6) kpm_profile_count(kpm::CsrCooperativeBatches, 1);
+    if (kernel == 5 || kernel == 6) kpm_profile_count(kpm::CsrSortedBatches,1);
     const int partial_lanes = projections > 1 ? Lanes : 1;
     kpm_profile_count(kpm::Launches, num_steps + (num_steps + steps_per_reduction - 1) / steps_per_reduction);
     for (int step = 1; step <= num_steps; ++step)
     {
       const int slot = (step - 1) % steps_per_reduction;
-      advance_probes<Lanes><<<blocks, threads, 0, stream>>>(matrix, n, probes, step == 1,
-          projections > 1, current, previous, partial + slot * blocks * partial_lanes);
-      check_cuda(cudaGetLastError(), "launch Chebyshev recurrence");
+      launch(kernel, step == 1, partial + slot * blocks * partial_lanes);
       std::swap(current, previous);
 
       if (slot + 1 == steps_per_reduction || step == num_steps)
@@ -626,18 +924,40 @@ namespace
       const double* diagonal, const int* mirror_rows, const int* mirror_columns,
       const int* mirror_entries, int num_moments, int num_probes, int projections, const std::int64_t* initial_seeds,
       double* moments, int groups, const int* group, const void* phase, int orbitals_per_atom,
-      double trace_weight, int color_period, const int* color, int block_size)
+      double trace_weight, int color_period, const int* color, int block_size, bool reuse_operator, int probe_offset = 0, std::uint64_t epoch = 0,
+      SharedBlocks* shared_blocks = nullptr)
   {
-    kpm::PhaseTimer whole(kpm::GpuWall);
+    kpm::PhaseTimer whole(kpm::GpuWork);
     kpm::PhaseTimer setup(kpm::GpuSetup);
     auto& work = get_workspace();
     const auto queue = work.stream.get();
-    auto bsr = pack_blocks(n, block_size, nnz, rows, columns, values, diagonal,
-        mirror_rows, mirror_columns, mirror_entries);
-    const bool use_blocks = !bsr.rows.empty();
-    const auto row_count = use_blocks ? bsr.rows.size() : static_cast<std::size_t>(n) + 1;
-    const auto column_count = use_blocks ? bsr.columns.size() : static_cast<std::size_t>(nnz);
-    const auto value_count = use_blocks ? bsr.values.size() : static_cast<std::size_t>(nnz);
+    const bool resident = reuse_operator && work.operator_ready && work.operator_epoch == epoch && work.operator_n == n &&
+        work.operator_nnz == nnz && work.operator_block_size == block_size;
+    BlockCsr local_bsr;
+    const BlockCsr* bsr=&local_bsr;
+    if (!resident)
+    {
+      work.operator_ready = false;
+      const auto pack=[&] {return pack_blocks(n,block_size,nnz,rows,columns,values,diagonal,
+          mirror_rows,mirror_columns,mirror_entries);};
+      if(shared_blocks)bsr=&shared_blocks->get(pack);
+      else local_bsr=pack();
+    }
+    const bool use_blocks = resident ? work.operator_blocks : !bsr->rows.empty();
+    const auto row_count = resident ? work.operator_rows :
+        (use_blocks ? bsr->rows.size() : static_cast<std::size_t>(n) + 1);
+    const auto column_count = resident ? work.operator_columns :
+        (use_blocks ? bsr->columns.size() : static_cast<std::size_t>(nnz));
+    const auto value_count = resident ? work.operator_values :
+        (use_blocks ? bsr->values.size() : static_cast<std::size_t>(nnz));
+    kpm_profile_count(use_blocks ? kpm::BsrCalls : kpm::CsrCalls, 1);
+    if (!use_blocks && block_size > 1) kpm_profile_count(kpm::BsrFallbacks, 1);
+    if (resident) kpm_profile_count(kpm::GpuOperatorReuses, 1);
+    else if (use_blocks)
+    {
+      kpm_profile_count(kpm::BsrStoredEntries, value_count);
+      kpm_profile_count(kpm::BsrLogicalEntries, static_cast<long long>(nnz) * (mirror_rows ? 2 : 1) + n);
+    }
     const std::size_t diagonal_count = use_blocks ? 0 : n;
     const std::size_t mirror_size = !use_blocks && mirror_rows ? nnz : 0;
     const std::size_t mirror_row_count = mirror_size > 0 ? row_count : 0;
@@ -654,16 +974,47 @@ namespace
     work.mirror_columns.reserve(mirror_size); work.mirror_entries.reserve(mirror_size);
     work.group.reserve(projected_rows); work.phase.reserve(phase_count);
     work.color.reserve(colored_rows); work.products.reserve(moment_count);
+    // SELL-sigma's local row-length grouping without padding or a physical
+    // basis permutation. All vector/phase/orbital indices stay unchanged.
+    std::vector<int> scheduled_rows;
+    bool ordered=resident&&work.operator_sorted;
+    if(!resident) {
+      work.operator_sorted=false;
+      if(!use_blocks && n>=16384) {
+        const auto degree=[&](int row){
+          return rows[row+1]-rows[row]+(mirror_rows?mirror_rows[row+1]-mirror_rows[row]:0);
+        };
+        int smallest=std::numeric_limits<int>::max(),largest=0;
+        for(int row=0;row<n;++row){const int d=degree(row);smallest=std::min(smallest,d);largest=std::max(largest,d);}
+        if(largest-smallest>8) {
+          scheduled_rows.resize(n);
+          for(int row=0;row<n;++row)scheduled_rows[row]=row;
+          constexpr int sigma=256;
+          for(int first=0;first<n;first+=sigma)
+            std::stable_sort(scheduled_rows.begin()+first,scheduled_rows.begin()+std::min(n,first+sigma),
+                [&](int a,int b){return degree(a)>degree(b);});
+          ordered=true;
+        }
+      }
+    }
+    work.row_order.reserve(ordered?n:0);
     const SparseMatrix matrix{work.rows.get(), work.columns.get(), work.values.get(), work.diagonal.get(),
       mirror_size ? work.mirror_rows.get() : nullptr, mirror_size ? work.mirror_columns.get() : nullptr,
-      mirror_size ? work.mirror_entries.get() : nullptr, use_blocks ? block_size : 1};
+      mirror_size ? work.mirror_entries.get() : nullptr, use_blocks ? block_size : 1,
+      nnz, work.properties.sharedMemPerBlock, ordered?work.row_order.get():nullptr};
 
     std::size_t free_device_bytes, total_device_bytes;
     check_cuda(cudaMemGetInfo(&free_device_bytes, &total_device_bytes), "query device memory");
+    // Previously allocated scratch is reusable/reclaimable, not unavailable
+    // external memory. Without this credit the batch width can halve at every K.
+    const auto scratch_bytes=(work.current.capacity()+work.previous.capacity())*sizeof(cuDoubleComplex) +
+        work.seeds.capacity()*sizeof(std::uint64_t) + work.partial.capacity()*sizeof(double2) +
+        work.fused_products.capacity()*sizeof(double);
+    const auto usable_device_bytes=free_device_bytes+scratch_bytes;
     const auto shared_bytes = 2 * static_cast<std::size_t>(n) * sizeof(cuDoubleComplex);
     const auto fused_probe_bytes = static_cast<std::size_t>(num_moments) * sizeof(double) +
         static_cast<std::size_t>(chunks) * sizeof(std::uint64_t);
-    const auto fused_budget = std::min<std::size_t>(64u * 1024u * 1024u, free_device_bytes / 4);
+    const auto fused_budget = std::min<std::size_t>(64u * 1024u * 1024u, usable_device_bytes / 4);
     // One block per probe should not replace a well-occupied streamed
     // multiply with only a handful of blocks for a relatively large matrix.
     const bool enough_probes = total_probes >= std::max(1, work.properties.multiProcessorCount / 2);
@@ -671,7 +1022,7 @@ namespace
     const bool fused = n <= 1024 && value_count <= 65536 && (tiny_matrix || enough_probes) &&
         shared_bytes + 256 <= work.properties.sharedMemPerBlock &&
         shared_bytes + 256 <= work.properties.sharedMemPerMultiprocessor / 2 &&
-        !work.properties.kernelExecTimeoutEnabled && fused_probe_bytes <= fused_budget;
+        !work.kernel_timeout && fused_probe_bytes <= fused_budget;
     int batch_limit;
     std::size_t max_lanes;
     if (fused)
@@ -690,7 +1041,7 @@ namespace
           steps_per_reduction * max_blocks * sizeof(double2);
       batch_limit = max_probe_lanes;
       while (batch_limit > 1 &&
-          static_cast<std::size_t>(probe_lanes(std::min(total_probes, batch_limit))) > free_device_bytes / 2 / lane_bytes)
+          static_cast<std::size_t>(probe_lanes(std::min(total_probes, batch_limit))) > usable_device_bytes / 2 / lane_bytes)
         batch_limit /= 2;
       max_lanes = probe_lanes(std::min(total_probes, batch_limit));
       work.fused_products.reserve(0);
@@ -703,26 +1054,44 @@ namespace
     std::vector<std::uint64_t> seeds(groups < 0 ? 0 : static_cast<std::size_t>(chunks) * max_lanes);
     std::vector<std::uint64_t> states(initial_seeds, initial_seeds + projections);
     auto cycle_seeds = states;
+    if (groups >= 0 && probe_offset > 0)
+    {
+      const auto skipped = static_cast<std::uint64_t>(probe_offset / color_period) * random_size;
+      for (int projection=0;projection<projections;++projection)
+      {
+        cycle_seeds[projection]=jump_random_state(states[projection],skipped);
+        states[projection]=cycle_seeds[projection];
+        if (probe_offset % color_period)
+          states[projection]=jump_random_state(states[projection],random_size);
+      }
+    }
+    const int global_offset=probe_offset * projections;
     setup.stop();
 
     kpm::CudaTimeline timeline(queue, work.events);
     timeline.begin(kpm::GpuUpload);
-    work.rows.upload(use_blocks ? bsr.rows.data() : rows, row_count, queue);
-    work.columns.upload(use_blocks ? bsr.columns.data() : columns, column_count, queue);
-    work.values.upload(use_blocks ? static_cast<const void*>(bsr.values.data()) : values, value_count, queue);
-    work.diagonal.upload(diagonal, diagonal_count, queue);
-    work.mirror_rows.upload(mirror_rows, mirror_row_count, queue);
-    work.mirror_columns.upload(mirror_columns, mirror_size, queue);
-    work.mirror_entries.upload(mirror_entries, mirror_size, queue);
+    if (!resident)
+    {
+      work.rows.upload(use_blocks ? bsr->rows.data() : rows, row_count, queue);
+      work.columns.upload(use_blocks ? bsr->columns.data() : columns, column_count, queue);
+      work.values.upload(use_blocks ? static_cast<const void*>(bsr->values.data()) : values, value_count, queue);
+      work.diagonal.upload(diagonal, diagonal_count, queue);
+      work.mirror_rows.upload(mirror_rows, mirror_row_count, queue);
+      work.mirror_columns.upload(mirror_columns, mirror_size, queue);
+      work.mirror_entries.upload(mirror_entries, mirror_size, queue);
+      work.row_order.upload(scheduled_rows.data(),scheduled_rows.size(),queue);
+      work.operator_sorted=ordered;
+    }
     work.group.upload(group, projected_rows, queue);
     work.phase.upload(phase, phase_count, queue);
     work.color.upload(color, colored_rows, queue);
     timeline.end();
-    if (use_blocks)
+    if (use_blocks && !resident)
     {
       check_cuda(cudaStreamSynchronize(queue), "finish sparse matrix upload");
-      bsr = {}; // Do not retain an extra O(nnz) host matrix during recurrence.
     }
+    if(shared_blocks)shared_blocks->consumed();
+    else local_bsr=BlockCsr(); // Do not retain another host H during recurrence.
     check_cuda(cudaMemsetAsync(work.products.get(), 0, moment_count * sizeof(double), queue), "clear moment sums");
 
     for (int first_probe = 0; first_probe < total_probes; )
@@ -737,7 +1106,7 @@ namespace
         {
           const int probe = first_probe + lane;
           const int projection = probe % projections;
-          const bool new_cycle = (probe / projections) % color_period == 0;
+          const bool new_cycle = (probe / projections + probe_offset) % color_period == 0;
           if (new_cycle) cycle_seeds[projection] = states[projection];
           auto lane_state = cycle_seeds[projection];
           for (int chunk = 0; chunk < chunks; ++chunk)
@@ -761,7 +1130,7 @@ namespace
       if (fused)
       {
         fused_probes<<<probes, threads, shared_bytes, queue>>>(matrix, n, probes, num_moments,
-            first_probe, projections, groups, work.group.get(), work.phase.get(), atoms, orbitals_per_atom,
+            global_offset + first_probe, projections, groups, work.group.get(), work.phase.get(), atoms, orbitals_per_atom,
             work.seeds.get(), work.color.get(), color_period, std::sqrt(trace_weight), work.fused_products.get());
         check_cuda(cudaGetLastError(), "launch fused Chebyshev recurrence");
         const auto blocks = std::min<std::size_t>(max_blocks, 1 + (moment_count - 1) / threads);
@@ -776,7 +1145,7 @@ namespace
         {
           const auto count = static_cast<std::size_t>(n) * lanes;
           basis_probes<<<1 + (count - 1) / threads, threads, 0, queue>>>(count, lanes, probes, projections,
-              first_probe, work.group.get(), std::sqrt(trace_weight), work.current.get());
+              global_offset + first_probe, work.group.get(), std::sqrt(trace_weight), work.current.get());
           check_cuda(cudaGetLastError(), "launch exact local basis initialization");
           kpm_profile_count(kpm::Launches, 1);
         }
@@ -785,7 +1154,7 @@ namespace
           const auto seed_count = static_cast<std::size_t>(chunks) * lanes;
           fill_probes<<<1 + (seed_count - 1) / threads, threads, 0, queue>>>(random_size, lanes, probes, seed_count,
               work.seeds.get(), groups > 0 ? work.previous.get() : work.current.get(),
-              work.color.get(), color_period, first_probe);
+              work.color.get(), color_period, global_offset + first_probe);
           check_cuda(cudaGetLastError(), "launch random probe initialization");
           kpm_profile_count(kpm::Launches, 1);
           if (groups > 0)
@@ -837,6 +1206,15 @@ namespace
         cudaMemcpyDeviceToHost, queue), "copy moment sums to host");
     timeline.end();
     timeline.collect(); // Final wait; never synchronize once per polynomial order.
+    work.operator_n = n;
+    work.operator_nnz = nnz;
+    work.operator_block_size = block_size;
+    work.operator_blocks = use_blocks;
+    work.operator_rows = row_count;
+    work.operator_columns = column_count;
+    work.operator_values = value_count;
+    work.operator_epoch = epoch;
+    work.operator_ready = true;
     for (int projection = 0; projection < projections; ++projection)
       normalize_products(moments + static_cast<std::size_t>(projection) * num_moments,
           num_moments, num_probes, trace_weight);
@@ -845,6 +1223,8 @@ namespace
 
 extern "C" void kpm_cuda_release_workspace()
 {
+  secondary_workers.reset();
+  multi_gpu_disabled=false;
   release_workspace();
 }
 
@@ -887,18 +1267,106 @@ extern "C" int kpm_cuda_device(char* error, int error_size)
   return 0;
 }
 
+extern "C" void kpm_cuda_invalidate_operator()
+{
+  // Do not initialize CUDA just to discard an empty host scope.
+  ++operator_epoch;
+  if (workspace) workspace->operator_ready = false;
+}
+
 extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* columns,
     const void* values, const double* diagonal, const int* mirror_rows, const int* mirror_columns,
     const int* mirror_entries, int num_moments, int num_probes, int projections, const std::int64_t* seeds,
     double* moments, char* error, int error_size,
     int groups, const int* group, const void* phase, int orbitals_per_atom, double trace_weight,
-    int color_period, const int* color, int block_size)
+    int color_period, const int* color, int block_size, int reuse_operator, int device_count)
 {
+  kpm::PhaseTimer whole(kpm::GpuWall);
   try
   {
+    const auto epoch=operator_epoch;
+    int selected=0,visible=1;
+    check_cuda(cudaGetDevice(&selected),"inspect primary GPU");
+    check_cuda(cudaGetDeviceCount(&visible),"inspect visible GPUs");
+    int count=device_count==0?visible:std::min(device_count,visible);
+    // Amortize replication/setup, and bound additional host moment tables.
+    const auto length=static_cast<std::size_t>(num_moments)*projections;
+    const auto bytes=length*sizeof(double);
+    const auto host_limit=std::size_t(256)*1024*1024;
+    count=std::min<int>(count,static_cast<int>(std::min<std::size_t>(visible,1+host_limit/bytes)));
+    count=std::min(count,num_probes/4);
+    if(n<16384 || multi_gpu_disabled)count=1;
+    if(count>1)
+    {
+      try
+      {
+        if(!secondary_workers)secondary_workers.reset(new DeviceWorkers);
+        auto& pool=*secondary_workers;
+        if(pool.dimension!=n){pool.dimension=n;pool.rates.clear();}
+        std::vector<int> devices{selected};
+        for(int device=0;device<visible && static_cast<int>(devices.size())<count;++device)
+          if(device!=selected)devices.push_back(device);
+        std::vector<double> weights(count),elapsed(count);
+        double total_weight=0;
+        for(int i=0;i<count;++i)
+        {
+          weights[i]=device_bandwidth(devices[i]);
+          const auto prior=std::find_if(pool.rates.begin(),pool.rates.end(),
+              [&](const std::pair<int,double>& rate){return rate.first==devices[i];});
+          if(prior!=pool.rates.end())weights[i]=prior->second;
+        }
+        // Never mix measured rates with bandwidth units for newly added devices.
+        if(pool.rates.size()!=static_cast<std::size_t>(count))
+          for(int i=0;i<count;++i)weights[i]=device_bandwidth(devices[i]);
+        for(double w:weights)total_weight+=w;
+        std::vector<int> probes(count,1),offset(count,0);
+        int remainder=num_probes-count;
+        for(int i=0;i<count;++i)probes[i]+=static_cast<int>(std::floor(remainder*weights[i]/total_weight));
+        std::int64_t assigned=0;for(int p:probes)assigned+=p;
+        for(int i=0;assigned>num_probes;i=(i+1)%count)if(probes[i]>1){--probes[i];--assigned;}
+        for(int i=0;assigned<num_probes;++i,++assigned)++probes[i%count];
+        for(int i=1;i<count;++i)offset[i]=offset[i-1]+probes[i-1];
+        SharedBlocks packed(count);
+        std::vector<std::vector<double>> pieces(count);
+        for(int i=1;i<count;++i)pieces[i].resize(length);
+        std::vector<std::future<int>> futures;futures.reserve(count-1);
+        // Wait even when primary compute/worker startup throws; no worker can
+        // outlive the host CSR, phase table or piece buffers it reads/writes.
+        const auto compute=[&](int i)
+        {
+          const auto start=kpm_wall_seconds();
+          compute_moments(n,nnz,rows,columns,values,diagonal,mirror_rows,mirror_columns,
+              mirror_entries,num_moments,probes[i],projections,seeds,i?pieces[i].data():moments,
+              groups,group,phase,orbitals_per_atom,trace_weight,color_period,color,block_size,
+              reuse_operator!=0,offset[i],epoch,block_size>1?&packed:nullptr);
+          elapsed[i]=std::max(1e-9,kpm_wall_seconds()-start);return 0;
+        };
+        struct WaitAll {std::vector<std::future<int>>& jobs;~WaitAll(){for(auto& f:jobs)if(f.valid())f.wait();}} wait{futures};
+        for(int i=1;i<count;++i)futures.push_back(pool.get(devices[i]).submit([&,i]{return compute(i);}));
+        compute(0);
+        for(auto& f:futures)f.get();
+        for(std::size_t m=0;m<length;++m)
+        {
+          long double sum=static_cast<long double>(moments[m])*probes[0];
+          for(int i=1;i<count;++i)sum+=static_cast<long double>(pieces[i][m])*probes[i];
+          moments[m]=static_cast<double>(sum/num_probes);
+        }
+        for(int p=0;p<projections;++p)moments[static_cast<std::size_t>(p)*num_moments]=trace_weight;
+        pool.rates.clear();
+        for(int i=0;i<count;++i)pool.rates.emplace_back(devices[i],probes[i]/elapsed[i]);
+        kpm_profile_count(kpm::MultiGpuCalls,1);kpm_profile_max(kpm::MaxGpuDevices,count);
+        return 0;
+      }
+      catch(const CudaError& e){kpm_profile_multi_fallback(cudaGetErrorString(e.status));}
+      catch(const std::exception& e){kpm_profile_multi_fallback(e.what());}
+      catch(...){kpm_profile_multi_fallback("secondary GPU worker failed");}
+      // Preserve the full original probe set if a secondary lacks resources.
+      secondary_workers.reset();multi_gpu_disabled=true;reuse_operator=0;
+    }
     compute_moments(n, nnz, rows, columns, values, diagonal, mirror_rows, mirror_columns,
         mirror_entries, num_moments, num_probes, projections, seeds, moments, groups, group, phase,
-        orbitals_per_atom, trace_weight, color_period, color, block_size);
+        orbitals_per_atom, trace_weight, color_period, color, block_size, reuse_operator != 0,0,epoch);
+    kpm_profile_max(kpm::MaxGpuDevices,1);
     return 0;
   }
   catch (const CudaError& failure)
@@ -910,5 +1378,105 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
   {
     std::snprintf(error, error_size, "KPM CUDA: %s", failure.what());
   }
+  kpm_cuda_invalidate_operator();
   return 4;
+}
+
+namespace {
+struct BoundsBlasError { cublasStatus_t status; };
+void bounds_blas_check(cublasStatus_t status) {
+  if(status!=CUBLAS_STATUS_SUCCESS)throw BoundsBlasError{status};
+}
+__global__ void bounds_product(SparseMatrix matrix,int n,const cuDoubleComplex* current,
+    const cuDoubleComplex* previous,cuDoubleComplex* result,double beta) {
+  for(std::size_t row=static_cast<std::size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+      row<static_cast<std::size_t>(n);row+=static_cast<std::size_t>(gridDim.x)*blockDim.x) {
+    auto value=sparse_product<1>(matrix,row,current,0);
+    value.x-=beta*previous[row].x;value.y-=beta*previous[row].y;result[row]=value;
+  }
+}
+}
+extern "C" int kpm_cuda_device_identity(char* identity,int size) {
+  int device=0;if(cudaGetDevice(&device)!=cudaSuccess)return 4;
+#if CUDART_VERSION >= 10000
+  cudaDeviceProp property{};
+  if(cudaGetDeviceProperties(&property,device)!=cudaSuccess)return 4;
+  const auto& uuid=property.uuid;
+  if(size<33)return 4;
+  for(int b=0;b<16;++b)std::snprintf(identity+2*b,size-2*b,"%02x",static_cast<unsigned char>(uuid.bytes[b]));
+  return 0;
+#else
+  return cudaDeviceGetPCIBusId(identity,size,device)==cudaSuccess?0:4;
+#endif
+}
+extern "C" int kpm_cuda_set_worker_device(int ordinal) {
+  return cudaSetDevice(ordinal)==cudaSuccess?0:4;
+}
+// Only three recurrence vectors; no n*steps history or eigenstate solve.
+extern "C" int kpm_cuda_lanczos_bounds(int n,int nnz,const int* rows,const int* columns,
+    const void* values,const double* diagonal,const int* mr,const int* mc,const int* me,
+    const void* initial,int steps,double* alpha,double* beta,int* used,char* error,int error_size) {
+  *used=0;
+  try {
+    kpm::PhaseTimer whole(kpm::GpuBounds);
+    auto& w=get_workspace();const auto q=w.stream.get();
+    w.operator_ready=false;w.operator_sorted=false;
+    const auto mirrored=mr?static_cast<std::size_t>(nnz):0;
+    w.rows.reserve(static_cast<std::size_t>(n)+1);w.columns.reserve(nnz);w.values.reserve(nnz);
+    w.diagonal.reserve(n);w.mirror_rows.reserve(mr?static_cast<std::size_t>(n)+1:0);
+    w.mirror_columns.reserve(mirrored);w.mirror_entries.reserve(mirrored);
+    w.current.reserve(n);w.previous.reserve(n);
+    DeviceArray<cuDoubleComplex> residual(n);
+    if(!w.bounds_blas) {
+      cublasHandle_t handle=nullptr;
+      bounds_blas_check(cublasCreate(&handle));
+      const auto status=cublasSetStream(handle,q);
+      if(status!=CUBLAS_STATUS_SUCCESS){cublasDestroy(handle);bounds_blas_check(status);}
+      w.bounds_blas=handle;
+    }
+    SparseMatrix matrix{w.rows.get(),w.columns.get(),w.values.get(),w.diagonal.get(),
+      mr?w.mirror_rows.get():nullptr,mr?w.mirror_columns.get():nullptr,
+      mr?w.mirror_entries.get():nullptr,1,nnz,w.properties.sharedMemPerBlock};
+    kpm::CudaTimeline timing(q,w.events);
+    timing.begin(kpm::GpuUpload);
+    w.rows.upload(rows,static_cast<std::size_t>(n)+1,q);w.columns.upload(columns,nnz,q);w.values.upload(values,nnz,q);
+    w.diagonal.upload(diagonal,n,q);w.mirror_rows.upload(mr,mr?static_cast<std::size_t>(n)+1:0,q);
+    w.mirror_columns.upload(mc,mirrored,q);w.mirror_entries.upload(me,mirrored,q);
+    w.current.upload(initial,n,q);timing.end();
+    auto* current=w.current.get();auto* previous=w.previous.get();auto* next=residual.get();
+    timing.begin(kpm::GpuKernels);
+    check_cuda(cudaMemsetAsync(previous,0,static_cast<std::size_t>(n)*sizeof(*previous),q),"clear Lanczos vector");
+    double old_beta=0;
+    for(int step=0;step<steps;++step) {
+      const auto blocks=std::min<std::size_t>(max_blocks,1+(static_cast<std::size_t>(n)-1)/threads);
+      bounds_product<<<blocks,threads,0,q>>>(matrix,n,current,previous,next,old_beta);
+      check_cuda(cudaGetLastError(),"launch Lanczos bounds product");
+      cuDoubleComplex a;bounds_blas_check(cublasZdotc(w.bounds_blas,n,current,1,next,1,&a));
+      if(!std::isfinite(a.x))throw std::domain_error("non-finite Lanczos bounds diagonal");
+      alpha[step]=a.x;const auto minus=make_cuDoubleComplex(-a.x,0);
+      bounds_blas_check(cublasZaxpy(w.bounds_blas,n,&minus,current,1,next,1));
+      double b=0;bounds_blas_check(cublasDznrm2(w.bounds_blas,n,next,1,&b));
+      if(!std::isfinite(b))throw std::domain_error("non-finite Lanczos bounds residual");
+      beta[step]=b;*used=step+1;
+      if(step+1==steps || b<=64*std::numeric_limits<double>::epsilon())break;
+      const double scale=1/b;bounds_blas_check(cublasZdscal(w.bounds_blas,n,&scale,next,1));
+      auto* spare=previous;previous=current;current=next;next=spare;old_beta=b;
+    }
+    timing.end();timing.collect();
+    w.operator_n=n;w.operator_nnz=nnz;w.operator_block_size=1;w.operator_blocks=false;
+    w.operator_rows=static_cast<std::size_t>(n)+1;w.operator_columns=nnz;w.operator_values=nnz;w.operator_epoch=operator_epoch;w.operator_ready=true;
+    kpm_profile_count(kpm::GpuBoundsCalls,1);
+    return 0;
+  }catch(const CudaError& e) {
+    kpm_cuda_invalidate_operator();
+    std::snprintf(error,error_size,"KPM CUDA bounds: %s: %s",e.operation,cudaGetErrorString(e.status));
+    if(e.status==cudaErrorMemoryAllocation) {cudaGetLastError();return 2;}return 4;
+  }catch(const BoundsBlasError& e) {
+    kpm_cuda_invalidate_operator();std::snprintf(error,error_size,"KPM CUDA bounds: cuBLAS error %d",int(e.status));
+    return e.status==CUBLAS_STATUS_ALLOC_FAILED?2:4;
+  }catch(const std::domain_error&) {
+    kpm_cuda_invalidate_operator();return 3;
+  }catch(const std::exception& e) {
+    kpm_cuda_invalidate_operator();std::snprintf(error,error_size,"KPM CUDA bounds: %s",e.what());return 2;
+  }
 }

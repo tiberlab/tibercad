@@ -1,5 +1,38 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
 
+! One prepared operator is owned by a serial caller's explicit batch scope.
+! MPI processes own separate state; a process never runs two core calls concurrently.
+! CSR work arrays stay with that caller and are compacted/scaled only once.
+! No H or recurrence vectors are retained for the whole k grid.
+module kpm_prepared_state
+  use, intrinsic :: iso_c_binding, only: c_int, c_int64_t, c_double
+  implicit none
+  logical :: cached_valid = .false., cached_triangular = .false.
+  integer :: cached_n = 0, cached_nnz = 0, cached_end = 0, cached_lanczos = 0
+  integer(c_int64_t) :: cached_seed = 0
+  real(c_double) :: cached_center, cached_width, cached_safe_center, cached_safe_width
+  real(c_double) :: cached_trial_center, cached_trial_width
+  real(c_double), allocatable :: cached_diagonal(:)
+  integer(c_int), allocatable :: cached_rows(:), cached_columns(:), cached_entries(:)
+contains
+  subroutine kpm_release_operator() bind(C)
+#ifdef KPM_WITH_CUDA
+    interface
+      subroutine kpm_cuda_invalidate_operator() bind(C)
+      end subroutine
+    end interface
+#endif
+    cached_valid = .false.
+    if (allocated(cached_diagonal)) deallocate(cached_diagonal)
+    if (allocated(cached_rows)) deallocate(cached_rows)
+    if (allocated(cached_columns)) deallocate(cached_columns)
+    if (allocated(cached_entries)) deallocate(cached_entries)
+#ifdef KPM_WITH_CUDA
+    call kpm_cuda_invalidate_operator()
+#endif
+  end subroutine kpm_release_operator
+end module kpm_prepared_state
+
 ! Validate the module kernel image on the GPU selected by the shared runtime.
 function kpm_check_cuda(error, error_size) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_char, c_int
@@ -28,21 +61,25 @@ end function kpm_check_cuda
 function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     num_moments, num_probes, projections, seeds, bounds_seed, center, half_width, moments, &
     use_cuda, cpu_parallel, error, error_size, groups, group, phase, orbitals_per_atom, &
-    trace_weight, lanczos_steps, color_period, color, block_size) result(status) bind(C)
+    trace_weight, lanczos_steps, color_period, color, block_size, prepared, gpu_devices, &
+    fixed_center, fixed_width) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_double_complex
 #ifdef KPM_WITH_CUDA
   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_null_ptr
 #endif
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  use kpm_prepared_state
 !$ use omp_lib, only: omp_get_max_threads
   implicit none
 
   integer(c_int) :: status
   integer(c_int), value :: n, nnz, num_moments, num_probes, use_cuda, error_size, groups, lanczos_steps
-  integer(c_int), value :: projections, orbitals_per_atom, color_period, block_size, cpu_parallel
+  ! prepared: 0 = transient, 1 = first batch, 2 = same compacted CSR, 3 = bounds only.
+  ! fixed_width > 0: a shared MPI interval; never change it on one rank alone.
+  integer(c_int), value :: projections, orbitals_per_atom, color_period, block_size, cpu_parallel, prepared, gpu_devices
   integer(c_int), intent(in) :: group(*), color(*)
   complex(c_double_complex), intent(in) :: phase(n / orbitals_per_atom, projections)
-  real(c_double), value :: trace_weight
+  real(c_double), value :: trace_weight, fixed_center, fixed_width
   character(kind=c_char), intent(inout) :: error(*)
   integer(c_int), intent(inout) :: row_ptr(n + 1), column(nnz)
   complex(c_double_complex), intent(inout) :: values(nnz)
@@ -51,7 +88,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   real(c_double), intent(out) :: center, half_width, moments(0:num_moments - 1, projections)
 
   ! Keep the probe lane contiguous for SIMD and cap the number of work vectors.
-  integer, parameter :: max_block_width = 8, min_tile_rows = 512, max_tiles = 128
+  integer, parameter :: max_block_width = 16, min_tile_rows = 512, max_tiles = 128
   integer, parameter :: min_entries_per_tile = 4096
   ! Match Kpm::CpuParallel at the C interface.
   integer(c_int), parameter :: cpu_parallel_auto = 0, cpu_parallel_block = 2
@@ -62,7 +99,8 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   integer :: i, j, entry, alloc_status, read_begin, read_end, write_entry, total_probes
   integer :: thread_limit, probe_workers, row_workers, block_width, tile_rows, num_tiles, work_tiles, workspace_lanes
   integer(c_int), allocatable, target :: mirror_rows(:), mirror_columns(:), mirror_entries(:)
-  logical :: has_lower, has_upper, triangular
+  integer, allocatable :: tile_begin(:), tile_end(:)
+  logical :: has_lower, has_upper, triangular, reuse_gpu
   real(c_double) :: lower, upper, span, padding, magnitude
   real(c_double) :: safe_center, safe_width, trial_center, trial_width
   real(c_double), allocatable :: diagonal(:), radius(:)
@@ -75,11 +113,11 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     function kpm_cuda_moments(n, nnz, row_ptr, column, values, diagonal, &
         mirror_rows, mirror_columns, mirror_entries, num_moments, num_probes, projections, seeds, &
         moments, error, error_size, groups, group, phase, orbitals_per_atom, trace_weight, &
-        color_period, color, block_size) result(status) bind(C)
+        color_period, color, block_size, reuse_operator, device_count) result(status) bind(C)
       import c_int, c_double, c_double_complex, c_ptr, c_int64_t, c_char
       integer(c_int) :: status
       integer(c_int), value :: n, nnz, num_moments, num_probes, error_size, groups
-      integer(c_int), value :: projections, orbitals_per_atom, color_period, block_size
+      integer(c_int), value :: projections, orbitals_per_atom, color_period, block_size, reuse_operator, device_count
       integer(c_int), intent(in) :: row_ptr(*), column(*), group(*), color(*)
       complex(c_double_complex), intent(in) :: values(*), phase(*)
       real(c_double), value :: trace_weight
@@ -89,13 +127,67 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
       real(c_double), intent(out) :: moments(*)
       character(kind=c_char), intent(inout) :: error(*)
     end function kpm_cuda_moments
+    function kpm_cuda_lanczos_bounds(n, nnz, row_ptr, column, values, diagonal, mr, mc, me, &
+        initial, steps, alpha, beta, used, error, error_size) result(result) bind(C)
+      import c_int, c_double, c_double_complex, c_ptr, c_char
+      integer(c_int) :: result
+      integer(c_int), value :: n, nnz, steps, error_size
+      integer(c_int), intent(in) :: row_ptr(*), column(*)
+      complex(c_double_complex), intent(in) :: values(*), initial(*)
+      real(c_double), intent(in) :: diagonal(*)
+      type(c_ptr), value :: mr, mc, me
+      real(c_double), intent(out) :: alpha(*), beta(*)
+      integer(c_int), intent(out) :: used
+      character(kind=c_char), intent(inout) :: error(*)
+    end function
   end interface
 #endif
 
   kpm_mark = kpm_wall_seconds()
   status = 1
-  call kpm_profile_scalar(n, nnz, num_probes * projections, num_moments)
+  if (prepared /= 3) call kpm_profile_scalar(n, nnz, num_probes * projections, num_moments)
   total_probes = num_probes * projections
+  reuse_gpu = .false.
+  if (prepared == 2) then
+    ! Reuse is explicit, never inferred from dimension or a k-dependent pattern.
+    if (.not. cached_valid) return
+    if (cached_n /= n .or. cached_nnz /= nnz .or. cached_seed /= bounds_seed .or. &
+        cached_lanczos /= lanczos_steps .or. row_ptr(n + 1) /= cached_end) return
+    center = cached_center
+    half_width = cached_width
+    safe_center = cached_safe_center
+    safe_width = cached_safe_width
+    trial_center = cached_trial_center
+    trial_width = cached_trial_width
+    write_entry = cached_end
+    triangular = cached_triangular
+    call move_alloc(cached_diagonal, diagonal)
+    call move_alloc(cached_rows, mirror_rows)
+    call move_alloc(cached_columns, mirror_columns)
+    call move_alloc(cached_entries, mirror_entries)
+    cached_valid = .false.
+    reuse_gpu = .true.
+    call kpm_profile_operator_reuse()
+    call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
+    call run_expansion()
+    if (status == 0) then
+      if ((fixed_width <= 0.0_c_double .and. trial_width >= 1.0_c_double) .or. &
+          all(abs(moments) <= 1.001_c_double * trace_weight)) then
+        call save_operator()
+        return
+      end if
+    else if (status /= 3) then
+      return
+    end if
+    if (fixed_width > 0.0_c_double) then
+      status = 3
+      return
+    end if
+    ! Another local basis can expose an outlier missed by the first batch.
+    ! Restore the enclosing scale and invalidate the GPU operator on retry.
+    go to 200
+  end if
+  call kpm_release_operator()
   has_lower = .false.
   has_upper = .false.
   do i = 1, n
@@ -141,6 +233,12 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   half_width = span + padding
   if (.not. ieee_is_finite(half_width) .or. .not. ieee_is_finite(abs(center) + half_width)) return
 
+  if (fixed_width > 0.0_c_double) then
+    center = fixed_center
+    half_width = fixed_width
+    if (.not. ieee_is_finite(center) .or. .not. ieee_is_finite(half_width)) return
+  end if
+
   ! Precompute the shifted diagonal to avoid subtracting the spectral
   ! centre in every multiply. Compact off-diagonals in the private CSR copy.
   diagonal = (diagonal - center) / half_width
@@ -161,40 +259,88 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
 
   call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
   kpm_mark = kpm_wall_seconds()
+  trial_center = 0.0_c_double
   trial_width = 1.0_c_double
-  if (lanczos_steps > 0) call lanczos_bounds(trial_center, trial_width)
+  safe_center = center
+  safe_width = half_width
+  if (lanczos_steps > 0 .and. fixed_width <= 0.0_c_double) call lanczos_bounds(trial_center, trial_width)
+  if (status == 4) return
   call kpm_profile_add(kpm_t_bounds, kpm_wall_seconds() - kpm_mark)
   if (trial_width >= 1.0_c_double .or. half_width * trial_width <= tiny(half_width)) then
+    trial_center = 0.0_c_double
+    trial_width = 1.0_c_double
+    if (prepared == 3) then
+      status = 0
+      return
+    end if
     call run_expansion()
+    if (fixed_width > 0.0_c_double .and. status == 0) then
+      if (any(abs(moments) > 1.001_c_double * trace_weight)) status = 3
+    end if
+    call save_operator()
     return
   end if
 
   kpm_mark = kpm_wall_seconds()
   safe_center = center
   safe_width = half_width
+  reuse_gpu = .false.
   diagonal = (diagonal - trial_center) / trial_width
   values(1:write_entry - 1) = values(1:write_entry - 1) / trial_width
   center = safe_center + safe_width * trial_center
   half_width = safe_width * trial_width
   call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
+  if (prepared == 3) then
+    status = 0
+    return
+  end if
   call run_expansion()
   if (status == 0) then
     ! For a spectrum in [-1, 1], every trace moment has magnitude <= mu_0.
-    if (all(abs(moments) <= 1.001_c_double * trace_weight)) return
+    if (all(abs(moments) <= 1.001_c_double * trace_weight)) then
+      call save_operator()
+      return
+    end if
   else if (status /= 3) then
     return
   end if
 
   ! Retry with the enclosing Gershgorin interval and the same probes.
+200 continue
+  reuse_gpu = .false.
   kpm_mark = kpm_wall_seconds()
   diagonal = diagonal * trial_width + trial_center
   values(1:write_entry - 1) = values(1:write_entry - 1) * trial_width
   center = safe_center
   half_width = safe_width
+  trial_center = 0.0_c_double
+  trial_width = 1.0_c_double
   call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
   call run_expansion()
+  call save_operator()
 
 contains
+
+  subroutine save_operator()
+    if (prepared == 0 .or. status /= 0) return
+    cached_n = n
+    cached_nnz = nnz
+    cached_seed = bounds_seed
+    cached_lanczos = lanczos_steps
+    cached_center = center
+    cached_width = half_width
+    cached_safe_center = safe_center
+    cached_safe_width = safe_width
+    cached_trial_center = trial_center
+    cached_trial_width = trial_width
+    cached_end = write_entry
+    cached_triangular = triangular
+    call move_alloc(diagonal, cached_diagonal)
+    call move_alloc(mirror_rows, cached_rows)
+    call move_alloc(mirror_columns, cached_columns)
+    call move_alloc(mirror_entries, cached_entries)
+    cached_valid = .true.
+  end subroutine save_operator
 
   subroutine run_expansion()
     if (use_cuda /= 0) then
@@ -216,8 +362,8 @@ contains
       call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
       status = kpm_cuda_moments(n, write_entry - 1, row_ptr, column, values, diagonal, &
           gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, num_moments, num_probes, projections, seeds, &
-          moments, error, error_size, groups, group, phase, orbitals_per_atom, trace_weight, color_period, color, block_size)
-      if (allocated(mirror_rows)) deallocate(mirror_rows, mirror_columns, mirror_entries)
+          moments, error, error_size, groups, group, phase, orbitals_per_atom, trace_weight, &
+          color_period, color, block_size, merge(1_c_int, 0_c_int, reuse_gpu), gpu_devices)
       if (status == 0) then
         if (.not. all(ieee_is_finite(moments))) status = 3
       end if
@@ -254,10 +400,13 @@ contains
         (cpu_parallel == cpu_parallel_block .or. &
          (cpu_parallel == cpu_parallel_auto .and. work_tiles > 1 .and. row_workers >= probe_workers))) then
       call compute_blocks(alloc_status)
-      if (allocated(mirror_rows)) deallocate(mirror_rows)
-      if (allocated(mirror_columns)) deallocate(mirror_columns)
-      if (allocated(mirror_entries)) deallocate(mirror_entries)
-      if (alloc_status /= 0) call compute_probes(alloc_status)
+      if (alloc_status /= 0) then
+        ! Release the block-only index before the low-memory fallback.
+        if (allocated(mirror_rows)) deallocate(mirror_rows)
+        if (allocated(mirror_columns)) deallocate(mirror_columns)
+        if (allocated(mirror_entries)) deallocate(mirror_entries)
+        call compute_probes(alloc_status)
+      end if
     else
       call compute_probes(alloc_status)
     end if
@@ -313,7 +462,11 @@ contains
     complex(c_double_complex), pointer, contiguous :: prev(:), curr(:), next(:), spare(:)
     real(c_double), allocatable :: alpha(:), beta(:)
     real(c_double) :: lo, hi, old_lo, old_hi, margin, unused_norm, span
-    integer :: m, step, row, allocation_status
+    integer :: m, step, row, allocation_status, bounds_workers, idx, col
+    logical :: parallel_bounds, gpu_done
+    real(c_double) :: squared_norm
+    complex(c_double_complex) :: sum_row
+    integer(c_int) :: gpu_status, used
     integer(c_int64_t) :: state
 
     shift = 0.0_c_double
@@ -334,21 +487,88 @@ contains
       curr(row) = phases(ibits(state, 62, 2)) / sqrt(real(n, c_double))
     end do
 
+    bounds_workers = 1
+!$  bounds_workers = omp_get_max_threads()
+    parallel_bounds = bounds_workers > 1 .and. n >= 8192 .and. write_entry > 65536
+    if (triangular .and. (parallel_bounds .or. (use_cuda /= 0 .and. n >= 16384))) then
+      call index_mirror(allocation_status)
+      if (allocation_status /= 0) parallel_bounds = .false.
+    end if
+    gpu_done = .false.
     beta(0) = 0.0_c_double
-    do step = 1, m
-      call advance_probe(curr, prev, next, 1.0_c_double, -beta(step - 1), alpha(step), unused_norm)
-      if (.not. ieee_is_finite(alpha(step))) return
-      next = next - alpha(step) * curr
-      beta(step) = norm2(real(next, c_double))
-      beta(step) = hypot(beta(step), norm2(aimag(next)))
-      if (.not. ieee_is_finite(beta(step))) return
-      if (beta(step) <= 64.0_c_double * epsilon(scale) .or. step == m) exit
-      next = next / beta(step)
-      spare => prev
-      prev => curr
-      curr => next
-      next => spare
-    end do
+#ifdef KPM_WITH_CUDA
+    if (use_cuda /= 0 .and. n >= 16384 .and. (.not. triangular .or. allocated(mirror_rows))) then
+      gpu_mirror_rows = c_null_ptr
+      gpu_mirror_columns = c_null_ptr
+      gpu_mirror_entries = c_null_ptr
+      if (triangular) then
+        gpu_mirror_rows = c_loc(mirror_rows(1))
+        gpu_mirror_columns = c_loc(mirror_columns(1))
+        gpu_mirror_entries = c_loc(mirror_entries(1))
+      end if
+      gpu_status = kpm_cuda_lanczos_bounds(n, write_entry - 1, row_ptr, column, values, diagonal, &
+          gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, curr, m, alpha, beta(1:), used, error, error_size)
+      if (gpu_status == 4) then
+        status = 4
+        return
+      end if
+      gpu_done = gpu_status == 0
+      if (gpu_done) then
+        step = used
+        reuse_gpu = .true.
+      else
+        call kpm_profile_bounds(-1_c_int)
+        error(1) = char(0, kind=c_char)
+      end if
+    end if
+#endif
+    if (.not. gpu_done) then
+      call kpm_profile_bounds(0_c_int)
+      do step = 1, m
+        if (parallel_bounds) then
+          unused_norm = 0.0_c_double
+!$omp parallel do default(none) shared(curr,prev,next,n,diagonal,values,row_ptr,column, &
+!$omp     triangular,mirror_rows,mirror_columns,mirror_entries,beta,step,bounds_workers) &
+!$omp     private(row,idx,col,sum_row) reduction(+:unused_norm) num_threads(bounds_workers) schedule(static)
+          do row = 1, n
+            sum_row = diagonal(row) * curr(row) - beta(step - 1) * prev(row)
+            do idx = row_ptr(row), row_ptr(row + 1) - 1
+              sum_row = sum_row + values(idx) * curr(column(idx))
+            end do
+            if (triangular) then
+              do idx = mirror_rows(row), mirror_rows(row + 1) - 1
+                col = mirror_columns(idx)
+                sum_row = sum_row + conjg(values(mirror_entries(idx))) * curr(col)
+              end do
+            end if
+            next(row) = sum_row
+            unused_norm = unused_norm + real(conjg(curr(row)) * sum_row, c_double)
+          end do
+!$omp end parallel do
+          alpha(step) = unused_norm
+          squared_norm = 0.0_c_double
+!$omp parallel do default(none) shared(next,curr,n,alpha,step,bounds_workers) &
+!$omp     private(row) reduction(+:squared_norm) num_threads(bounds_workers) schedule(static)
+          do row = 1, n
+            next(row) = next(row) - alpha(step) * curr(row)
+            squared_norm = squared_norm + real(conjg(next(row)) * next(row), c_double)
+          end do
+!$omp end parallel do
+          beta(step) = sqrt(max(0.0_c_double, squared_norm))
+        else
+          call advance_probe(curr, prev, next, 1.0_c_double, -beta(step - 1), alpha(step), unused_norm)
+          next = next - alpha(step) * curr
+          beta(step) = hypot(norm2(real(next, c_double)), norm2(aimag(next)))
+        end if
+        if (.not. ieee_is_finite(alpha(step)) .or. .not. ieee_is_finite(beta(step))) return
+        if (beta(step) <= 64.0_c_double * epsilon(scale) .or. step == m) exit
+        next = next / beta(step)
+        spare => prev
+        prev => curr
+        curr => next
+        next => spare
+      end do
+    end if
     if (step < 2) return
 
     lo = tridiagonal_edge(alpha(1:step), beta(1:step - 1), 1)
@@ -548,7 +768,9 @@ contains
       call index_mirror(allocation_status)
       if (allocation_status /= 0) return
     end if
-    max_lanes = min(max_block_width, workspace_lanes)
+    call balance_row_tiles(allocation_status)
+    if (allocation_status /= 0) return
+    max_lanes = min(merge(max_block_width, 8, n >= 32768 .and. total_probes >= 16), workspace_lanes)
     if (projections > 1 .and. row_workers < probe_workers) &
         max_lanes = min(max_lanes, max(2, 1 + (total_probes - 1) / thread_limit))
     num_blocks = 1 + (total_probes - 1) / max_lanes
@@ -588,14 +810,54 @@ contains
     end do
   end subroutine compute_blocks
 
+  ! Balance entries (including implicit Hermitian neighbors), not just rows.
+  ! Tiles remain contiguous for locality and have deterministic boundaries.
+  subroutine balance_row_tiles(allocation_status)
+    integer, intent(out) :: allocation_status
+    integer :: tile, row, last_allowed
+    integer(c_int64_t) :: total, consumed, weight, target
+    if (allocated(tile_begin)) deallocate(tile_begin)
+    if (allocated(tile_end)) deallocate(tile_end)
+    allocate(tile_begin(num_tiles), tile_end(num_tiles), stat=allocation_status)
+    if (allocation_status /= 0) return
+    total = int(n, c_int64_t) + int(write_entry - 1, c_int64_t)
+    if (triangular) total = total + int(write_entry - 1, c_int64_t)
+    row = 1
+    consumed = 0
+    do tile = 1, num_tiles
+      tile_begin(tile) = row
+      target = (total / num_tiles) * tile + (mod(total, int(num_tiles, c_int64_t)) * tile) / num_tiles
+      last_allowed = n - (num_tiles - tile)
+      do
+        weight = 1_c_int64_t + int(row_ptr(row + 1) - row_ptr(row), c_int64_t)
+        if (triangular) weight = weight + int(mirror_rows(row + 1) - mirror_rows(row), c_int64_t)
+        consumed = consumed + weight
+        tile_end(tile) = row
+        row = row + 1
+        if (row > last_allowed) exit
+        if (consumed >= target .and. tile < num_tiles) exit
+      end do
+    end do
+  end subroutine balance_row_tiles
+
   ! Index the implicit Hermitian rows without copying complex values.
   subroutine index_mirror(allocation_status)
     integer, intent(out) :: allocation_status
     integer :: row, col, idx, slot, offdiagonal
 
+    allocation_status = 0
+    if (allocated(mirror_rows) .and. allocated(mirror_columns) .and. allocated(mirror_entries)) return
+    if (allocated(mirror_rows)) deallocate(mirror_rows)
+    if (allocated(mirror_columns)) deallocate(mirror_columns)
+    if (allocated(mirror_entries)) deallocate(mirror_entries)
     offdiagonal = row_ptr(n + 1) - 1
     allocate(mirror_rows(n + 1), mirror_columns(offdiagonal), mirror_entries(offdiagonal), stat=allocation_status)
-    if (allocation_status /= 0) return
+    if (allocation_status /= 0) then
+      if (allocated(mirror_rows)) deallocate(mirror_rows)
+      if (allocated(mirror_columns)) deallocate(mirror_columns)
+      if (allocated(mirror_entries)) deallocate(mirror_entries)
+      return
+    end if
 
     mirror_rows = 0
     do idx = 1, offdiagonal
@@ -633,6 +895,14 @@ contains
     real(c_double) :: alpha, beta
     real(c_double) :: inner_product(width, num_tiles, 2), norm_squared(width, num_tiles, 2)
 
+    ! First-touch all recurrence pages on the same row workers that update
+    ! them; serial RNG initialization must not place every page on one socket.
+!$omp parallel do default(none) shared(vectors,num_tiles,tile_begin,tile_end,row_workers) &
+!$omp     num_threads(row_workers) if(row_workers > 1) schedule(static)
+    do tile = 1, num_tiles
+      vectors(:, tile_begin(tile):tile_end(tile), :) = 0.0_c_double
+    end do
+!$omp end parallel do
     states(1:width) = start_seeds
     if (groups < 0) then
       vectors(1:width, :, 1) = 0.0_c_double
@@ -676,7 +946,7 @@ contains
     ! Use one team per block. Double-buffer the tile sums so the primary
     ! thread can reduce one order while its peers start the next multiply.
 !$omp parallel default(none) shared(vectors, result, inner_product, norm_squared, &
-!$omp     n, width, num_moments, num_tiles, tile_rows, row_workers, trace_weight) &
+!$omp     n, width, num_moments, num_tiles, tile_begin, tile_end, row_workers, trace_weight) &
 !$omp     private(step, tile, first_row, last_row, lane, slot, previous, current, next, spare, alpha, beta) &
 !$omp     num_threads(row_workers) if(row_workers > 1)
     previous = 1
@@ -688,8 +958,8 @@ contains
     do step = 1, num_moments / 2
 !$omp do schedule(static)
       do tile = 1, num_tiles
-        first_row = 1 + (tile - 1) * tile_rows
-        last_row = first_row + min(tile_rows - 1, n - first_row)
+        first_row = tile_begin(tile)
+        last_row = tile_end(tile)
         call advance_rows(width, first_row, last_row, vectors(:, :, current), vectors(:, :, previous), &
             vectors(:, :, next), alpha, beta, inner_product(:, tile, slot), norm_squared(:, tile, slot))
       end do
@@ -729,54 +999,68 @@ contains
     complex(c_double_complex), intent(inout) :: output(block_width, n)
     real(c_double), intent(in) :: alpha, beta
     real(c_double), intent(out) :: inner_product(width), norm_squared(width)
-    complex(c_double_complex) :: sum_row(max_block_width), value, updated
+    real(c_double) :: sum_real(max_block_width), sum_imag(max_block_width)
+    real(c_double) :: value_real, value_imag, input_real, input_imag, updated_real, updated_imag
     integer :: row, col, idx, lane
 
     inner_product = 0.0_c_double
     norm_squared = 0.0_c_double
     do row = first_row, last_row
-      sum_row(1:width) = diagonal(row) * input(1:width, row)
+      sum_real(1:width) = diagonal(row) * real(input(1:width, row), c_double)
+      sum_imag(1:width) = diagonal(row) * aimag(input(1:width, row))
       do idx = row_ptr(row), row_ptr(row + 1) - 1
         col = column(idx)
-        value = values(idx)
-!$omp simd
+        value_real = real(values(idx), c_double)
+        value_imag = aimag(values(idx))
+!$omp simd private(input_real,input_imag)
         do lane = 1, width
-          sum_row(lane) = sum_row(lane) + value * input(lane, col)
+          input_real = real(input(lane, col), c_double)
+          input_imag = aimag(input(lane, col))
+          sum_real(lane) = sum_real(lane) + value_real * input_real - value_imag * input_imag
+          sum_imag(lane) = sum_imag(lane) + value_real * input_imag + value_imag * input_real
         end do
       end do
       if (triangular) then
         do idx = mirror_rows(row), mirror_rows(row + 1) - 1
           col = mirror_columns(idx)
-          value = conjg(values(mirror_entries(idx)))
-!$omp simd
+          value_real = real(values(mirror_entries(idx)), c_double)
+          value_imag = -aimag(values(mirror_entries(idx)))
+!$omp simd private(input_real,input_imag)
           do lane = 1, width
-            sum_row(lane) = sum_row(lane) + value * input(lane, col)
+            input_real = real(input(lane, col), c_double)
+            input_imag = aimag(input(lane, col))
+            sum_real(lane) = sum_real(lane) + value_real * input_real - value_imag * input_imag
+            sum_imag(lane) = sum_imag(lane) + value_real * input_imag + value_imag * input_real
           end do
         end do
       end if
 
       ! Fuse the recurrence and both inner products while the updated row
       ! is in registers. Each lane reduces only its own random vector.
-!$omp simd private(updated)
+!$omp simd private(updated_real,updated_imag,input_real,input_imag)
       do lane = 1, width
-        updated = alpha * sum_row(lane) + beta * previous(lane, row)
-        output(lane, row) = updated
-        inner_product(lane) = inner_product(lane) + real(conjg(input(lane, row)) * updated, c_double)
-        norm_squared(lane) = norm_squared(lane) + real(conjg(updated) * updated, c_double)
+        updated_real = alpha * sum_real(lane) + beta * real(previous(lane, row), c_double)
+        updated_imag = alpha * sum_imag(lane) + beta * aimag(previous(lane, row))
+        output(lane, row) = cmplx(updated_real, updated_imag, kind=c_double_complex)
+        input_real = real(input(lane, row), c_double)
+        input_imag = aimag(input(lane, row))
+        inner_product(lane) = inner_product(lane) + input_real * updated_real + input_imag * updated_imag
+        norm_squared(lane) = norm_squared(lane) + updated_real * updated_real + updated_imag * updated_imag
       end do
     end do
   end subroutine advance_rows
 end function kpm_compute_moments
 
 
-function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
-    num_energies, energies, dos, idos) result(status) bind(C)
+! mode: 1 = density only, 2 = integral only, 3 = both.
+function kpm_reconstruct_jackson(num_moments, moments, center, half_width, &
+    num_energies, energies, dos, idos, mode) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_int, c_double
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
 
   integer(c_int) :: status
-  integer(c_int), value :: num_moments, num_energies
+  integer(c_int), value :: num_moments, num_energies, mode
   real(c_double), value :: center, half_width
   real(c_double), intent(in) :: moments(0:num_moments - 1), energies(num_energies)
   real(c_double), intent(out) :: dos(num_energies), idos(num_energies)
@@ -787,6 +1071,8 @@ function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
   real(c_double), allocatable :: coefficients(:), integrated_coefficients(:)
   integer :: order, i, alloc_status
 
+  status = 1
+  if (mode < 1 .or. mode > 3) return
   status = 2
   allocate(coefficients(1:num_moments - 1), integrated_coefficients(1:num_moments - 1), stat=alloc_status)
   if (alloc_status /= 0) return
@@ -819,17 +1105,33 @@ function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
     dos_after = 0.0_c_double
     idos_next = 0.0_c_double
     idos_after = 0.0_c_double
-    do order = num_moments - 1, 1, -1
-      term = coefficients(order) + 2.0_c_double * x * dos_next - dos_after
-      dos_after = dos_next
-      dos_next = term
-      term = integrated_coefficients(order) + 2.0_c_double * x * idos_next - idos_after
-      idos_after = idos_next
-      idos_next = term
-    end do
-
-    dos(i) = (moments(0) + x * dos_next - dos_after) / (pi * sin_theta) / half_width
-    idos(i) = (moments(0) * acos(-x) - sin_theta * idos_next) / pi
+    select case (mode)
+    case (1)
+      do order = num_moments - 1, 1, -1
+        term = coefficients(order) + 2.0_c_double * x * dos_next - dos_after
+        dos_after = dos_next
+        dos_next = term
+      end do
+      dos(i) = (moments(0) + x * dos_next - dos_after) / (pi * sin_theta) / half_width
+    case (2)
+      do order = num_moments - 1, 1, -1
+        term = integrated_coefficients(order) + 2.0_c_double * x * idos_next - idos_after
+        idos_after = idos_next
+        idos_next = term
+      end do
+      idos(i) = (moments(0) * acos(-x) - sin_theta * idos_next) / pi
+    case (3)
+      do order = num_moments - 1, 1, -1
+        term = coefficients(order) + 2.0_c_double * x * dos_next - dos_after
+        dos_after = dos_next
+        dos_next = term
+        term = integrated_coefficients(order) + 2.0_c_double * x * idos_next - idos_after
+        idos_after = idos_next
+        idos_next = term
+      end do
+      dos(i) = (moments(0) + x * dos_next - dos_after) / (pi * sin_theta) / half_width
+      idos(i) = (moments(0) * acos(-x) - sin_theta * idos_next) / pi
+    end select
   end do
 
   status = 3
@@ -838,7 +1140,7 @@ function kpm_reconstruct_dos(num_moments, moments, center, half_width, &
   dos = max(0.0_c_double, dos)
   idos = min(moments(0), max(0.0_c_double, idos))
   status = 0
-end function kpm_reconstruct_dos
+end function kpm_reconstruct_jackson
 
 
 subroutine kpm_jackson_coefficients(num_moments, moments, coefficients)

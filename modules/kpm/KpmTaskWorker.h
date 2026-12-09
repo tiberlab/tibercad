@@ -1,0 +1,64 @@
+/* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
+#ifndef TC_KPM_TASK_WORKER_H
+#define TC_KPM_TASK_WORKER_H
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+namespace kpm {
+// Compute-only worker. MPI and Hamiltonian providers stay on the caller thread.
+class TaskWorker {
+ public:
+  TaskWorker(std::function<void()> initialize,std::function<void()> finalize)
+    : _initialize(std::move(initialize)),_finalize(std::move(finalize)),
+      _thread([this] { loop(); }) {}
+  TaskWorker(const TaskWorker&)=delete;
+  TaskWorker& operator=(const TaskWorker&)=delete;
+  ~TaskWorker() {
+    {std::lock_guard<std::mutex> lock(_mutex);_stop=true;}
+    _ready.notify_one();
+    if(_thread.joinable())_thread.join();
+  }
+  std::future<int> submit(std::function<int()> operation) {
+    std::packaged_task<int()> task([this,operation] {
+      if(_startup_error)std::rethrow_exception(_startup_error);
+      return operation();
+    });
+    auto result=task.get_future();
+    {
+      std::lock_guard<std::mutex> lock(_mutex);
+      if(_stop || !_jobs.empty())throw std::logic_error("KPM compute worker queue is full");
+      _jobs.emplace_back(std::move(task));
+    }
+    _ready.notify_one();return result;
+  }
+ private:
+  void loop() noexcept {
+    try {if(_initialize)_initialize();}catch(...){_startup_error=std::current_exception();}
+    for(;;) {
+      std::packaged_task<int()> job;
+      {
+        std::unique_lock<std::mutex> lock(_mutex);
+        _ready.wait(lock,[this]{return _stop || !_jobs.empty();});
+        if(_jobs.empty())break;
+        job=std::move(_jobs.front());_jobs.pop_front();
+      }
+      job();
+    }
+    try {if(_finalize)_finalize();}catch(...){}
+  }
+  std::function<void()> _initialize,_finalize;
+  std::exception_ptr _startup_error;
+  std::mutex _mutex;
+  std::condition_variable _ready;
+  std::deque<std::packaged_task<int()>> _jobs;
+  bool _stop=false;
+  std::thread _thread;
+};
+}
+#endif
