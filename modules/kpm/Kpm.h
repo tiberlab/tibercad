@@ -6,6 +6,7 @@
 #include "GmpKGrid.h"
 #include "KpmMomentFile.h"
 #include "KpmOptics.h"
+#include "KpmObservables.h"
 #include "KpmTaskWorker.h"
 #include "tibercad/module/SimulationInterface.h"
 
@@ -22,6 +23,7 @@
 
 class AtomisticStructure;
 class EigenvalueProblem;
+namespace kpm { class LdosBuffer; }
 
 class TC_DLLOCAL Kpm : public SimulationInterface
 {
@@ -108,6 +110,19 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       bool time_reversed = false;
     };
 
+    bool local_spectra() const { return _plot_ldos || _plot_pdos || _plot_ldos_statistics; }
+    bool local_energy_output() const { return local_spectra() || _plot_local_greens; }
+    bool population_outputs() const { return _plot_population || _plot_charge; }
+    void init_observables();
+    void prepare_local_groups();
+    void write_greens_function(const std::vector<KPoint>& points, const MomentCache& samples,
+        const std::vector<double>& energies);
+    void accumulate_local_greens(const std::vector<double>& energies, const double* moments,
+        std::size_t width, std::size_t first, double center, double half, double weight,
+        kpm::LdosBuffer& output);
+    void write_thermodynamics(const std::vector<KPoint>& points, const MomentCache& samples);
+    void write_local_observables(const std::vector<double>& energies, kpm::LdosBuffer* jackson,
+        kpm::LdosBuffer* tetrahedron, kpm::LdosBuffer* population, kpm::LdosBuffer* greens, double max_sigma);
     void select_ldos_atoms();
     void solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>& tetrahedra,
         const MomentCache& samples, const std::vector<double>& energies, double& moment_seconds,
@@ -165,8 +180,21 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     enum class CacheSaveMode { none, overwrite, append };
     CacheSaveMode _save_cache = CacheSaveMode::none;
     bool _spectral_first = false;
-    bool _plot_dos = false;
-    bool _plot_ldos = false;
+    bool _plot_dos = false, _compute_dos = false;
+    bool _plot_thermodynamics = false;
+    bool _plot_greens = false, _plot_local_greens = false;
+    double _green_eta = 0.0, _green_tolerance = 1e-6;
+    bool _plot_pdos = false, _plot_ldos_statistics = false;
+    bool _plot_population = false, _plot_charge = false;
+    std::vector<kpm::OccupationPoint> _occupation_points;
+    std::map<std::string,double> _charge_reference;
+    struct LocalGroup
+    {
+      std::string name;
+      std::vector<std::size_t> columns; // Columns in the common selected-atom list.
+    };
+    std::vector<LocalGroup> _local_groups;
+    bool _plot_ldos = false, _compute_ldos = false;
     std::vector<std::size_t> _ldos_atoms;
     bool _plot_spectral_function = false;
     kpm::GmpOptions _gmp_options;

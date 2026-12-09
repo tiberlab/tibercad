@@ -114,9 +114,10 @@ What must be specified?
      - ``hamiltonian``
      - Name of the provider simulation.
    * - Required for a task
-     - ``Dispersion.k-path``; optical windows; optical refractive index
-     - A path for spectral output; VB/CB/photon windows for optics;
-       refractive index for absorption, gain and emission.
+     - Path, optical inputs, occupation or Green broadening as needed
+     - Dispersion.k-path for spectral output; optical windows/index for optics;
+       Occupation.fermi_energy for populations/thermodynamics; Charge.Reference
+       counts for charge; GreenFunction.eta for Green functions.
    * - Automatic from the problem
      - Lattice, periodic axes, full-spectrum bounds, omitted output limits,
        ETB orbital block size, optical energy-bin counts
@@ -158,7 +159,14 @@ most once per scope.
    * - ``DOS``
      - Shared DOS/LDOS energy bins and optional tetrahedron integration.
    * - ``LDOS``
-     - Atom selection.
+     - Common atom selection for LDOS, PDOS, population/charge, local statistics
+       and atom-projected Green functions.
+   * - ``PDOS``
+     - Element/region grouping or named groups; also used by LDOS statistics.
+   * - ``Occupation`` / ``Charge``
+     - Chemical potentials/temperatures and explicit basis-electron charge references.
+   * - ``GreenFunction``
+     - Positive resolvent broadening eta and truncation tolerance.
    * - ``Dispersion``
      - Spectral path, unfolding, its own energy grid and optional gap estimate.
    * - ``optics``
@@ -170,7 +178,9 @@ most once per scope.
 
 Select outputs with ``plot`` (default ``(dos)``):
 ``dos``, ``ldos``, ``spectral_function``, ``optical_transitions``,
-``optical_absorption``, ``optical_gain``, ``spontaneous_emission``.
+``optical_absorption``, ``optical_gain``, ``spontaneous_emission``,
+``atomic_population``, ``atomic_charge``, ``pdos``, ``thermodynamics``,
+``ldos_statistics``, ``greens_function`` and ``local_greens_function``.
 Blocks configure outputs; adding a block alone does not enable its output.
 
 Solver
@@ -357,6 +367,204 @@ LDOS requires unpassivated ``empirical_tb`` with the same consecutive
 spin-orbital basis on every atom. It gives atomic, orbital-summed spectral
 weights. The sum over all atoms approaches DOS as the two quadratures
 and stochastic/quantile estimates converge; finite-grid results can differ.
+
+Additional electronic observables
+---------------------------------
+
+These outputs reuse scalar or atomic moments. They add no Hamiltonian
+products when the corresponding DOS/LDOS moments are already being computed.
+Selecting all atoms still costs one local recurrence per basis orbital;
+a grouped PDOS run currently has the same local-probe cost as LDOS for the
+selected atoms. It is not a stochastic grouped-trace shortcut.
+
+Population and atomic charge
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For example, for an orthogonal GaAs ETB basis::
+
+  plot = (atomic_population, atomic_charge)
+
+  LDOS
+  {
+    atom_list = (1:20, 35)
+  }
+
+  Occupation
+  {
+    fermi_energy = 0.0
+    temperature = (0, 300)
+  }
+
+  Charge
+  {
+    Reference Ga { electrons = 3 }
+    Reference As { electrons = 5 }
+  }
+
+The reference counts are examples for the represented valence basis, not
+nuclear charges. Choose them consistently with the Hamiltonian model.
+Every selected species needs a Reference when atomic_charge is requested.
+Population alone needs no reference counts. The existing LDOS restrictions
+(unpassivated ETB, common consecutive basis on all atoms) still apply.
+Atomic sums and the stochastic thermodynamic N approach one another as their
+quadratures and trace estimates converge; finite-grid results can differ.
+
+For each selected atom, N is the sum of occupied basis-orbital weights;
+the reported charge is q/e = reference_electrons - N. Each represented
+spin-orbital is counted once. This basis population is not a Bader charge
+and does not feed back into H or Poisson automatically.
+
+Occupation is shared by population/charge and thermodynamics, and is separate
+from optical occupations. fermi_energy is required and accepts one finite
+value or a list (eV); temperature defaults to 300 K and accepts a nonnegative
+scalar or list. All temperature/Fermi combinations are evaluated, with
+temperature outermost. These are prescribed chemical potentials; the existing
+optics auto-Fermi solver remains independent.
+
+The moment functional integrates the full Jackson spectral measure, before
+the batch moments are discarded. DOS.energy_window, its number of points,
+and tetrahedron reconstruction do not truncate or alter the populations.
+No atomic moment cache is introduced.
+
+All these integrals retain finite Jackson resolution: broadening is not
+physical temperature and can create artificial in-gap response. In particular,
+do not use tiny population differences or intrinsic carrier tails without
+moment-order convergence; the existing projected optical carrier quadrature
+is the appropriate separate route for tiny thermal n/p. At zero temperature,
+the occupation coefficients are analytic; at finite temperature, bounded
+cosine quadrature is refined until the retained coefficients agree.
+
+Thermodynamics and quantum capacitance
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use plot = (thermodynamics) with the same Occupation block. This computes
+
+* N = Tr[f(H)], electron count per simulation cell.
+* U_band = Tr[H f(H)], band energy in eV.
+* S = -k_B Tr[f log(f) + (1-f) log(1-f)], in eV/K.
+* F = U_band - T*S and Omega = F - mu*N, in eV.
+* chi = dN/dmu at fixed H, in 1/eV.
+* Cq = e^2*chi/(joules per eV), in farads per simulation cell.
+
+They use the DOS integration grid and scalar moment cache, without writing
+a DOS file unless dos is also requested. Each k-point retains its own scaling
+when constructing the integration coefficients. No extra spin factor is used.
+
+U_band, F and Omega omit ionic, repulsive and double-counting energies;
+they are not total material energies. F corresponds to the computed N at
+each prescribed (mu,T); a temperature sweep does not hold N fixed.
+Cq excludes geometric capacitance and electrostatic screening; divide by
+the appropriate area/volume only when such a normalization is intended.
+
+The maximum central Jackson width is recorded in the output. At T=0, chi
+is the broadened DOS at mu, not an exact level count or a sharp-gap response.
+A chemical potential exactly on a scaling endpoint is rejected for the
+zero-temperature response. Finite-temperature quadrature has a bounded
+workspace and rejects unresolved thermal scales rather than returning an
+unchecked integral. The retained coefficient bank is capped at 64 MiB,
+the occupation sweep at 256 combinations, and moment integrals at 65536
+moments. Temporary FFT workspace is additional. These numerical limits do
+not replace convergence in moment count, probes and k-grid.
+
+Grouped PDOS and local statistics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For element groups, no PDOS block is needed::
+
+  plot = (pdos, ldos_statistics)
+  LDOS { atom_list = all }
+
+PDOS.group_by defaults to element; region and all are alternatives.
+To specify layers, interfaces or custom atom sets, use named groups instead::
+
+  PDOS
+  {
+    Group well { regions = QuantumWell }
+    Group interface { atom_list = (25:40, 100) }
+    Group Ga_in_well
+    {
+      regions = QuantumWell
+      atom_list = Ga
+    }
+  }
+
+Named groups may overlap; atom_list and regions within a group are intersected.
+All groups are also intersected with the common LDOS.atom_list selection.
+Empty groups and invalid explicit group selectors are errors. Do not combine
+group_by with Group blocks. Region assignment uses each atom's owning mesh
+element. PDOS is summed over atoms and all their orbitals, in states/eV;
+an element/region partition sums back to the selected-atom LDOS. Overlapping
+groups deliberately count shared atoms more than once. Orbital/spin-resolved
+PDOS is not part of this extension.
+
+Statistics are computed from each atom's k-integrated, bin-averaged LDOS:
+arithmetic mean, population standard deviation (divisor n_atoms), geometric
+mean (typical DOS), log of that mean, zero fraction, minimum and maximum.
+The log uses the density unit 1 state/eV/atom. Exact zeros give typical=0
+and log_typical=-inf; no arbitrary positive floor is inserted. Log output
+retains information when exponentiation would underflow.
+
+Compare equivalent groups and vary system size, spectral resolution and
+disorder realizations before interpreting localization. A typical DOS from
+one finite sample is a diagnostic, not an eigenstate IPR or a proof of an
+Anderson transition. Group statistics do not average different disorder
+realizations automatically.
+
+Green functions from the same moments
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use plot = (greens_function, local_greens_function) and::
+
+  GreenFunction
+  {
+    eta = 0.1
+    tolerance = 1e-6
+  }
+
+eta is required, finite and positive, in eV. The global output is the trace
+per simulation cell of (E+i*eta-H)^-1; the local output is its trace over
+all basis orbitals of each atom selected by LDOS.atom_list. Neither is the
+full matrix of orbital-to-orbital Green-function elements. These are closed
+Hamiltonian resolvents, without contact self-energies.
+
+Both use DOS.energy_window/num_energy_points as energy nodes (not bin
+averages), and require Gershgorin spectral bounds. Coefficients are evaluated
+directly at complex energy, without Jackson damping. Thus -Im(G)/pi is a
+Lorentz-broadened density, not the Jackson LDOS with a renamed kernel.
+The global output reuses scalar cache records; local moments are consumed
+in their existing batch and are not cached.
+
+A geometric-series remainder bounds Chebyshev truncation. tolerance
+(default 1e-6, strictly between 0 and 1) bounds eta*tail_bound/mu_0, relative
+to the norm upper bound mu_0/eta, not pointwise relative error in G.
+Insufficient moments cause an explicit error: increase Solver.num_moments
+or eta. The reported bound excludes stochastic trace, floating-point,
+finite-size and Hamiltonian-model errors.
+
+kpm_greens_function.dat contains E_eV, ReG_per_eV, ImG_per_eV,
+rho_states_per_eV, tail_bound_per_eV. kpm_local_greens_function.dat adds the
+original atom index after energy. Local reconstruction uses bounded
+coefficient vectors and a temporary mapped accumulator, rather than storing
+moments for the entire atom/energy grid.
+
+New output files
+~~~~~~~~~~~~~~~~
+
+* kpm_atomic_population.dat: mu_eV, T_K, original 1-based atom index, N,
+  followed by q/e when atomic_charge is requested. Atom/species/geometry
+  and reference counts are given in comments. Both population plot names
+  share this single table.
+* kpm_thermodynamics.dat: mu_eV, T_K, N, U_band_eV, S_eV_per_K, F_eV,
+  Omega_eV, chi_per_eV, Cq_F.
+* kpm_pdos.dat: energy midpoint, group ID, method ID, summed PDOS.
+* kpm_ldos_statistics.dat: energy midpoint, group ID, method ID, atom count,
+  mean, standard deviation, typical DOS, log_typical, zero fraction, min, max.
+
+Group definitions are in file comments; method 1 is Jackson and method 2
+is tetrahedron (only when enabled). PDOS/statistics use the DOS/LDOS output
+bins and may have both methods. Population/thermodynamics always use the
+full-spectrum Jackson moment functional. Local-only outputs do not write
+kpm_ldos.dat or its viewer unless ldos is explicitly requested.
 
 Spectral function and unfolding
 -------------------------------
@@ -628,7 +836,9 @@ Output reference
 ----------------
 
 Only requested plots write their corresponding spectra. DOS and LDOS are
-bin averages; the spectral function is evaluated at energy nodes.
+bin averages; the spectral function and Green functions use energy nodes.
+Population, PDOS, thermodynamic, statistics and Green-function files are
+described under Additional electronic observables above.
 
 .. list-table::
    :header-rows: 1

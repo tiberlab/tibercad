@@ -784,10 +784,15 @@ Kpm::Kpm(const ModelOptions& options)
   _spectral_first = !plots.empty() && plots.front() == "spectral_function";
   for (const auto& plot : plots)
   {
-    if (plot == "dos")
-      _plot_dos = true;
-    else if (plot == "ldos")
-      _plot_ldos = true;
+    if (plot == "dos") { _plot_dos = true; _compute_dos = true; }
+    else if (plot == "ldos") { _plot_ldos = true; _compute_ldos = true; }
+    else if (plot == "pdos") { _plot_pdos = true; _compute_ldos = true; }
+    else if (plot == "ldos_statistics") { _plot_ldos_statistics = true; _compute_ldos = true; }
+    else if (plot == "atomic_population") { _plot_population = true; _compute_ldos = true; }
+    else if (plot == "atomic_charge") { _plot_charge = true; _compute_ldos = true; }
+    else if (plot == "thermodynamics") { _plot_thermodynamics = true; _compute_dos = true; }
+    else if (plot == "greens_function") { _plot_greens = true; _compute_dos = true; }
+    else if (plot == "local_greens_function") { _plot_local_greens = true; _compute_ldos = true; }
     else if (plot == "optical_transitions") _plot_optical_transitions = true;
     else if (plot == "optical_absorption") _plot_optical_absorption = true;
     else if (plot == "spontaneous_emission") _plot_spontaneous_emission = true;
@@ -795,7 +800,7 @@ Kpm::Kpm(const ModelOptions& options)
     else if (plot == "spectral_function")
       _plot_spectral_function = true;
     else
-      throw InitFailedException("Unknown KPM plot '" + plot + "'. Use dos, ldos, spectral_function, optical_transitions, optical_absorption, spontaneous_emission or optical_gain.");
+      throw InitFailedException("Unknown KPM plot '" + plot + "'. Use dos, ldos, pdos, atomic_population, atomic_charge, ldos_statistics, thermodynamics, greens_function, local_greens_function, spectral_function, optical_transitions, optical_absorption, spontaneous_emission or optical_gain.");
   }
 }
 
@@ -1027,7 +1032,7 @@ Kpm::do_init()
   const bool tetrahedron = density_options && density_options->find_option("tetrahedron") ?
       density_options->get_option("tetrahedron", false) :
       sampling_option("tetrahedron", tetrahedron_default);
-  _use_tetrahedra = (_plot_dos || _plot_ldos) && tetrahedron;
+  _use_tetrahedra = (_compute_dos || _compute_ldos) && tetrahedron;
   if (_use_tetrahedra)
   {
 
@@ -1061,6 +1066,7 @@ Kpm::do_init()
     std::copy(divisions.begin(), divisions.end(), _number_of_elements.begin());
   }
   init_optics();
+  init_observables();
 }
 
 const AtomisticStructure*
@@ -1132,7 +1138,7 @@ std::vector<Kpm::KPoint>
 Kpm::build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved,
     const std::string& resolved_output)
 {
-  const bool use_tetrahedra = _use_tetrahedra && resolved_output != "optics";
+  const bool use_tetrahedra = _use_tetrahedra && resolved_output != "optics" && resolved_output != "population";
   const std::string resolved_label = resolved_output == "ldos" ? "LDOS" : resolved_output;
   // A local copy is essential: LDOS may need more representatives, but must
   // never change the user's DOS grid, shift selection or symmetry reduction.
@@ -1275,7 +1281,7 @@ std::vector<Kpm::KPoint>
 Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved,
     const std::string& resolved_output)
 {
-  const bool use_tetrahedra = _use_tetrahedra && resolved_output != "optics";
+  const bool use_tetrahedra = _use_tetrahedra && resolved_output != "optics" && resolved_output != "population";
   const std::string resolved_label = resolved_output == "ldos" ? "LDOS" : resolved_output;
   if (_gmp_sampling)
     return build_gmp_grid(tetrahedra, atom_resolved, resolved_output);
@@ -2459,12 +2465,12 @@ Kpm::do_solve()
 
   const bool optical_stage = _plot_optical_transitions || _plot_optical_absorption ||
       _plot_spontaneous_emission || _plot_optical_gain;
-  if (root && (optical_stage || _plot_dos || _plot_ldos || _plot_spectral_function))
+  if (root && (optical_stage || _compute_dos || _compute_ldos || _plot_spectral_function))
   {
     Messages::info(_use_gpu ? "KPM moment backend: CUDA" : "KPM moment backend: CPU");
     if (!_use_gpu)
     {
-      if (_plot_dos || _plot_spectral_function)
+      if (_compute_dos || _plot_spectral_function)
       {
         const char* mode = _cpu_parallel == CpuParallel::automatic ? "auto" :
             (_cpu_parallel == CpuParallel::probe ? "probe" : "block");
@@ -2475,7 +2481,7 @@ Kpm::do_solve()
 #endif
     }
   }
-  if (_use_gpu && (optical_stage || _plot_dos || _plot_ldos || _plot_spectral_function))
+  if (_use_gpu && (optical_stage || _compute_dos || _compute_ldos || _plot_spectral_function))
   {
     std::string failure, device_description;
     {
@@ -2532,16 +2538,16 @@ Kpm::do_solve()
           " distinct GPU(s); duplicate GPU ranks assist provider assembly only.");
     }
   }
-  if (root && comm.size()>1 && (_plot_dos || _plot_spectral_function))
+  if (root && comm.size()>1 && (_compute_dos || _plot_spectral_function))
     Messages::info("KPM MPI moments: "+std::to_string(_moment_ranks.size())+
         " worker rank(s), reference-k projectors and independent probe cycles; one replicated H per worker. "
         "LDOS/optical moments remain on provider rank 0; timing details describe rank 0.");
   if (optical_stage)
     solve_optics();
 
-  if (_plot_ldos)
+  if (_compute_ldos)
     select_ldos_atoms();
-  const bool density_stage = _plot_dos || _plot_ldos;
+  const bool density_stage = _compute_dos || _compute_ldos;
   const bool calculate_spectra = density_stage || _plot_spectral_function;
   if (!calculate_spectra && (!_write_k_mesh || optical_stage))
   {
@@ -2551,13 +2557,13 @@ Kpm::do_solve()
   const double prior_assembly = kpm_profile_value(kpm::Assembly);
   const auto start = KpmClock::now();
   std::vector<Tetrahedron> tetrahedra;
-  const auto grid = (_plot_dos || _write_k_mesh) ? build_k_grid(tetrahedra) : std::vector<KPoint>();
+  const auto grid = (_compute_dos || _write_k_mesh) ? build_k_grid(tetrahedra) : std::vector<KPoint>();
   std::vector<Tetrahedron> ldos_tetrahedra;
-  const auto ldos_grid = _plot_ldos ? build_k_grid(ldos_tetrahedra, true) : std::vector<KPoint>();
+  const auto ldos_grid = _compute_ldos ? build_k_grid(ldos_tetrahedra, true, local_spectra() ? "ldos" : "population") : std::vector<KPoint>();
   if (root)
   {
-    if (_plot_dos) Messages::info("KPM DOS integration k-points: " + std::to_string(grid.size()));
-    if (_plot_ldos) Messages::info("KPM LDOS integration k-points: " + std::to_string(ldos_grid.size()) +
+    if (_compute_dos) Messages::info("KPM DOS integration k-points: " + std::to_string(grid.size()));
+    if (_compute_ldos) Messages::info("KPM LDOS integration k-points: " + std::to_string(ldos_grid.size()) +
         "; DOS sampling is unchanged.");
   }
   if (!calculate_spectra)
@@ -2566,11 +2572,12 @@ Kpm::do_solve()
     return;
   }
 
-  if (_plot_ldos && !_plot_dos && !_plot_spectral_function && !_use_tetrahedra && _density_grid.custom &&
+  if (_compute_ldos && !_compute_dos && !_plot_spectral_function &&
+      (!local_energy_output() || ((!_use_tetrahedra || !local_spectra()) && _density_grid.custom)) &&
       _save_cache == CacheSaveMode::none && _load_cache_from.empty())
   {
     MomentCache unused;
-    const auto energies = energy_grid(unused);
+    const auto energies = local_energy_output() ? energy_grid(unused) : std::vector<double>();
     double seconds = 0.0, ldos_output_seconds = 0.0;
     solve_ldos(ldos_grid, ldos_tetrahedra, unused, energies, seconds, ldos_output_seconds);
     if (root) Messages::info("KPM LDOS wall time (s): " + std::to_string(elapsed_seconds(start)) +
@@ -2609,7 +2616,8 @@ Kpm::do_solve()
   constexpr unsigned dos_output = 1u, spectral_output = 2u, ldos_output = 4u;
   // Jackson LDOS only needs a total trace to obtain automatic energy bounds
   // when DOS is absent. Tetrahedra also need the total spectrum at their vertices.
-  const bool ldos_reference = _plot_ldos && (_use_tetrahedra || (!_density_grid.custom && !_plot_dos));
+  const bool ldos_reference = _compute_ldos &&
+      ((local_spectra() && _use_tetrahedra) || (local_energy_output() && !_density_grid.custom && !_compute_dos));
   std::map<kpm::MomentKey, std::size_t> job_indices;
   std::vector<MomentJob> jobs;
   const auto add_job = [&](const libMesh::Point& point, const libMesh::Point& scaled,
@@ -2624,7 +2632,7 @@ Kpm::do_solve()
   };
 
   std::vector<std::size_t> dos_jobs, spectral_jobs, ldos_jobs;
-  if (_plot_dos)
+  if (_compute_dos)
     for (const auto& point : grid)
       dos_jobs.push_back(add_job(point.cartesian, point.scaled, point.cartesian, 0.0, dos_output));
   for (const auto& point : path)
@@ -2919,8 +2927,8 @@ Kpm::do_solve()
     kpm::timed_cache([&] { output->append(key, record, moments); });
   };
 
-  unsigned pending = (_plot_dos ? dos_output : 0u) | (_plot_spectral_function ? spectral_output : 0u) |
-      (_plot_ldos ? ldos_output : 0u);
+  unsigned pending = (_compute_dos ? dos_output : 0u) | (_plot_spectral_function ? spectral_output : 0u) |
+      (_compute_ldos ? ldos_output : 0u);
   std::vector<double> dos_energies;
   const auto missing = [&](unsigned bit)
   {
@@ -2943,7 +2951,7 @@ Kpm::do_solve()
       if (!(pending & bit)) continue;
       // Preserve DOS-derived automatic energy bins without adding LDOS points
       // to the DOS quadrature. Explicit energy_window needs no such dependency.
-      if (bit == ldos_output && (pending & dos_output) && !_density_grid.custom) continue;
+      if (bit == ldos_output && local_energy_output() && (pending & dos_output) && !_density_grid.custom) continue;
       const auto remaining = bit == ldos_output && !ldos_reference ? ldos_grid.size() : missing(bit);
       if (selected == 0 || remaining < best) { selected = bit; best = remaining; }
     }
@@ -3052,12 +3060,18 @@ Kpm::do_solve()
             (spectral_first ? path[i].cartesian : ldos_grid[i].cartesian);
         samples.emplace(point, &jobs[ids[i]].sample);
       }
-      energies = ldos_first && !dos_energies.empty() ? dos_energies : energy_grid(samples, spectral_first);
+      if (!ldos_first || local_energy_output())
+        energies = ldos_first && !dos_energies.empty() ? dos_energies : energy_grid(samples, spectral_first);
       if (dos_first)
       {
         dos_energies = energies;
-        write_dos(grid, tetrahedra, samples, energies);
-        Messages::info("KPM DOS written to " + get_output_directory() + "/kpm_dos.dat");
+        if (_plot_thermodynamics) write_thermodynamics(grid, samples);
+        if (_plot_greens) write_greens_function(grid, samples, energies);
+        if (_plot_dos)
+        {
+          write_dos(grid, tetrahedra, samples, energies);
+          Messages::info("KPM DOS written to " + get_output_directory() + "/kpm_dos.dat");
+        }
       }
       else if (spectral_first)
       {
@@ -3770,12 +3784,13 @@ Kpm::select_ldos_atoms()
       if (_ldos_atoms.empty())
       {
         if (root) Messages::info("WARNING: KPM LDOS skipped: ldos_atom_list contains no existing atoms.");
-        _plot_ldos = false;
-        _use_tetrahedra = _plot_dos && _use_tetrahedra;
+        _compute_ldos = false;
+        _use_tetrahedra = _compute_dos && _use_tetrahedra;
       }
       else
       {
-        Messages::info("KPM LDOS: " + std::to_string(_ldos_atoms.size()) +
+        prepare_local_groups();
+        Messages::info("KPM local observables: " + std::to_string(_ldos_atoms.size()) +
             " selected atoms; exact local orbital probes; no LDOS cache.");
         Messages::info(_gmp_sampling ? "KPM LDOS: GMP uses no spatial symmetry reduction of atomic projections." :
             "KPM LDOS: full periodic k-cell with the requested number_of_elements (atomic labels are not symmetry averaged).");
@@ -3787,10 +3802,10 @@ Kpm::select_ldos_atoms()
   comm.broadcast(failure);
   if (!failure.empty()) throw SolveFailedException(failure);
   comm.broadcast(_ldos_atoms);
-  int enabled = _plot_ldos;
+  int enabled = _compute_ldos;
   comm.broadcast(enabled);
-  _plot_ldos = enabled;
-  if (!_plot_ldos) _use_tetrahedra = _plot_dos && _use_tetrahedra;
+  _compute_ldos = enabled;
+  if (!_compute_ldos) _use_tetrahedra = _compute_dos && _use_tetrahedra;
 }
 
 void
@@ -3805,7 +3820,14 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
   const bool root = comm.rank() == 0;
   const std::vector<Atom> no_atoms;
   const auto& atoms = root ? _hamiltonian->get_atomistic_structure()->get_structure_atoms() : no_atoms;
+  const bool use_tetrahedra = _use_tetrahedra && local_spectra();
   const auto count = _ldos_atoms.size();
+  const double weight_sum = std::accumulate(points.begin(), points.end(), 0.0,
+      [](double sum,const KPoint& k) { return sum+k.weight; });
+  if (!(weight_sum > 0) || !std::isfinite(weight_sum) ||
+      std::any_of(points.begin(),points.end(),[](const KPoint& k){return !std::isfinite(k.weight) || k.weight<0;}))
+    throw SolveFailedException("Invalid local-observable k weights.");
+  double max_sigma = 0.0;
   const auto bins = energies.size() > 0 ? energies.size() - 1 : 0;
   const auto directory = get_output_directory();
   const auto root_operation = [&](const auto& operation)
@@ -3827,14 +3849,18 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
   std::vector<GapInterval> gaps;
   std::vector<std::vector<std::pair<std::size_t, std::size_t>>> incident;
   std::vector<std::array<std::size_t, 4>> vertex_ids;
-  std::unique_ptr<kpm::LdosBuffer> jackson, tetrahedron;
+  std::unique_ptr<kpm::LdosBuffer> jackson, tetrahedron, population, greens;
   int quantiles = 0, intervals = 0;
   std::size_t ranks = 0;
   double volume = 0.0;
   root_operation([&]
   {
-    jackson = std::make_unique<kpm::LdosBuffer>(directory, bins, count);
-    if (!_use_tetrahedra) return;
+    if (local_spectra()) jackson = std::make_unique<kpm::LdosBuffer>(directory, bins, count);
+    if (population_outputs())
+      population = std::make_unique<kpm::LdosBuffer>(directory, _occupation_points.size(), count, "atomic population");
+    if (_plot_local_greens)
+      greens = std::make_unique<kpm::LdosBuffer>(directory, 3*energies.size(), count, "local Green function");
+    if (!use_tetrahedra) return;
     tetrahedron = std::make_unique<kpm::LdosBuffer>(directory, bins, count);
     gaps = find_tetrahedron_gaps(points, samples);
     std::vector<double> lo, hi;
@@ -3896,13 +3922,17 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
       if (static_cast<std::size_t>(dimension) < atoms.size() || dimension % atoms.size() != 0)
         throw SolveFailedException("KPM LDOS requires an identical consecutive spin-orbital basis on each ETB atom.");
       const int orbitals = dimension / atoms.size();
+      if (_plot_charge)
+        for (auto index : _ldos_atoms)
+          if (_charge_reference.at(atoms[index].get_specie().get_string()) > orbitals)
+            throw SolveFailedException("Charge reference exceeds the represented orbital count; supply basis electron counts, not nuclear charges.");
       const int nonzeros = prepare_csr(dimension, rows, columns, values);
       kpm::progress("KPM LDOS " + k_point_header(points[k].scaled, k + 1, points.size()));
       // Build the unit-mass tetrahedron response once per k, then reuse it for
       // every atom. Linearity avoids storing atoms x k-points x moments/weights.
       std::unique_ptr<kpm::LdosBuffer> response;
       std::vector<std::pair<std::size_t, std::size_t>> response_span(ranks, {bins, 0});
-      if (_use_tetrahedra)
+      if (use_tetrahedra)
       {
         response = std::make_unique<kpm::LdosBuffer>(directory, ranks, bins);
         std::vector<double> idos(energies.size()), tail(energies.size());
@@ -3952,7 +3982,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
       std::vector<double> moments;
       std::vector<std::int64_t> seeds;
       std::vector<double> queries = energies;
-      if (_use_tetrahedra) queries.insert(queries.end(), vertices[k].edges.begin(), vertices[k].edges.end());
+      if (use_tetrahedra) queries.insert(queries.end(), vertices[k].edges.begin(), vertices[k].edges.end());
       const int max_workers = worker_count(std::min(batch_limit, count));
       std::vector<std::vector<double>> local_idos(max_workers, std::vector<double>(queries.size()));
       // Own one compacted/scaled operator for this K, including GPU residency.
@@ -3961,6 +3991,8 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
       work_columns = std::move(columns);
       work_values = std::move(values);
       struct OperatorScope { ~OperatorScope() { kpm_release_operator(); } } operator_scope;
+      double functional_center = std::numeric_limits<double>::quiet_NaN(), functional_half = 0;
+      std::vector<kpm::MomentFunctionals> functionals;
       for (std::size_t first = 0; first < count; first += batch_limit)
       {
         kpm::PhaseTimer preparation(kpm::Prepare);
@@ -3985,6 +4017,33 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
         moment_seconds += elapsed_seconds(started);
         if (status) throw SolveFailedException(error.front() ? error.data() : kpm_error(status));
         kpm::PhaseTimer reconstruction(kpm::Reconstruction);
+        max_sigma = std::max(max_sigma, kpm::occupation_detail::pi*half_width/_num_moments);
+        if (population_outputs())
+        {
+          if (center != functional_center || half_width != functional_half)
+          {
+            functionals = kpm::moment_functionals(_num_moments, center, half_width, _occupation_points, false);
+            functional_center = center; functional_half = half_width;
+          }
+          // Disjoint atom columns: each worker writes its own cells.
+          parallel_jobs(width, worker_count(width), [&](std::size_t a, int)
+          {
+            const auto* local = moments.data() + a*_num_moments;
+            for (std::size_t q=0; q<functionals.size(); ++q)
+            {
+              const auto value = functionals[q].population(local);
+              const double tolerance = 1e-8*std::max(1.0, local[0]);
+              if (value < -tolerance || value > local[0]+tolerance)
+                throw SolveFailedException("Atomic population violates its orbital state count.");
+              (*population)[q*count+first+a] += (points[k].weight/weight_sum)*
+                  std::clamp(value,0.0,local[0]);
+            }
+          });
+        }
+        if (_plot_local_greens)
+          accumulate_local_greens(energies, moments.data(), width, first, center, half_width,
+              points[k].weight/weight_sum, *greens);
+        if (!local_spectra()) continue;
         const int workers = worker_count(width);
         parallel_jobs(width, workers, [&](std::size_t a, int worker)
         {
@@ -3998,7 +4057,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
             (*jackson)[e * count + first + a] += points[k].weight *
                 std::max(0.0, mass) / (energies[e + 1] - energies[e]);
           }
-          if (_use_tetrahedra)
+          if (use_tetrahedra)
             for (int interval = 0; interval < intervals; ++interval)
               for (int q = 0; q < quantiles; ++q)
               {
@@ -4021,6 +4080,8 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
   root_operation([&]
   {
     kpm::PhaseTimer reconstruction(kpm::Reconstruction);
+    write_local_observables(energies, jackson.get(), tetrahedron.get(), population.get(), greens.get(), max_sigma);
+    if (!_plot_ldos) return;
     const auto filename = directory + "/kpm_ldos.dat";
     std::ofstream output(filename);
     if (!output) throw SolveFailedException("Cannot write " + filename);
@@ -4038,7 +4099,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
       output << '\n';
     }
     output << "# columns: E_eV";
-    for (const auto* method : (_use_tetrahedra ? std::vector<const char*>{"J", "T"} : std::vector<const char*>{"J"}))
+    for (const auto* method : (use_tetrahedra ? std::vector<const char*>{"J", "T"} : std::vector<const char*>{"J"}))
       for (const auto index : _ldos_atoms)
         output << ' ' << atoms[index].get_specie().get_string() << index + 1 << '(' << method << ')';
     output << '\n';
@@ -4050,7 +4111,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
         const double value = (*jackson)[e * count + a];
         output << ' ' << value;
       }
-      if (_use_tetrahedra)
+      if (use_tetrahedra)
         for (std::size_t a = 0; a < count; ++a)
         {
           const double value = (*tetrahedron)[e * count + a];
@@ -4068,7 +4129,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
         << "# Custom property syntax: https://chemapps.stolaf.edu/jmol/docs/#data\n"
         << "var ldosEnergy = 0.0; # eV: choose the nearest output bin\n"
         << "var ldosMethod = \"J\"; # J or T\n"
-        << "var ldosHasT = " << (_use_tetrahedra ? "true" : "false") << ";\n"
+        << "var ldosHasT = " << (use_tetrahedra ? "true" : "false") << ";\n"
         << R"Jmol(var ldosLines = load("kpm_ldos.dat").split("\n");
 var ldosXYZ = "";
 var ldosIDs = [];
