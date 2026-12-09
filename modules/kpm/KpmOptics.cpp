@@ -4,6 +4,7 @@
 #include "KpmOccupation.h"
 #include "KpmFermi.h"
 #include "KpmLogging.h"
+#include "KpmTiming.h"
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/base/InitFailedException.h"
 #include "tibercad/base/SolveFailedException.h"
@@ -54,6 +55,7 @@ struct OpticalMatrix {
 OpticalMatrix full_matrix(int n, const std::vector<int>& rows,
     const std::vector<int>& columns, const std::vector<Complex>& values)
 {
+  kpm::PhaseTimer timer(kpm::Prepare);
   if (n < 1 || rows.size() != std::size_t(n)+1 || (rows[0] != 0 && rows[0] != 1))
     throw std::runtime_error("Invalid KPM optical CSR dimensions or index base.");
   const int base = rows.front();
@@ -145,6 +147,7 @@ void hash_matrix(kpm::Fingerprint& hash,const OpticalMatrix& a)
 }
 std::pair<double,double> scale_hamiltonian(OpticalMatrix& h)
 {
+  kpm::PhaseTimer timer(kpm::Bounds);
   double lower=std::numeric_limits<double>::infinity(),upper=-lower;
   for(int i=0;i<h.n;++i) {
     double diagonal=0,radius=0;
@@ -541,7 +544,7 @@ void Kpm::solve_optics()
           sources.push_back({o.load_cache_from,false,nullptr});
         for(auto& source:sources) {
           try {
-            source.reader=std::make_unique<kpm::MomentFileReader>();source.reader->open(source.path,config);
+            source.reader=std::make_unique<kpm::MomentFileReader>();kpm::timed_cache([&] { source.reader->open(source.path,config); });
             kpm::progress("KPM optics cache opened: "+source.path+"; records = "+std::to_string(source.reader->size()));
           }catch(const std::exception& e) {
             Messages::info("WARNING: KPM optics cache unusable: "+source.path+"; reason: "+cache_reason(e));
@@ -626,14 +629,14 @@ void Kpm::solve_optics()
         }else Messages::info("WARNING: KPM optics cache free-space check unavailable: "+error.message()+
             "; cache I/O failures will disable saving and preserve the old cache.");
         try {
-          writer=std::make_unique<kpm::MomentFileWriter>(cache_path,config);
+          writer=kpm::timed_cache([&] { return std::make_unique<kpm::MomentFileWriter>(cache_path,config); });
           if(o.save_cache=="append")for(auto& source:sources)if(source.previous && source.reader) {
             std::string read_failure;
             source.reader->for_each_record([&](const auto& key,const auto& record){
               if(!read_failure.empty())return;
-              try {source.reader->read(key,moments);}
+              try {kpm::timed_cache([&] { source.reader->read(key,moments); });}
               catch(const std::exception& e) {read_failure=e.what();return;}
-              writer->append(key,record,moments);stored.insert(key);
+              kpm::timed_cache([&] { writer->append(key,record,moments); });stored.insert(key);
             });
             if(!read_failure.empty()) {
               disable_cache("cannot read existing cache during append: "+read_failure);
@@ -686,7 +689,7 @@ void Kpm::solve_optics()
                     throw std::runtime_error("H(k), optical operator, dimension or scaling changed at a requested k-point");
                   const auto reason=source.reader->incompatibility(key,config);
                   if(!reason.empty())throw std::runtime_error(reason);
-                  source.reader->read(key,moments);found=true;break;
+                  kpm::timed_cache([&] { source.reader->read(key,moments); });found=true;break;
                 }catch(const std::exception& e) {
                   Messages::info("WARNING: KPM optics cache rejected: "+source.path+"; reason: "+cache_reason(e));
                   source.reader.reset();
@@ -720,11 +723,13 @@ void Kpm::solve_optics()
                   const auto seed=static_cast<std::int64_t>(random.value()&UINT64_C(0x7fffffffffffffff))|INT64_C(1);
                   const double identity=1;
                   std::array<char,512> error{};
+                  kpm::PhaseTimer optical_time(kpm::OpticalWall);
                   const int status=kpm_optical_moments(dimension,h.rows.data(),h.columns.data(),h.values.data(),
                       p.rows.data(),p.columns.data(),p.values.data(),o.moments,o.probes,seed,tile,_use_gpu,
                       weighted?static_cast<int>(filters->sqrt_hole.size()):0,weighted?filters->sqrt_hole.data():&identity,
                       weighted?static_cast<int>(filters->sqrt_electron.size()):0,weighted?filters->sqrt_electron.data():&identity,
                       reinterpret_cast<Complex*>(history->data()),moments.data(),error.data(),error.size());
+                  optical_time.stop();
                   if(status)throw std::runtime_error(error[0]?error.data():
                       (status==2?"Cannot allocate KPM optical recurrence workspace.":"Non-finite or invalid KPM optical moments."));
                 }
@@ -739,7 +744,7 @@ void Kpm::solve_optics()
                 }
               }
               if(writer && stored.find(key)==stored.end())try {
-                writer->append(key,record,moments);stored.insert(key);
+                kpm::timed_cache([&] { writer->append(key,record,moments); });stored.insert(key);
               }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
               auto& target=weighted?point_emission:point_moments;
               for(std::size_t i=0;i<target.size();++i)target[i]+=moments[i]/channels;
@@ -749,6 +754,7 @@ void Kpm::solve_optics()
           });
         }
         on_root([&]{
+          kpm::PhaseTimer reconstruction(kpm::Reconstruction);
           const auto ai=integrated_basis(o.moments,o.initial_bins,o.valence,c,a);
           const auto af=integrated_basis(o.moments,o.final_bins,o.conduction,c,a);
           const double di=(o.valence[1]-o.valence[0])/o.initial_bins,df=(o.conduction[1]-o.conduction[0])/o.final_bins;
@@ -891,7 +897,7 @@ void Kpm::solve_optics()
       if(emission.is_open())emission.close();
     }
     if(writer)try {
-      writer->checkpoint(true);
+      kpm::timed_cache([&] { writer->checkpoint(true); });
       Messages::info("KPM optics cache saved to "+cache_path);
     }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
     std::string outputs;
@@ -974,9 +980,11 @@ void Kpm::solve_equilibrium_fermi(const std::vector<KPoint>& points,double volum
         kpm::Fingerprint random;random.add(o.seed);random.append(key.data(),sizeof(key));
         const auto seed=static_cast<std::int64_t>(random.value()&UINT64_C(0x7fffffffffffffff))|INT64_C(1);
         std::array<char,512> error{};
+        kpm::PhaseTimer carrier_time(kpm::CarrierWall);
         const int status=kpm_carrier_lanczos(n,h.rows.data(),h.columns.data(),h.values.data(),
             coefficients.size(),coefficients.data(),steps,probes,seed,_use_gpu,reinterpret_cast<Complex*>(basis->data()),
             diagonal.data(),off.data(),mass.data(),counts.data(),error.data(),error.size());
+        carrier_time.stop();
         if(status)throw std::runtime_error(error[0]?error.data():"Automatic Fermi Lanczos failed (allocation or non-finite result).");
         for(int probe=0;probe<probes;++probe)for(int band=0;band<2;++band) {
           const int id=2*probe+band,length=counts[id];

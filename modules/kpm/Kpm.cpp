@@ -5,6 +5,7 @@
 #include "Kpm.h"
 #include "KpmLdos.h"
 #include "KpmLogging.h"
+#include "KpmTiming.h"
 
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/atomistic/BulkCrystal.h"
@@ -1958,6 +1959,7 @@ Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = comm.rank() == 0;
+  kpm::PhaseTimer assembly(kpm::Assembly, root);
   int dimension;
   {
     // Hide only these repetitive provider info messages during KPM assembly.
@@ -2017,6 +2019,7 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
     {
       const auto compute = [&]() -> std::string
       {
+        kpm::PhaseTimer preparation(kpm::Prepare);
         const int nonzeros = prepare_csr(dimension, rows, columns, values);
         kpm::MomentFileRecord record;
         record.dimension = dimension;
@@ -2146,6 +2149,7 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
         int unused_column = 1;
         const int no_group = 0;
         std::array<char, 256> error{};
+        preparation.stop();
         const int status = kpm_compute_moments(dimension, nonzeros, rows.data(),
             nonzeros ? columns.data() : &unused_column, nonzeros ? values.data() : &unused_value,
             _num_moments, num_probes, projections, seeds.data(), bounds_seed, &center, &half_width,
@@ -2191,6 +2195,7 @@ Kpm::do_solve()
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
+  kpm::TimingRun timing(root, [](const std::string& line) { Messages::info(line); });
   const auto clean_empty_scratch = [&]
   {
     if (!root)
@@ -2223,6 +2228,7 @@ Kpm::do_solve()
     std::string failure;
     if (root)
     {
+      kpm::PhaseTimer initialization(kpm::GpuInit);
       try
       {
         const auto device = CudaRuntime::select_device();
@@ -2251,6 +2257,7 @@ Kpm::do_solve()
     clean_empty_scratch();
     return;
   }
+  const double prior_assembly = kpm_profile_value(kpm::Assembly);
   const auto start = KpmClock::now();
   std::vector<Tetrahedron> tetrahedra;
   const auto grid = (_plot_dos || _write_k_mesh) ? build_k_grid(tetrahedra) : std::vector<KPoint>();
@@ -2438,7 +2445,7 @@ Kpm::do_solve()
         return;
       try
       {
-        source.file.open(source.path, config);
+        kpm::timed_cache([&] { source.file.open(source.path, config); });
         std::mt19937 random(static_cast<std::mt19937::result_type>(_seed));
         std::string incompatible_record;
         const auto choose_point = [&](bool allow_rounded)
@@ -2477,7 +2484,7 @@ Kpm::do_solve()
           throw std::runtime_error(incompatible_record.empty() ?
               "no compatible k-point available for validation" : incompatible_record);
         std::vector<double> moments;
-        source.file.read(source.checked_key, moments);
+        kpm::timed_cache([&] { source.file.read(source.checked_key, moments); });
         k.assign(source.checked_k.begin(), source.checked_k.end());
       }
       catch (const std::exception& error)
@@ -2549,7 +2556,7 @@ Kpm::do_solve()
           continue;
         try
         {
-          cache.file.read(job.key, moments);
+          kpm::timed_cache([&] { cache.file.read(job.key, moments); });
           reusable[i] = static_cast<int>(source + 1);
           break;
         }
@@ -2597,7 +2604,7 @@ Kpm::do_solve()
         Messages::info("KPM append skipped (Hamiltonian dimension changed). The existing cache is intact.");
         return;
       }
-      auto staging = std::make_unique<kpm::MomentFileWriter>(cache_path, config);
+      auto staging = kpm::timed_cache([&] { return std::make_unique<kpm::MomentFileWriter>(cache_path, config); });
       if (previous.dimension > 0)
       {
         try
@@ -2605,8 +2612,8 @@ Kpm::do_solve()
           std::vector<double> old_moments;
           previous.file.for_each_record([&](const kpm::MomentKey& old_key, const kpm::MomentFileRecord& old_record)
           {
-            previous.file.read(old_key, old_moments);
-            staging->append(old_key, cached_record(previous, old_key, old_record), old_moments);
+            kpm::timed_cache([&] { previous.file.read(old_key, old_moments); });
+            kpm::timed_cache([&] { staging->append(old_key, cached_record(previous, old_key, old_record), old_moments); });
           });
         }
         catch (const std::exception& error)
@@ -2618,11 +2625,9 @@ Kpm::do_solve()
       }
       output = std::move(staging);
     }
-    output->append(key, record, moments);
+    kpm::timed_cache([&] { output->append(key, record, moments); });
   };
 
-  const auto compute_start = KpmClock::now();
-  const double prior_moments = moment_seconds;
   unsigned pending = (_plot_dos ? dos_output : 0u) | (_plot_spectral_function ? spectral_output : 0u) |
       (_plot_ldos ? ldos_output : 0u);
   std::vector<double> dos_energies;
@@ -2684,7 +2689,7 @@ Kpm::do_solve()
           const auto cached = cached_record(source, job.key, *source.file.find(job.key));
           job.sample.center = cached.center;
           job.sample.half_width = cached.half_width;
-          source.file.read(job.key, job.sample.moments);
+          kpm::timed_cache([&] { source.file.read(job.key, job.sample.moments); });
           save_record(job.key, cached, job.sample.moments);
         });
         job.ready = true;
@@ -2756,7 +2761,7 @@ Kpm::do_solve()
       }
       if (output)
       {
-        output->checkpoint(pending == 0);
+        kpm::timed_cache([&] { output->checkpoint(pending == 0); });
         if (pending == 0) Messages::info("KPM moments saved to " + cache_path);
         else kpm::progress("KPM cache checkpoint saved to " + cache_path);
       }
@@ -2779,8 +2784,7 @@ Kpm::do_solve()
       std::vector<Tetrahedron>().swap(ldos_tetrahedra);
   }
 
-  assembly_seconds = std::max(0.0, elapsed_seconds(compute_start) -
-      (moment_seconds - prior_moments) - output_seconds);
+  assembly_seconds = std::max(0.0, kpm_profile_value(kpm::Assembly) - prior_assembly);
 
   if (root && previous.dimension > 0 && save_enabled && !output)
     Messages::info("KPM cache already contains all requested k-points.");
@@ -2788,7 +2792,9 @@ Kpm::do_solve()
     Messages::info("KPM wall times (s): k sampling " + std::to_string(grid_seconds) +
         ", assembly/export " + std::to_string(assembly_seconds) +
         ", moments " + std::to_string(moment_seconds) +
-        ", output " + std::to_string(output_seconds));
+        ", output " + std::to_string(output_seconds) +
+        ", other " + std::to_string(std::max(0.0, elapsed_seconds(start) -
+            grid_seconds - assembly_seconds - moment_seconds - output_seconds)));
   clean_empty_scratch();
 }
 
@@ -2825,6 +2831,7 @@ void
 Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>& tetrahedra,
     const MomentCache& samples, const std::vector<double>& energies)
 {
+  kpm::PhaseTimer reconstruction(kpm::Reconstruction);
   const int workers = worker_count(points.size());
   using EnergyVector = std::vector<double>;
   std::vector<EnergyVector> idos_partials(workers, EnergyVector(_num_energies));
@@ -2882,6 +2889,7 @@ void
 Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCache& samples,
     const std::vector<double>& energies)
 {
+  kpm::PhaseTimer reconstruction(kpm::Reconstruction);
   const auto filename = get_output_directory() + "/kpm_A(k,E).dat";
   std::ofstream output(filename);
   if (!output)
@@ -3612,6 +3620,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
       std::vector<std::vector<double>> local_idos(max_workers, std::vector<double>(queries.size()));
       for (std::size_t first = 0; first < count; first += batch_limit)
       {
+        kpm::PhaseTimer preparation(kpm::Prepare);
         const auto width = std::min(batch_limit, count - first);
         if (width > static_cast<std::size_t>(std::numeric_limits<int>::max() / orbitals))
           throw SolveFailedException("KPM LDOS batch probe count exceeds the supported range.");
@@ -3626,6 +3635,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
         int unused_column = 1, no_color = 0;
         double center, half_width;
         std::array<char, 256> error{};
+        preparation.stop();
         const auto started = KpmClock::now();
         const int status = kpm_compute_moments(dimension, nonzeros, work_rows.data(),
             nonzeros ? work_columns.data() : &unused_column, nonzeros ? work_values.data() : &unused_value,
@@ -3634,6 +3644,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
             &unused_value, orbitals, orbitals, _lanczos_steps, 1, &no_color, _use_bsr ? orbitals : 1);
         moment_seconds += elapsed_seconds(started);
         if (status) throw SolveFailedException(error.front() ? error.data() : kpm_error(status));
+        kpm::PhaseTimer reconstruction(kpm::Reconstruction);
         const int workers = worker_count(width);
         parallel_jobs(width, workers, [&](std::size_t a, int worker)
         {
@@ -3669,6 +3680,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
   }
   root_operation([&]
   {
+    kpm::PhaseTimer reconstruction(kpm::Reconstruction);
     const auto filename = directory + "/kpm_ldos.dat";
     std::ofstream output(filename);
     if (!output) throw SolveFailedException("Cannot write " + filename);

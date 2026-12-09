@@ -67,6 +67,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   real(c_double) :: safe_center, safe_width, trial_center, trial_width
   real(c_double), allocatable :: diagonal(:), radius(:)
   integer(c_int64_t), allocatable :: rng_states(:), cycle_seeds(:)
+#include "KpmTiming.fh"
 #ifdef KPM_WITH_CUDA
   type(c_ptr) :: gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries
 
@@ -91,7 +92,9 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   end interface
 #endif
 
+  kpm_mark = kpm_wall_seconds()
   status = 1
+  call kpm_profile_scalar(n, nnz, num_probes * projections, num_moments)
   total_probes = num_probes * projections
   has_lower = .false.
   has_upper = .false.
@@ -156,19 +159,24 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   end do
   row_ptr(n + 1) = write_entry
 
+  call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
+  kpm_mark = kpm_wall_seconds()
   trial_width = 1.0_c_double
   if (lanczos_steps > 0) call lanczos_bounds(trial_center, trial_width)
+  call kpm_profile_add(kpm_t_bounds, kpm_wall_seconds() - kpm_mark)
   if (trial_width >= 1.0_c_double .or. half_width * trial_width <= tiny(half_width)) then
     call run_expansion()
     return
   end if
 
+  kpm_mark = kpm_wall_seconds()
   safe_center = center
   safe_width = half_width
   diagonal = (diagonal - trial_center) / trial_width
   values(1:write_entry - 1) = values(1:write_entry - 1) / trial_width
   center = safe_center + safe_width * trial_center
   half_width = safe_width * trial_width
+  call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
   call run_expansion()
   if (status == 0) then
     ! For a spectrum in [-1, 1], every trace moment has magnitude <= mu_0.
@@ -178,10 +186,12 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   end if
 
   ! Retry with the enclosing Gershgorin interval and the same probes.
+  kpm_mark = kpm_wall_seconds()
   diagonal = diagonal * trial_width + trial_center
   values(1:write_entry - 1) = values(1:write_entry - 1) * trial_width
   center = safe_center
   half_width = safe_width
+  call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
   call run_expansion()
 
 contains
@@ -189,6 +199,7 @@ contains
   subroutine run_expansion()
     if (use_cuda /= 0) then
 #ifdef KPM_WITH_CUDA
+      kpm_mark = kpm_wall_seconds()
       gpu_mirror_rows = c_null_ptr
       gpu_mirror_columns = c_null_ptr
       gpu_mirror_entries = c_null_ptr
@@ -202,6 +213,7 @@ contains
         gpu_mirror_columns = c_loc(mirror_columns(1))
         gpu_mirror_entries = c_loc(mirror_entries(1))
       end if
+      call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
       status = kpm_cuda_moments(n, write_entry - 1, row_ptr, column, values, diagonal, &
           gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, num_moments, num_probes, projections, seeds, &
           moments, error, error_size, groups, group, phase, orbitals_per_atom, trace_weight, color_period, color, block_size)
@@ -215,6 +227,7 @@ contains
       return
     end if
 
+    kpm_mark = kpm_wall_seconds()
     thread_limit = 1
 !$ thread_limit = omp_get_max_threads()
     ! Reuse a bounded set of recurrence vectors even for many probes or threads.
@@ -257,6 +270,7 @@ contains
     moments(0, :) = trace_weight
     status = 3
     if (all(ieee_is_finite(moments))) status = 0
+    call kpm_profile_add(kpm_t_cpuexpansion, kpm_wall_seconds() - kpm_mark)
   end subroutine run_expansion
 
   subroutine prepare_batch(first_probe, width, probe_seeds)

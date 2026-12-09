@@ -60,6 +60,8 @@ namespace
 #ifndef TC_HAVE_CUDA
     throw std::runtime_error("CUDA was requested, but this TiberCAD core was built without CUDA support.");
 #else
+    // Also cover embedded callers that do not use TiberCAD's main().
+    CudaRuntime::prepare_environment();
     CudaRuntime::DeviceInfo info;
     check(cudaGetDeviceCount(&info.visible_devices), "enumerate visible GPUs");
     if (info.visible_devices < 1)
@@ -97,6 +99,30 @@ namespace
   }
 }
 
+void CudaRuntime::prepare_environment()
+{
+#ifndef _WIN32
+  std::lock_guard<std::recursive_mutex> lock(selection_mutex());
+  const auto configured = [](const char* name)
+  {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0';
+  };
+  if ((configured("SLURM_JOB_ID") || configured("SLURM_JOBID")) &&
+      configured("CUDA_VISIBLE_DEVICES") && std::getenv("CUDA_DEVICE_ORDER") == nullptr)
+  {
+    // CUDA's default FASTEST_FIRST order may interpret a numeric SLURM mask
+    // differently from NVML. Never rewrite the allocation mask or an explicit
+    // ordering choice; choose the documented SLURM/NVML default before CUDA init.
+    if (::setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0) != 0)
+    {
+      const int error = errno;
+      throw std::runtime_error(std::string("CUDA: cannot set CUDA_DEVICE_ORDER: ") + std::strerror(error));
+    }
+  }
+#endif
+}
+
 CudaRuntime::DeviceInfo CudaRuntime::select_device()
 {
   std::lock_guard<std::recursive_mutex> lock(selection_mutex());
@@ -110,7 +136,11 @@ std::string CudaRuntime::describe(const DeviceInfo& device)
   text << "CUDA device: " << device.name << "; visible ordinal " << device.ordinal
        << " of " << device.visible_devices << "; capability sm_" << device.major << device.minor
        << "; memory " << std::fixed << std::setprecision(3)
-       << double(device.memory_bytes) / (1024.0 * 1024.0 * 1024.0) << " GiB.";
+       << double(device.memory_bytes) / (1024.0 * 1024.0 * 1024.0) << " GiB";
+  const char* visible = std::getenv("CUDA_VISIBLE_DEVICES");
+  const char* order = std::getenv("CUDA_DEVICE_ORDER");
+  text << "; CUDA_VISIBLE_DEVICES=" << (visible ? visible : "<unset>")
+       << "; CUDA_DEVICE_ORDER=" << (order ? order : "<unset>") << ".";
   return text.str();
 }
 

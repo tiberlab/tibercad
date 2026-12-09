@@ -27,6 +27,7 @@
 #include "tibercad/solver/slepc/EigenSolver.h"
 #include "tibercad/io/Database.h"
 #include "tibercad/utils/Utils.h"
+#include "tibercad/utils/CudaRuntime.h"
 #include "tibercad/io/Messages.h"
 #include "tibercad/base/InitFailedException.h"
 
@@ -42,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <exception>
 
 //#ifdef _WIN32
  #include "omp.h"
@@ -186,6 +188,16 @@ TiberCad::git_hash(void)
 void
 TiberCad::prepare_parallel_environment(void)
 {
+  // CUDA-aware MPI can initialize CUDA inside MPI_Init; set GPU ordering first.
+  try
+  {
+    CudaRuntime::prepare_environment();
+  }
+  catch (const std::exception& error)
+  {
+    std::cerr << "TiberCAD: " << error.what() << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
 #ifndef _WIN32
   const auto configured = [](const char* name)
   {

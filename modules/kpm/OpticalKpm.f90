@@ -22,6 +22,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
   integer :: allocation_status, probe, m, j, first, width, row
   integer(c_int64_t) :: state
   real(c_double) :: value, emission_mass
+#include "KpmTiming.fh"
 #ifdef KPM_WITH_CUDA
   interface
     function kpm_optical_cuda(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, tile, &
@@ -55,6 +56,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
     return
 #endif
   else
+    kpm_mark = kpm_wall_seconds()
     allocate(work(n,3), beta(n,tile), product(orders,tile), stat=allocation_status)
     status = 2
     if (allocation_status /= 0) return
@@ -145,6 +147,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
   end if
   status = 3
   if (all(ieee_is_finite(moments))) status = 0
+  if (gpu == 0) call kpm_profile_add(kpm_t_opticalcpu, kpm_wall_seconds() - kpm_mark)
 contains
   subroutine multiply(rows, columns, values, x, y)
     integer(c_int), intent(in) :: rows(*), columns(*)
@@ -245,6 +248,7 @@ function kpm_carrier_lanczos(n, hr, hc, hv, filter_orders, coefficients, steps, 
   integer :: allocation_status, probe, band, row, order, j, pass
   integer(c_int64_t) :: state
   real(c_double) :: norm, beta
+#include "KpmTiming.fh"
 #ifdef KPM_WITH_CUDA
   interface
     function kpm_carrier_cuda(n, hr, hc, hv, filter_orders, coefficients, steps, probes, seed, &
@@ -278,6 +282,7 @@ function kpm_carrier_lanczos(n, hr, hc, hv, filter_orders, coefficients, steps, 
 #endif
     return
   end if
+  kpm_mark = kpm_wall_seconds()
   status=2
   allocate(work(n,8),projection(steps),stat=allocation_status)
   if (allocation_status/=0) return
@@ -337,6 +342,7 @@ function kpm_carrier_lanczos(n, hr, hc, hv, filter_orders, coefficients, steps, 
   status=3
   if (all(ieee_is_finite(diagonal)) .and. all(ieee_is_finite(off_diagonal)) .and. &
       all(ieee_is_finite(mass))) status=0
+  call kpm_profile_add(kpm_t_carriercpu, kpm_wall_seconds() - kpm_mark)
 contains
   subroutine multiply(x,y)
     complex(c_double_complex), intent(in) :: x(n)

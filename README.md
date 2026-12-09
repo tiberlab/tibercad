@@ -58,7 +58,12 @@ does not modify that library's sources or impose a TiberCAD dependency on it.
 Build errors propagate instead of silently reusing an older library.
 
 At runtime the common CUDA API respects `CUDA_VISIBLE_DEVICES`, including
-scheduler GPU masks and UUIDs. One visible GPU is selected directly;
+scheduler GPU masks and UUIDs. Under SLURM, with a nonempty GPU mask and
+no explicit `CUDA_DEVICE_ORDER`, startup sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`
+before `MPI_Init`. This matches SLURM/NVML numbering instead of CUDA's
+default performance-based ordering. Explicit ordering is preserved and
+`CUDA_VISIBLE_DEVICES` is never rewritten. GPU logs include both variables.
+One visible GPU is selected directly;
 otherwise node-local MPI rank selects an ordinal cyclically. This maps
 ranks to devices; it does not turn a single-GPU algorithm into a multi-GPU
 algorithm. KPM uses one GPU on its solver root. Normally users only request
@@ -73,6 +78,8 @@ module's dependencies and include the normal `Make.rules`. Shared
 `Make.cuda` supplies architecture policy, compile flags and configuration
 stamps. Host-side code can include `tibercad/utils/CudaRuntime.h` and call
 `CudaRuntime::select_device()`; the public interface needs no CUDA headers.
+Embedded applications should call `CudaRuntime::prepare_environment()`
+before initializing MPI or any CUDA-using library.
 CPU-only builds retain the API and report an error only if GPU execution
 is requested. External libraries with a legacy device selector can be
 called through `CudaRuntime::LegacyDeviceScope`, which restores the

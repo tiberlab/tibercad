@@ -1,9 +1,12 @@
 /* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
 
+#include "KpmCudaTiming.h"
+
 #include <cuda_runtime.h>
 #include <cuComplex.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -19,7 +23,7 @@ namespace
   constexpr int threads = 256;
   constexpr int warp_size = 32;
   constexpr int max_blocks = 512;
-  constexpr int max_probe_lanes = 8;
+  constexpr int max_probe_lanes = 32;
   constexpr int rows_per_seed = 128;
   constexpr int steps_per_reduction = 16;
 
@@ -58,17 +62,26 @@ namespace
   class DeviceArray
   {
     public:
-      explicit DeviceArray(std::size_t count)
+      DeviceArray() = default;
+      explicit DeviceArray(std::size_t count) { reserve(count); }
+      void reserve(std::size_t count)
       {
-        if (count != 0)
-          check_cuda(cudaMalloc(reinterpret_cast<void**>(&_data), count * sizeof(T)),
-              "allocate device memory");
+        if (count == 0) { release(); return; }
+        if (count <= _capacity) return;
+        release();
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&_data), count * sizeof(T)), "allocate device memory");
+        _capacity = count;
+        kpm_profile_count(kpm::Allocations, 1);
+      }
+      void release()
+      {
+        if (_data) cudaFree(_data);
+        _data = nullptr; _capacity = 0;
       }
 
       ~DeviceArray()
       {
-        if (_data)
-          cudaFree(_data);
+        release();
       }
 
       DeviceArray(const DeviceArray&) = delete;
@@ -85,7 +98,45 @@ namespace
 
     private:
       T* _data = nullptr;
+      std::size_t _capacity = 0;
   };
+
+  struct Workspace
+  {
+    Stream stream;
+    DeviceArray<int> rows, columns, mirror_rows, mirror_columns, mirror_entries, group, color;
+    DeviceArray<cuDoubleComplex> values, phase, current, previous;
+    DeviceArray<double> diagonal, products, fused_products;
+    DeviceArray<std::uint64_t> seeds;
+    DeviceArray<double2> partial;
+    kpm::CudaEventPool events;
+    cudaDeviceProp properties{};
+    int device = 0;
+    Workspace()
+    {
+      check_cuda(cudaGetDevice(&device), "inspect workspace device");
+      check_cuda(cudaGetDeviceProperties(&properties, device), "inspect workspace limits");
+    }
+  };
+  thread_local std::unique_ptr<Workspace> workspace;
+
+  void release_workspace()
+  {
+    if (!workspace) return;
+    int previous = 0;
+    const bool known = cudaGetDevice(&previous) == cudaSuccess;
+    if (known && previous != workspace->device) cudaSetDevice(workspace->device);
+    workspace.reset();
+    if (known) cudaSetDevice(previous);
+  }
+  Workspace& get_workspace()
+  {
+    int device = 0;
+    check_cuda(cudaGetDevice(&device), "inspect current workspace device");
+    if (workspace && workspace->device != device) release_workspace();
+    if (!workspace) workspace.reset(new Workspace);
+    return *workspace;
+  }
 
   struct SparseMatrix
   {
@@ -199,6 +250,32 @@ namespace
     return state ^ (state << 17);
   }
 
+  std::uint64_t advance_chunk(std::uint64_t state)
+  {
+    // xorshift is linear over GF(2). Tabulate its exact 128-step transform
+    // by input byte, so the host need not regenerate every GPU random value.
+    // This is an integer identity, not an approximation or a different RNG.
+    static const auto table = []() -> std::array<std::array<std::uint64_t, 256>, 8>
+    {
+      std::array<std::uint64_t, 64> basis{};
+      for (int bit = 0; bit < 64; ++bit)
+      {
+        auto value = std::uint64_t(1) << bit;
+        for (int i = 0; i < rows_per_seed; ++i) value = next_random_state(value);
+        basis[bit] = value;
+      }
+      std::array<std::array<std::uint64_t, 256>, 8> result{};
+      for (int byte = 0; byte < 8; ++byte)
+        for (int value = 0; value < 256; ++value)
+          for (int bit = 0; bit < 8; ++bit)
+            if (value & (1 << bit)) result[byte][value] ^= basis[byte * 8 + bit];
+      return result;
+    }();
+    std::uint64_t result = 0;
+    for (int byte = 0; byte < 8; ++byte) result ^= table[byte][(state >> (byte * 8)) & 255];
+    return result;
+  }
+
   __global__ void fill_probes(int n, int lanes, int probes, std::size_t seed_count,
       const std::uint64_t* seeds, cuDoubleComplex* vectors, const int* colors,
       int color_period, int first_probe)
@@ -293,6 +370,48 @@ namespace
   }
 
   template <int Lanes>
+  __device__ cuDoubleComplex sparse_product(const SparseMatrix& matrix, std::size_t row,
+      const cuDoubleComplex* current, int lane)
+  {
+    const auto input = current[row * Lanes + lane];
+    auto sum = make_cuDoubleComplex(0.0, 0.0);
+    if (matrix.block_size > 1)
+    {
+      const auto size = static_cast<std::size_t>(matrix.block_size);
+      const auto block = row / size;
+      const auto row_offset = (row % size) * size;
+      for (int entry = matrix.rows[block]; entry < matrix.rows[block + 1]; ++entry)
+      {
+        const auto col = static_cast<std::size_t>(matrix.columns[entry]) * size;
+        const auto* block_row = matrix.values + static_cast<std::size_t>(entry) * size * size + row_offset;
+        for (std::size_t j = 0; j < size; ++j)
+          sum = cuCadd(sum, cuCmul(block_row[j], current[(col + j) * Lanes + lane]));
+      }
+    }
+    else
+    {
+      sum = make_cuDoubleComplex(matrix.diagonal[row] * input.x, matrix.diagonal[row] * input.y);
+      // The compacted CSR, including the optional Hermitian mirror, is one-based.
+      for (int entry = matrix.rows[row] - 1; entry < matrix.rows[row + 1] - 1; ++entry)
+      {
+        const std::size_t col = matrix.columns[entry] - 1;
+        sum = cuCadd(sum, cuCmul(matrix.values[entry], current[col * Lanes + lane]));
+      }
+      if (matrix.mirror_rows)
+      {
+        for (int entry = matrix.mirror_rows[row] - 1; entry < matrix.mirror_rows[row + 1] - 1; ++entry)
+        {
+          const std::size_t col = matrix.mirror_columns[entry] - 1;
+          const auto value = cuConj(matrix.values[matrix.mirror_entries[entry] - 1]);
+          sum = cuCadd(sum, cuCmul(value, current[col * Lanes + lane]));
+        }
+      }
+    }
+
+    return sum;
+  }
+
+  template <int Lanes>
   __global__ void advance_probes(SparseMatrix matrix, int n, int probes, bool first_step,
       bool separate_projections, const cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial)
   {
@@ -308,39 +427,7 @@ namespace
       {
         const auto index = row * Lanes + lane;
         const auto input = current[index];
-        auto sum = make_cuDoubleComplex(0.0, 0.0);
-        if (matrix.block_size > 1)
-        {
-          const auto size = static_cast<std::size_t>(matrix.block_size);
-          const auto block = row / size;
-          const auto row_offset = (row % size) * size;
-          for (int entry = matrix.rows[block]; entry < matrix.rows[block + 1]; ++entry)
-          {
-            const auto col = static_cast<std::size_t>(matrix.columns[entry]) * size;
-            const auto* block_row = matrix.values + static_cast<std::size_t>(entry) * size * size + row_offset;
-            for (std::size_t j = 0; j < size; ++j)
-              sum = cuCadd(sum, cuCmul(block_row[j], current[(col + j) * Lanes + lane]));
-          }
-        }
-        else
-        {
-          sum = make_cuDoubleComplex(matrix.diagonal[row] * input.x, matrix.diagonal[row] * input.y);
-          // The compacted CSR, including the optional Hermitian mirror, is one-based.
-          for (int entry = matrix.rows[row] - 1; entry < matrix.rows[row + 1] - 1; ++entry)
-          {
-            const std::size_t col = matrix.columns[entry] - 1;
-            sum = cuCadd(sum, cuCmul(matrix.values[entry], current[col * Lanes + lane]));
-          }
-          if (matrix.mirror_rows)
-          {
-            for (int entry = matrix.mirror_rows[row] - 1; entry < matrix.mirror_rows[row + 1] - 1; ++entry)
-            {
-              const std::size_t col = matrix.mirror_columns[entry] - 1;
-              const auto value = cuConj(matrix.values[matrix.mirror_entries[entry] - 1]);
-              sum = cuCadd(sum, cuCmul(value, current[col * Lanes + lane]));
-            }
-          }
-        }
+        auto sum = sparse_product<Lanes>(matrix, row, current, lane);
 
         if (!first_step)
         {
@@ -406,6 +493,7 @@ namespace
     const int blocks = std::min(max_blocks, 1 + (n - 1) / rows_per_block);
     const int num_steps = num_moments / 2;
     const int partial_lanes = projections > 1 ? Lanes : 1;
+    kpm_profile_count(kpm::Launches, num_steps + (num_steps + steps_per_reduction - 1) / steps_per_reduction);
     for (int step = 1; step <= num_steps; ++step)
     {
       const int slot = (step - 1) % steps_per_reduction;
@@ -421,6 +509,94 @@ namespace
             partial, blocks, step - slot, num_moments, first_probe, projections, probes, partial_lanes, products);
         check_cuda(cudaGetLastError(), "launch moment reduction");
       }
+    }
+  }
+
+  // Each block owns an independent probe and both recurrence vectors.
+  // Synchronization never crosses blocks; unlike a persistent multi-block
+  // kernel this is valid on Kepler as well as newer GPUs.
+  __global__ void fused_probes(SparseMatrix matrix, int n, int probes, int orders,
+      int first_probe, int projections, int groups, const int* group,
+      const cuDoubleComplex* phase, int atoms, int orbitals_per_atom,
+      const std::uint64_t* seeds, const int* colors, int color_period,
+      double basis_amplitude, double* products)
+  {
+    extern __shared__ cuDoubleComplex vectors[];
+    auto* current = vectors;
+    auto* previous = vectors + n;
+    const int probe = first_probe + blockIdx.x;
+    const int projection = probe % projections;
+    for (int row = threadIdx.x; row < n; row += blockDim.x)
+    {
+      auto value = make_cuDoubleComplex(0.0, 0.0);
+      if (groups < 0)
+      {
+        if (row == group[projection] - 1 + probe / projections)
+          value.x = basis_amplitude;
+      }
+      else
+      {
+        const int random_row = groups > 0 ? group[row] - 1 : row;
+        if (random_row >= 0)
+        {
+          auto state = seeds[static_cast<std::size_t>(random_row / rows_per_seed) * probes + blockIdx.x];
+          for (int j = 0; j <= random_row % rows_per_seed; ++j) state = next_random_state(state);
+          const unsigned int angle = state >> 62;
+          const bool negative = colors && (__popc(colors[random_row] & (probe % color_period)) & 1);
+          const double sign = negative ? -1.0 : 1.0;
+          value = make_cuDoubleComplex(sign * ((angle == 0) - (angle == 2)),
+              sign * ((angle == 1) - (angle == 3)));
+          if (groups > 0)
+            value = cuCmul(phase[static_cast<std::size_t>(projection) * atoms + row / orbitals_per_atom], value);
+        }
+      }
+      current[row] = value;
+    }
+    __syncthreads();
+    for (int step = 1; step <= orders / 2; ++step)
+    {
+      double2 sum = make_double2(0.0, 0.0);
+      for (int row = threadIdx.x; row < n; row += blockDim.x)
+      {
+        const auto input = current[row];
+        auto next = sparse_product<1>(matrix, row, current, 0);
+        if (step > 1)
+          next = make_cuDoubleComplex(2.0 * next.x - previous[row].x, 2.0 * next.y - previous[row].y);
+        previous[row] = next;
+        sum.x += input.x * next.x + input.y * next.y;
+        sum.y += next.x * next.x + next.y * next.y;
+      }
+      const auto reduced = block_sum(sum);
+      if (threadIdx.x == 0)
+      {
+        auto* output = products + static_cast<std::size_t>(blockIdx.x) * orders;
+        output[2 * step - 1] = reduced.x;
+        if (step <= (orders - 1) / 2) output[2 * step] = reduced.y;
+      }
+      // All reads of current and the reduction scratch must finish before
+      // either buffer can become the next iteration's write destination.
+      __syncthreads();
+      auto* spare = current; current = previous; previous = spare;
+    }
+  }
+
+  __global__ void accumulate_fused(const double* partial, int probes, int orders,
+      int first_probe, int projections, double* products)
+  {
+    const auto count = static_cast<std::size_t>(orders) * projections;
+    for (std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        index < count; index += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    {
+      const int order = index % orders;
+      if (order == 0) continue;
+      const int projection = index / orders;
+      int first = projection - first_probe % projections;
+      if (first < 0) first += projections;
+      double sum = 0.0;
+      // Fixed probe order avoids atomics and nondeterministic accumulation.
+      for (std::size_t probe = first; probe < static_cast<std::size_t>(probes); probe += projections)
+        sum += partial[probe * orders + order];
+      products[index] += sum;
     }
   }
 
@@ -441,11 +617,9 @@ namespace
 
   int probe_lanes(int probes)
   {
-    if (probes > 4)
-      return 8;
-    if (probes > 2)
-      return 4;
-    return probes;
+    int lanes = 1;
+    while (lanes < probes && lanes < max_probe_lanes) lanes *= 2;
+    return lanes;
   }
 
   void compute_moments(int n, int nnz, const int* rows, const int* columns, const void* values,
@@ -454,8 +628,10 @@ namespace
       double* moments, int groups, const int* group, const void* phase, int orbitals_per_atom,
       double trace_weight, int color_period, const int* color, int block_size)
   {
-    const Stream stream;
-    const auto queue = stream.get();
+    kpm::PhaseTimer whole(kpm::GpuWall);
+    kpm::PhaseTimer setup(kpm::GpuSetup);
+    auto& work = get_workspace();
+    const auto queue = work.stream.get();
     auto bsr = pack_blocks(n, block_size, nnz, rows, columns, values, diagonal,
         mirror_rows, mirror_columns, mirror_entries);
     const bool use_blocks = !bsr.rows.empty();
@@ -465,145 +641,211 @@ namespace
     const std::size_t diagonal_count = use_blocks ? 0 : n;
     const std::size_t mirror_size = !use_blocks && mirror_rows ? nnz : 0;
     const std::size_t mirror_row_count = mirror_size > 0 ? row_count : 0;
-    const DeviceArray<int> d_rows(row_count), d_columns(column_count);
-    const DeviceArray<cuDoubleComplex> d_values(value_count);
-    const DeviceArray<double> d_diagonal(diagonal_count);
-    const DeviceArray<int> d_mirror_rows(mirror_row_count);
-    const DeviceArray<int> d_mirror_columns(mirror_size), d_mirror_entries(mirror_size);
-    d_rows.upload(use_blocks ? bsr.rows.data() : rows, row_count, queue);
-    d_columns.upload(use_blocks ? bsr.columns.data() : columns, column_count, queue);
-    d_values.upload(use_blocks ? static_cast<const void*>(bsr.values.data()) : values, value_count, queue);
-    d_diagonal.upload(diagonal, diagonal_count, queue);
-    d_mirror_rows.upload(mirror_rows, mirror_row_count, queue);
-    d_mirror_columns.upload(mirror_columns, mirror_size, queue);
-    d_mirror_entries.upload(mirror_entries, mirror_size, queue);
-    const SparseMatrix matrix{d_rows.get(), d_columns.get(), d_values.get(), d_diagonal.get(),
-      d_mirror_rows.get(), d_mirror_columns.get(), d_mirror_entries.get(), use_blocks ? block_size : 1};
-
-    if (use_blocks)
-    {
-      check_cuda(cudaStreamSynchronize(queue), "finish sparse matrix upload");
-      bsr = {};
-    }
-
     const std::size_t projected_rows = groups < 0 ? projections : (groups > 0 ? n : 0);
-    const DeviceArray<int> d_group(projected_rows);
     const int atoms = n / orbitals_per_atom;
     const auto phase_count = groups > 0 ? static_cast<std::size_t>(atoms) * projections : 0;
-    const DeviceArray<cuDoubleComplex> d_phase(phase_count);
-    d_group.upload(group, projected_rows, queue);
-    d_phase.upload(phase, phase_count, queue);
     const std::size_t colored_rows = color_period > 1 ? n : 0;
-    const DeviceArray<int> d_color(colored_rows);
-    d_color.upload(color, colored_rows, queue);
     const int random_size = groups > 0 ? groups : n;
     const int chunks = 1 + (random_size - 1) / rows_per_seed;
     const int total_probes = num_probes * projections;
     const auto moment_count = static_cast<std::size_t>(num_moments) * projections;
-    const DeviceArray<double> products(moment_count);
+    work.rows.reserve(row_count); work.columns.reserve(column_count); work.values.reserve(value_count);
+    work.diagonal.reserve(diagonal_count); work.mirror_rows.reserve(mirror_row_count);
+    work.mirror_columns.reserve(mirror_size); work.mirror_entries.reserve(mirror_size);
+    work.group.reserve(projected_rows); work.phase.reserve(phase_count);
+    work.color.reserve(colored_rows); work.products.reserve(moment_count);
+    const SparseMatrix matrix{work.rows.get(), work.columns.get(), work.values.get(), work.diagonal.get(),
+      mirror_size ? work.mirror_rows.get() : nullptr, mirror_size ? work.mirror_columns.get() : nullptr,
+      mirror_size ? work.mirror_entries.get() : nullptr, use_blocks ? block_size : 1};
+
     std::size_t free_device_bytes, total_device_bytes;
     check_cuda(cudaMemGetInfo(&free_device_bytes, &total_device_bytes), "query device memory");
-    const auto lane_bytes = 2 * static_cast<std::size_t>(n) * sizeof(cuDoubleComplex) +
-        static_cast<std::size_t>(chunks) * sizeof(std::uint64_t) +
-        steps_per_reduction * max_blocks * sizeof(double2);
-    int batch_limit = max_probe_lanes;
-    while (batch_limit > 1 &&
-        static_cast<std::size_t>(probe_lanes(std::min(total_probes, batch_limit))) > free_device_bytes / lane_bytes)
-      batch_limit /= 2;
-    const auto max_lanes = static_cast<std::size_t>(probe_lanes(std::min(total_probes, batch_limit)));
-    std::vector<std::uint64_t> seeds(chunks * max_lanes);
-    const DeviceArray<std::uint64_t> d_seeds(seeds.size());
-    const DeviceArray<cuDoubleComplex> current(n * max_lanes), previous(n * max_lanes);
-    const DeviceArray<double2> partial(steps_per_reduction * max_blocks * (projections > 1 ? max_lanes : 1));
-    const std::size_t moment_bytes = moment_count * sizeof(double);
-    check_cuda(cudaMemsetAsync(products.get(), 0, moment_bytes, queue), "clear moment sums");
-
+    const auto shared_bytes = 2 * static_cast<std::size_t>(n) * sizeof(cuDoubleComplex);
+    const auto fused_probe_bytes = static_cast<std::size_t>(num_moments) * sizeof(double) +
+        static_cast<std::size_t>(chunks) * sizeof(std::uint64_t);
+    const auto fused_budget = std::min<std::size_t>(64u * 1024u * 1024u, free_device_bytes / 4);
+    // One block per probe should not replace a well-occupied streamed
+    // multiply with only a handful of blocks for a relatively large matrix.
+    const bool enough_probes = total_probes >= std::max(1, work.properties.multiProcessorCount / 2);
+    const bool tiny_matrix = value_count <= 8192;
+    const bool fused = n <= 1024 && value_count <= 65536 && (tiny_matrix || enough_probes) &&
+        shared_bytes + 256 <= work.properties.sharedMemPerBlock &&
+        shared_bytes + 256 <= work.properties.sharedMemPerMultiprocessor / 2 &&
+        !work.properties.kernelExecTimeoutEnabled && fused_probe_bytes <= fused_budget;
+    int batch_limit;
+    std::size_t max_lanes;
+    if (fused)
+    {
+      const auto target = std::min(total_probes, std::max(32, work.properties.multiProcessorCount * 4));
+      batch_limit = static_cast<int>(std::min<std::size_t>(target, fused_budget / fused_probe_bytes));
+      max_lanes = batch_limit;
+      work.current.reserve(0); work.previous.reserve(0); work.partial.reserve(0);
+      work.fused_products.reserve(static_cast<std::size_t>(num_moments) * batch_limit);
+      kpm_profile_count(kpm::Fused, 1);
+    }
+    else
+    {
+      const auto lane_bytes = 2 * static_cast<std::size_t>(n) * sizeof(cuDoubleComplex) +
+          static_cast<std::size_t>(chunks) * sizeof(std::uint64_t) +
+          steps_per_reduction * max_blocks * sizeof(double2);
+      batch_limit = max_probe_lanes;
+      while (batch_limit > 1 &&
+          static_cast<std::size_t>(probe_lanes(std::min(total_probes, batch_limit))) > free_device_bytes / 2 / lane_bytes)
+        batch_limit /= 2;
+      max_lanes = probe_lanes(std::min(total_probes, batch_limit));
+      work.fused_products.reserve(0);
+      work.current.reserve(static_cast<std::size_t>(n) * max_lanes);
+      work.previous.reserve(static_cast<std::size_t>(n) * max_lanes);
+      work.partial.reserve(steps_per_reduction * max_blocks * (projections > 1 ? max_lanes : 1));
+      kpm_profile_count(kpm::Streamed, 1);
+    }
+    work.seeds.reserve(groups < 0 ? 0 : static_cast<std::size_t>(chunks) * max_lanes);
+    std::vector<std::uint64_t> seeds(groups < 0 ? 0 : static_cast<std::size_t>(chunks) * max_lanes);
     std::vector<std::uint64_t> states(initial_seeds, initial_seeds + projections);
     auto cycle_seeds = states;
+    setup.stop();
+
+    kpm::CudaTimeline timeline(queue, work.events);
+    timeline.begin(kpm::GpuUpload);
+    work.rows.upload(use_blocks ? bsr.rows.data() : rows, row_count, queue);
+    work.columns.upload(use_blocks ? bsr.columns.data() : columns, column_count, queue);
+    work.values.upload(use_blocks ? static_cast<const void*>(bsr.values.data()) : values, value_count, queue);
+    work.diagonal.upload(diagonal, diagonal_count, queue);
+    work.mirror_rows.upload(mirror_rows, mirror_row_count, queue);
+    work.mirror_columns.upload(mirror_columns, mirror_size, queue);
+    work.mirror_entries.upload(mirror_entries, mirror_size, queue);
+    work.group.upload(group, projected_rows, queue);
+    work.phase.upload(phase, phase_count, queue);
+    work.color.upload(color, colored_rows, queue);
+    timeline.end();
+    if (use_blocks)
+    {
+      check_cuda(cudaStreamSynchronize(queue), "finish sparse matrix upload");
+      bsr = {}; // Do not retain an extra O(nnz) host matrix during recurrence.
+    }
+    check_cuda(cudaMemsetAsync(work.products.get(), 0, moment_count * sizeof(double), queue), "clear moment sums");
+
     for (int first_probe = 0; first_probe < total_probes; )
     {
       const int probes = std::min(batch_limit, total_probes - first_probe);
-      const int lanes = probe_lanes(probes);
-      if (groups < 0)
+      const int lanes = fused ? probes : probe_lanes(probes);
+      if (groups >= 0)
       {
-        const auto count = static_cast<std::size_t>(n) * lanes;
-        const auto blocks = 1 + (count - 1) / threads;
-        basis_probes<<<blocks, threads, 0, queue>>>(count, lanes, probes, projections,
-            first_probe, d_group.get(), std::sqrt(trace_weight), current.get());
-        check_cuda(cudaGetLastError(), "launch exact local basis initialization");
+        kpm::PhaseTimer seed_time(kpm::GpuSeeds);
+        // Chunk starts follow CPU probe order, including colored-probe cycles.
+        for (int lane = 0; lane < probes; ++lane)
+        {
+          const int probe = first_probe + lane;
+          const int projection = probe % projections;
+          const bool new_cycle = (probe / projections) % color_period == 0;
+          if (new_cycle) cycle_seeds[projection] = states[projection];
+          auto lane_state = cycle_seeds[projection];
+          for (int chunk = 0; chunk < chunks; ++chunk)
+          {
+            seeds[static_cast<std::size_t>(chunk) * lanes + lane] = lane_state;
+            const int rows_in_chunk = std::min(rows_per_seed, random_size - chunk * rows_per_seed);
+            if (rows_in_chunk == rows_per_seed)
+              lane_state = advance_chunk(lane_state);
+            else
+              for (int row = 0; row < rows_in_chunk; ++row) lane_state = next_random_state(lane_state);
+          }
+          if (new_cycle) states[projection] = lane_state;
+        }
+        seed_time.stop();
+        timeline.begin(kpm::GpuUpload);
+        work.seeds.upload(seeds.data(), static_cast<std::size_t>(chunks) * lanes, queue);
+        timeline.end();
+      }
+
+      timeline.begin(kpm::GpuKernels);
+      if (fused)
+      {
+        fused_probes<<<probes, threads, shared_bytes, queue>>>(matrix, n, probes, num_moments,
+            first_probe, projections, groups, work.group.get(), work.phase.get(), atoms, orbitals_per_atom,
+            work.seeds.get(), work.color.get(), color_period, std::sqrt(trace_weight), work.fused_products.get());
+        check_cuda(cudaGetLastError(), "launch fused Chebyshev recurrence");
+        const auto blocks = std::min<std::size_t>(max_blocks, 1 + (moment_count - 1) / threads);
+        accumulate_fused<<<blocks, threads, 0, queue>>>(work.fused_products.get(), probes, num_moments,
+            first_probe, projections, work.products.get());
+        check_cuda(cudaGetLastError(), "launch fused moment reduction");
+        kpm_profile_count(kpm::Launches, 2);
       }
       else
       {
-      // Save chunk starts in CPU probe order so seeds match across backends and k-points.
-      for (int lane = 0; lane < probes; ++lane)
-      {
-        const int probe = first_probe + lane;
-        const int projection = probe % projections;
-        const bool new_cycle = (probe / projections) % color_period == 0;
-        if (new_cycle)
-          cycle_seeds[projection] = states[projection];
-        auto lane_state = cycle_seeds[projection];
-        for (int chunk = 0; chunk < chunks; ++chunk)
+        if (groups < 0)
         {
-          seeds[static_cast<std::size_t>(chunk) * lanes + lane] = lane_state;
-          const int rows_in_chunk = std::min(rows_per_seed, random_size - chunk * rows_per_seed);
-          for (int row = 0; row < rows_in_chunk; ++row)
-            lane_state = next_random_state(lane_state);
+          const auto count = static_cast<std::size_t>(n) * lanes;
+          basis_probes<<<1 + (count - 1) / threads, threads, 0, queue>>>(count, lanes, probes, projections,
+              first_probe, work.group.get(), std::sqrt(trace_weight), work.current.get());
+          check_cuda(cudaGetLastError(), "launch exact local basis initialization");
+          kpm_profile_count(kpm::Launches, 1);
         }
-        if (new_cycle)
-          states[projection] = lane_state;
+        else
+        {
+          const auto seed_count = static_cast<std::size_t>(chunks) * lanes;
+          fill_probes<<<1 + (seed_count - 1) / threads, threads, 0, queue>>>(random_size, lanes, probes, seed_count,
+              work.seeds.get(), groups > 0 ? work.previous.get() : work.current.get(),
+              work.color.get(), color_period, first_probe);
+          check_cuda(cudaGetLastError(), "launch random probe initialization");
+          kpm_profile_count(kpm::Launches, 1);
+          if (groups > 0)
+          {
+            const auto count = projected_rows * lanes;
+            project_probes<<<1 + (count - 1) / threads, threads, 0, queue>>>(count, lanes, probes,
+                work.group.get(), work.phase.get(), atoms, orbitals_per_atom, projections, first_probe,
+                work.previous.get(), work.current.get());
+            check_cuda(cudaGetLastError(), "launch Bloch projection");
+            kpm_profile_count(kpm::Launches, 1);
+          }
+        }
+        switch (lanes)
+        {
+          case 1:
+            compute_batch<1>(matrix, n, probes, num_moments, first_probe, projections,
+                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
+            break;
+          case 2:
+            compute_batch<2>(matrix, n, probes, num_moments, first_probe, projections,
+                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
+            break;
+          case 4:
+            compute_batch<4>(matrix, n, probes, num_moments, first_probe, projections,
+                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
+            break;
+          case 8:
+            compute_batch<8>(matrix, n, probes, num_moments, first_probe, projections,
+                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
+            break;
+          case 16:
+            compute_batch<16>(matrix, n, probes, num_moments, first_probe, projections,
+                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
+            break;
+          case 32:
+            compute_batch<32>(matrix, n, probes, num_moments, first_probe, projections,
+                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
+            break;
+        }
       }
-
-      const auto seed_count = static_cast<std::size_t>(chunks) * lanes;
-      d_seeds.upload(seeds.data(), seed_count, queue);
-      const int init_blocks = 1 + (seed_count - 1) / threads;
-      fill_probes<<<init_blocks, threads, 0, queue>>>(random_size, lanes, probes, seed_count,
-          d_seeds.get(), groups > 0 ? previous.get() : current.get(), d_color.get(), color_period, first_probe);
-      check_cuda(cudaGetLastError(), "launch random probe initialization");
-      if (groups > 0)
-      {
-        const auto count = projected_rows * lanes;
-        const int blocks = 1 + (count - 1) / threads;
-        project_probes<<<blocks, threads, 0, queue>>>(count, lanes, probes,
-            d_group.get(), d_phase.get(), atoms, orbitals_per_atom, projections, first_probe,
-            previous.get(), current.get());
-        check_cuda(cudaGetLastError(), "launch Bloch projection");
-      }
-
-      } // basis or stochastic initialization
-
-      switch (lanes)
-      {
-        case 1:
-          compute_batch<1>(matrix, n, probes, num_moments, first_probe, projections, current.get(), previous.get(),
-              partial.get(), products.get(), queue);
-          break;
-        case 2:
-          compute_batch<2>(matrix, n, probes, num_moments, first_probe, projections, current.get(), previous.get(),
-              partial.get(), products.get(), queue);
-          break;
-        case 4:
-          compute_batch<4>(matrix, n, probes, num_moments, first_probe, projections, current.get(), previous.get(),
-              partial.get(), products.get(), queue);
-          break;
-        case 8:
-          compute_batch<8>(matrix, n, probes, num_moments, first_probe, projections, current.get(), previous.get(),
-              partial.get(), products.get(), queue);
-          break;
-      }
-
+      timeline.end();
       first_probe += probes;
       if (first_probe < total_probes)
         check_cuda(cudaStreamSynchronize(queue), "finish probe batch");
     }
 
-    check_cuda(cudaMemcpyAsync(moments, products.get(), moment_bytes, cudaMemcpyDeviceToHost, queue),
-        "copy moment sums to host");
-    check_cuda(cudaStreamSynchronize(queue), "finish moment expansion");
+    timeline.begin(kpm::GpuDownload);
+    check_cuda(cudaMemcpyAsync(moments, work.products.get(), moment_count * sizeof(double),
+        cudaMemcpyDeviceToHost, queue), "copy moment sums to host");
+    timeline.end();
+    timeline.collect(); // Final wait; never synchronize once per polynomial order.
     for (int projection = 0; projection < projections; ++projection)
       normalize_products(moments + static_cast<std::size_t>(projection) * num_moments,
           num_moments, num_probes, trace_weight);
   }
+}
+
+extern "C" void kpm_cuda_release_workspace()
+{
+  release_workspace();
 }
 
 extern "C" int kpm_cuda_device(char* error, int error_size)

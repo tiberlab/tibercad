@@ -37,6 +37,9 @@ Subsequent KPM-only source changes can use ``make -C modules/kpm``.
 
 With ``backend=gpu``, KPM uses the shared runtime's device selection and
 logs the GPU name, visible ordinal, compute capability and memory.
+The shared startup sets ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` for SLURM GPU
+jobs before MPI initialization, unless the user already selected an order.
+The device log includes the effective mask and ordering.
 The scheduler's ``CUDA_VISIBLE_DEVICES`` is respected; no
 ``CUDA_SELECT_GPU`` export is normally needed. KPM uses one GPU on its
 solver root. It checks its kernel image before k sampling or Hamiltonian
@@ -1032,13 +1035,61 @@ independent matrix-vector products. Both paths use the same random vector
 sequence. Floating-point results may differ in the last digits because
 the block path groups the row sums differently.
 
-The CUDA backend uploads the rescaled CSR for each k-point and keeps
-the Chebyshev recurrence vectors and reductions on the GPU. It processes
-up to eight random vectors together and uses the same random phase
-sequence and spectral bounds as the CPU backend. Moment values may
-differ in the last digits due to floating-point summation order.
-Hamiltonian assembly, DOS reconstruction, and tetrahedron integration
-run on the CPU.
+The CUDA backend uploads the rescaled matrix for each k-point and keeps
+recurrences and reductions on the GPU. For small matrices (at most 1024
+rows and 65536 stored off-diagonal/BSR values), it can run a complete probe
+recurrence inside one CUDA block with
+both vectors in shared memory. Selection also checks shared-memory limits,
+probe occupancy, shared-memory space for at least two blocks per SM,
+temporary-memory budget and display-GPU timeouts. Tiny
+matrices avoid the occupancy restriction. This removes the per-order
+kernel launches; it does not change the polynomial order or probe count.
+Other matrices use the streamed path, with up to 32 interleaved probe lanes
+subject to available memory.
+
+Scalar CUDA matrix/work buffers and timing events are reused across
+k-points. Optical calls reuse their cuBLAS context; filter source additions
+are fused into SpMV. Optical moment tiles accumulate on the device when a
+bounded (at most 64 MiB) table fits; otherwise they use host accumulation.
+No recurrence history is retained across solves. All CUDA workspace and
+contexts are released at solve completion, including failure paths.
+
+The GPU host prepares chunk-start seeds using an exact tabulated
+128-step xorshift transform, avoiding duplicate per-orbital random generation
+on the CPU. The random streams, independent projections and spectral bounds
+are unchanged. Moment values may differ in the last digits due to floating-point
+summation order. Hamiltonian assembly, DOS reconstruction and tetrahedron
+integration run on the CPU.
+
+One profiling summary is written per solve, not per k-point. It reports:
+
+* Actual collective Hamiltonian assembly/export wall time.
+* CPU CSR/projection preparation, spectral bounds and scalar recurrence
+  (the latter includes its probe initialization and workspace).
+* CUDA device initialization/kernel-image check, expansion wall time, setup,
+  CPU probe-seed generation, submit/wait/postprocessing remainder and
+  end-of-solve workspace release.
+* CUDA stream intervals for H2D uploads, kernels (including device-to-device
+  work and cuBLAS) and D2H downloads, measured with CUDA events.
+* Optical/carrier core wall time and CPU paths, reconstruction/output and
+  cache open/record read/write/checkpoint time.
+* Scalar dimensions, input CSR nonzero counts, actual probe counts, moment
+  orders, selected GPU paths,
+  explicit scalar kernel launches and numeric-core buffer allocation counts.
+
+Stream times are **included in** CUDA wall time; do not add them to wall
+time or to each other’s parent categories. They can include host-submission
+gaps and GPU contention, rather than representing exclusive hardware-active
+time. Optical core totals also contain their CPU/GPU subphases. Cache and
+reconstruction timers are root wall time; they are not sums of OpenMP
+worker CPU time. Events are recycled and their count is bounded; event
+collection waits at completion or bounded checkpoints, not every recurrence
+step. Existing high-level output timers include file writing/bookkeeping.
+The high-level assembly/export field is now measured directly, rather than
+estimated as the remainder of the solve time. The high-level other field
+contains remaining cache/preparation/bookkeeping work. CUDA initialization
+precedes that scalar sampling/solve interval and is reported separately.
+The profiling summary spans all requested outputs, including optics.
 
 DOS reconstruction and spectral quantiles run across k-points.
 Tetrahedron integration runs across tetrahedra, evaluating the

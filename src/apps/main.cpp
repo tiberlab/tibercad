@@ -113,8 +113,8 @@ namespace
 int main (int argc, char** argv)
 {
 
-  // MPI pinning defaults must be chosen before MPI_Init, not inside a
-  // simulation module after the process has already been pinned to a core.
+  // Choose MPI pinning and CUDA device-order defaults before MPI_Init.
+  // CUDA-aware MPI may initialize CUDA before any simulation module runs.
   TiberCad::prepare_parallel_environment();
   MPI_Init(&argc, &argv);
 

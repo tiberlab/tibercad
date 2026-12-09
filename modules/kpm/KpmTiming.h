@@ -1,0 +1,58 @@
+/* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
+#ifndef TC_KPM_TIMING_H
+#define TC_KPM_TIMING_H
+#include <string>
+#include <vector>
+
+// These indices also appear in KpmTiming.fh. All values are accumulated on
+// the solver root outside OpenMP worker regions; clocks are monotonic wall time.
+namespace kpm {
+enum Phase {
+  Assembly, Prepare, Bounds, CpuExpansion, GpuWall, GpuSetup, GpuSeeds,
+  GpuUpload, GpuKernels, GpuDownload, GpuRelease,
+  OpticalWall, OpticalCpu, CarrierWall, CarrierCpu, Reconstruction, CacheIo,
+  GpuInit, PhaseCount
+};
+enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension,
+  MaxDimension, MinProbes, MaxProbes, MinOrders, MaxOrders, MinNnz, MaxNnz, CounterCount };
+}
+extern "C" {
+double kpm_wall_seconds();
+void kpm_profile_add(int phase, double seconds);
+double kpm_profile_value(int phase);
+void kpm_profile_count(int counter, long long value);
+void kpm_profile_scalar(int dimension, int nonzeros, int probes, int orders);
+void kpm_profile_reset();
+void kpm_profile_finish();
+}
+namespace kpm {
+class PhaseTimer {
+ public:
+  explicit PhaseTimer(Phase phase, bool enabled=true) : _phase(phase), _start(enabled?kpm_wall_seconds():0), _running(enabled) {}
+  ~PhaseTimer() { stop(); }
+  void stop() { if (_running) { kpm_profile_add(_phase,kpm_wall_seconds()-_start);_running=false; } }
+  PhaseTimer(const PhaseTimer&)=delete;
+  PhaseTimer& operator=(const PhaseTimer&)=delete;
+ private:
+  Phase _phase; double _start; bool _running=true;
+};
+template <typename Operation>
+auto timed_cache(Operation&& operation) -> decltype(operation()) {
+  PhaseTimer timer(CacheIo);return operation();
+}
+std::vector<std::string> timing_report();
+class TimingRun {
+ public:
+  TimingRun(bool root, void (*log)(const std::string&)) : _root(root),_log(log) { if(root)kpm_profile_reset(); }
+  TimingRun(const TimingRun&)=delete;
+  TimingRun& operator=(const TimingRun&)=delete;
+  ~TimingRun() noexcept {
+    if(!_root)return;
+    kpm_profile_finish();
+    try { for(const auto& line:timing_report())_log(line); } catch(...) {}
+  }
+ private:
+  bool _root;void (*_log)(const std::string&);
+};
+}
+#endif

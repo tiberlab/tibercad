@@ -22,6 +22,11 @@ namespace CudaRuntime
     std::string name;
   };
 
+  //! Match SLURM/NVML device ordering when the user has not selected an order.
+  //! Call before MPI or any other library that might initialize CUDA.
+  //! This function makes no CUDA calls and is also available in CPU-only builds.
+  void prepare_environment();
+
   //! Select within CUDA's visible devices; local MPI ranks share them cyclically.
   //! CUDA_SELECT_GPU, when explicitly set, overrides automatic selection.
   //! Throws std::runtime_error if CUDA is unavailable or selection fails.
