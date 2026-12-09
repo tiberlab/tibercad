@@ -378,8 +378,9 @@ Fermi-operator Chebyshev expansion follows the same functional-calculus idea
 as [KPMYuan]_ (the population-specific two-energy contraction is given below).
 Finite-temperature filter order is chosen independently of the output
 moment count, using an oversampled polynomial-approximation check. The
-log reports the chosen orders; filters that cannot resolve the requested
-occupation functions fail explicitly. At zero temperature, partially filled
+log summarizes the range of chosen orders; per-k-point orders appear only
+on stdout. Filters that cannot resolve the requested occupation functions
+fail explicitly. At zero temperature, partially filled
 bands use a separate Jackson occupation filter and its convergence must also
 be checked. An empty electron or hole window gives exactly zero emission.
 
@@ -877,15 +878,25 @@ edges or crossings. Flat bands can retain narrow peaks.
 Output
 ------
 
-KPM reports the total k-point count and the index of each point
-before requesting its Hamiltonian. The displayed
-coordinates are fractional components in the reciprocal-lattice basis.
-For an Atomistic structure, they follow the order of the cell vectors,
-with zero components in nonperiodic directions.
-The provider prints its setup information during initialization.
-Output written to the terminal's standard output during repeated
-Hamiltonian assembly is suppressed in noninteractive runs. Messages
-from the TiberCAD logger still go to the simulation log.
+The simulation log retains KPM backend/CPU affinity settings, sampling
+counts and unfolding endpoint coverage, warnings and cache compatibility
+reasons, final band edges/gap and Fermi/carrier results, output paths and
+stage wall times. Repeated cache-entry failures are summarized by source
+and reason. Optical filter orders are summarized as a range.
+
+Per-k-point progress, optical channel/cache-hit messages, intermediate
+cache checkpoints, unfolding representative tables and Fermi refinement
+progress are printed only to stdout, on the Hamiltonian provider's root
+rank. They bypass the TiberCAD simulation logger. Under SLURM, stdout is
+still captured by ``#SBATCH --output``; it is separate from the simulation
+``.log`` file. No additional keyword is needed.
+
+Displayed k coordinates are fractional reciprocal-lattice components,
+in cell-vector order for an Atomistic structure, with zeros in nonperiodic
+directions. The provider prints its setup information during initialization.
+Its raw stdout during repeated Hamiltonian assembly is suppressed in
+noninteractive runs; messages emitted by other modules through TiberCAD's
+logger retain their normal behavior.
 
 The DOS file ``kpm_dos.dat`` contains the energy bin midpoint in eV
 and the bin-averaged DOS in states/eV. With ``tetrahedron = true``,
@@ -1013,9 +1024,22 @@ Floating-point reduction in post-processing can change the last
 digits with thread count. The log reports separate wall times for
 mesh generation, Hamiltonian assembly and export, moments, DOS
 reconstruction, and optional tetrahedron post-processing. It also reports
-the worker limits and the number of logical CPUs visible to OpenMP.
-With Open MPI, use ``mpiexec --report-bindings`` to check rank binding and
-``--bind-to none`` to allow a single rank to use the available CPUs.
+the worker limits. A CPU run also creates one diagnostic OpenMP team
+and reports its actual thread count and, on Linux, the union of worker
+CPU affinity masks. This is CPU access, not measured utilization; individual
+kernels may use fewer workers. The primary thread's ``omp_get_num_procs()``
+can report one CPU under thread pinning even when the team spans many CPUs;
+it must not be interpreted as the entire job's allocation. A team with
+more threads than CPUs in its combined affinity produces a warning.
+
+For SLURM, allocate one task with ``--cpus-per-task=N``, export
+``OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK``, and pass the same CPU count to
+``srun --cpu-bind=verbose,cores``. ``OMP_DISPLAY_AFFINITY=TRUE`` can also
+show per-thread binding on supporting OpenMP runtimes. If diagnosing
+inherited binding, temporarily use ``OMP_PROC_BIND=FALSE`` and unset
+``OMP_PLACES`` and ``GOMP_CPU_AFFINITY``. With Open MPI, use
+``mpiexec --report-bindings`` to inspect MPI rank binding. Disabling MPI
+binding does not enlarge SLURM's CPU allocation or cgroup limits.
 
 The Chebyshev product identities and stochastic trace follow
 [KPMWeisse]_. The block sparse multiplication follows the data reuse

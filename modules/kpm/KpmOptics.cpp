@@ -3,6 +3,7 @@
 #include "KpmLdos.h"
 #include "KpmOccupation.h"
 #include "KpmFermi.h"
+#include "KpmLogging.h"
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/base/InitFailedException.h"
 #include "tibercad/base/SolveFailedException.h"
@@ -404,15 +405,13 @@ void Kpm::solve_optics()
       std::array<char,512> error{};
       if(kpm_check_cuda(error.data(),error.size()))throw std::runtime_error(error[0]?error.data():"KPM CUDA backend unavailable.");
     }
-    Messages::info("KPM optics: independent-electron interband response; two-energy Jackson KPM; "
-        "P-matrix convention of opticstb (eV Angstrom), converted to velocity in m/s.");
-    Messages::info("KPM optics: spatial symmetry reduction disabled for polarized response; "
-        "explicitly requested time reversal is retained and must be valid for the Hamiltonian.");
+    Messages::info(std::string("KPM optics: two-energy Jackson KPM; polarization = ")+
+        (o.isotropic?"isotropic":"selected")+"; spatial symmetry reduction disabled.");
     if(o.photon[0]<o.conduction[0]-o.valence[1] || o.photon[1]>o.conduction[1]-o.valence[0])
       Messages::info("KPM optics: photon energies outside the supplied initial/final window differences have zero contribution from these windows.");
     if(o.ground_state)Messages::info("KPM optics occupation: filled VB / empty CB; no Fermi solve; spontaneous emission is zero.");
     if(_plot_spontaneous_emission && !o.ground_state) {
-      Messages::info("KPM emission: carrier operators are applied before Jackson broadening; emission has its own population-dependent moment records.");
+      kpm::progress("KPM emission: carrier operators applied before Jackson broadening; population-dependent moment records.");
       if(o.mu_c==o.mu_v)Messages::info("KPM emission: equilibrium thermal emission (one Fermi level); no carrier injection is assumed.");
       if(o.temperature==0)Messages::info("KPM emission: zero-temperature occupation steps use a separate Jackson polynomial filter; check convergence in num_moments.");
     }
@@ -491,6 +490,8 @@ void Kpm::solve_optics()
   };
   std::vector<double> moments,mass;
   std::size_t reused=0,computed=0;
+  std::size_t min_hole_orders=std::numeric_limits<std::size_t>::max(),max_hole_orders=0;
+  std::size_t min_electron_orders=std::numeric_limits<std::size_t>::max(),max_electron_orders=0;
   double relative_emission_mass=0;
   bool has_emission_operator=false,emission_cache_miss_reported=false;
   int dimension=0,tile=1;
@@ -546,7 +547,7 @@ void Kpm::solve_optics()
         for(auto& source:sources) {
           try {
             source.reader=std::make_unique<kpm::MomentFileReader>();source.reader->open(source.path,config);
-            Messages::info("KPM optics cache opened: "+source.path+"; records = "+std::to_string(source.reader->size()));
+            kpm::progress("KPM optics cache opened: "+source.path+"; records = "+std::to_string(source.reader->size()));
           }catch(const std::exception& e) {
             Messages::info("WARNING: KPM optics cache unusable: "+source.path+"; reason: "+cache_reason(e));
             source.reader.reset();if(source.previous)saving=false;
@@ -593,7 +594,8 @@ void Kpm::solve_optics()
             Messages::info("WARNING: KPM optics cache unusable: "+source.path+
                 "; reason: Hamiltonian dimension, H(k), optical operator or spectral bounds changed at the validation point.");
             source.reader.reset();if(source.previous)saving=false;
-          }else Messages::info("KPM optics cache validated: "+source.path+"; one seeded k-point; H and optical-operator fingerprints match.");
+          }else Messages::info("KPM optics cache validated: "+source.path+"; records = "+
+              std::to_string(source.reader->size())+"; one seeded k-point; H/P fingerprints match.");
         });
       }
       on_root([&]{
@@ -655,7 +657,7 @@ void Kpm::solve_optics()
           minimum_resolution=std::min(minimum_resolution,pi*a/o.moments);
           maximum_resolution=std::max(maximum_resolution,pi*a/o.moments);
           std::ostringstream line;line<<"KPM optics k-point ("<<points[k].scaled(0)<<", "<<points[k].scaled(1)<<", "
-            <<points[k].scaled(2)<<") ("<<k+1<<'/'<<points.size()<<")";Messages::info(line.str());
+            <<points[k].scaled(2)<<") ("<<k+1<<'/'<<points.size()<<")";kpm::progress(line.str());
         });
         // H is retained across the three isotropic channels; P and its workspace
         // are released as soon as the corresponding contraction is complete.
@@ -699,12 +701,16 @@ void Kpm::solve_optics()
               if(found)++reused;
               else {
                 if(weighted && !emission_cache_miss_reported) {
-                  Messages::info("KPM emission cache miss: current k-point, temperature, chemical potentials or band partition has no weighted record; unweighted absorption moments cannot supply emission.");
+                  Messages::info("KPM emission cache miss: no compatible population-weighted moments; computing missing records.");
                   emission_cache_miss_reported=true;
                 }
                 if(weighted && !filters) {
                   filters=std::make_unique<kpm::OccupationFilters>(kpm::emission_filters(o,c,a));
-                  Messages::info("KPM emission occupation filter orders: sqrt(holes) = "+
+                  min_hole_orders=std::min(min_hole_orders,filters->sqrt_hole.size());
+                  max_hole_orders=std::max(max_hole_orders,filters->sqrt_hole.size());
+                  min_electron_orders=std::min(min_electron_orders,filters->sqrt_electron.size());
+                  max_electron_orders=std::max(max_electron_orders,filters->sqrt_electron.size());
+                  kpm::progress("KPM emission occupation filter orders: sqrt(holes) = "+
                       std::to_string(filters->sqrt_hole.size())+", sqrt(electrons) = "+std::to_string(filters->sqrt_electron.size()));
                 }
                 moments.assign(std::size_t(o.moments)*o.moments,0);
@@ -742,7 +748,7 @@ void Kpm::solve_optics()
               }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
               auto& target=weighted?point_emission:point_moments;
               for(std::size_t i=0;i<target.size();++i)target[i]+=moments[i]/channels;
-              Messages::info(std::string("KPM optics channel ")+(o.isotropic?std::string(1,"xyz"[channel]):"selected")+
+              kpm::progress(std::string("KPM optics channel ")+(o.isotropic?std::string(1,"xyz"[channel]):"selected")+
                   (weighted?" (emission)":" (unweighted)")+(found?": cache hit.":": moments computed."));
             }
           });
@@ -806,6 +812,9 @@ void Kpm::solve_optics()
     std::ostringstream summary;
     summary<<"KPM optics moments: computed = "<<computed<<", reused = "<<reused
         <<"; approximate Jackson energy width = "<<minimum_resolution<<" to "<<maximum_resolution<<" eV per energy axis.";
+    if(max_hole_orders>0 || max_electron_orders>0)
+      summary<<" Occupation filter orders: holes "<<min_hole_orders<<".."<<max_hole_orders
+          <<", electrons "<<min_electron_orders<<".."<<max_electron_orders<<'.';
     Messages::info(summary.str());
     const auto open=[&](const std::string& name){
       std::ofstream out(directory+"/"+name);if(!out)throw std::runtime_error("Cannot write "+name);
@@ -886,8 +895,16 @@ void Kpm::solve_optics()
       if(gain.is_open())gain.close();
       if(emission.is_open())emission.close();
     }
-    if(writer)try {writer->checkpoint(true);}
-    catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
+    if(writer)try {
+      writer->checkpoint(true);
+      Messages::info("KPM optics cache saved to "+cache_path);
+    }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
+    std::string outputs;
+    if(_plot_optical_transitions)outputs+=" kpm_optical_transitions.dat";
+    if(_plot_optical_absorption)outputs+=" kpm_optical_absorption.dat";
+    if(_plot_spontaneous_emission)outputs+=" kpm_spontaneous_emission.dat";
+    if(_plot_optical_gain)outputs+=" kpm_optical_gain.dat";
+    Messages::info("KPM optics outputs:"+outputs);
     Messages::info("KPM optics completed in "+std::to_string(std::chrono::duration<double>(
         std::chrono::steady_clock::now()-started).count())+" s.");
   });
@@ -923,7 +940,10 @@ void Kpm::solve_equilibrium_fermi(const std::vector<KPoint>& points,double volum
     o.electron_density=o.hole_density=0;
     o.log_electron_density=o.log_hole_density=-std::numeric_limits<double>::infinity();
     on_root([&]{
-      Messages::info("KPM auto Fermi: T=0 intrinsic gap; using separator midpoint (Fermi is not unique); n=p=0.");
+      std::ostringstream result;
+      result<<std::setprecision(12)<<"Fermi: E = "<<o.mu_c<<" eV\nCarriers: n = 0 cm^-3, p = 0 cm^-3\n"
+          <<"Auto Fermi: T=0 intrinsic gap; separator midpoint convention (Fermi is not unique).";
+      Messages::info(result.str());
       write_carriers();
     });
     return;
@@ -997,7 +1017,7 @@ void Kpm::solve_equilibrium_fermi(const std::vector<KPoint>& points,double volum
           if(previous==length)coarse.insert(coarse.end(),fine.begin()+first,fine.end());
           else append(previous,coarse);
         }
-        if(k==0 || k+1==points.size())Messages::info("KPM auto Fermi: "+std::to_string(requested)+
+        if(k==0 || k+1==points.size())kpm::progress("KPM auto Fermi: "+std::to_string(requested)+
             " Lanczos steps; k-point "+std::to_string(k+1)+"/"+std::to_string(points.size())+".");
       });
     }
@@ -1028,7 +1048,7 @@ void Kpm::solve_equilibrium_fermi(const std::vector<KPoint>& points,double volum
         std::ostringstream line;line<<std::setprecision(12)<<"Fermi: E = "<<result.mu<<" eV\n"
             <<"Carriers: n = "<<o.electron_density<<" cm^-3, p = "<<o.hole_density<<" cm^-3\n"
             <<"Auto Fermi: quadrature converged; stochastic Fermi standard error estimate = "<<o.fermi_sampling_error
-            <<" eV, probes = "<<probes<<(probes==dimension?" (complete basis).":".");
+            <<" eV, Lanczos cap = "<<std::min(dimension,requested)<<", probes = "<<probes<<(probes==dimension?" (complete basis).":".");
         Messages::info(line.str());
         if(std::isfinite(o.fermi_sampling_error) && o.fermi_sampling_error>o.fermi_tolerance)
           Messages::info("KPM auto Fermi: sampling uncertainty exceeds the numerical root tolerance; increase fermi_num_random_vectors to reduce it.");
@@ -1042,7 +1062,7 @@ void Kpm::solve_equilibrium_fermi(const std::vector<KPoint>& points,double volum
     int exhausted=root?int(invariant_subspaces):0;comm.broadcast(exhausted);
     if(exhausted || requested>=o.fermi_max_steps)throw SolveFailedException("KPM automatic Fermi failed: "+reason+
         ". Increase fermi_max_lanczos_steps or check temperature, band separator and ionized_doping.");
-    if(root)Messages::info("KPM auto Fermi refinement: "+reason+".");
+    if(root)kpm::progress("KPM auto Fermi refinement: "+reason+".");
     requested=std::min(o.fermi_max_steps,2*requested);
   }
   comm.broadcast(o.mu_v);comm.broadcast(o.mu_c);

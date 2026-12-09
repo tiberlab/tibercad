@@ -4,6 +4,7 @@
 
 #include "Kpm.h"
 #include "KpmLdos.h"
+#include "KpmLogging.h"
 
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/atomistic/BulkCrystal.h"
@@ -52,6 +53,9 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -108,6 +112,68 @@ namespace
     return 1;
 #endif
   }
+
+#ifdef _OPENMP
+  // omp_get_num_procs() may see only the pinned primary thread. Inspect
+  // every worker's affinity instead; this reports CPU access, not utilization.
+  // Do not cap the team using the primary thread's restricted affinity mask.
+  void report_openmp_affinity()
+  {
+    const int requested = omp_get_max_threads();
+    int team_size = 1;
+#ifdef __linux__
+    std::vector<cpu_set_t> masks(requested);
+    std::vector<int> valid(requested, 0);
+    for (auto& mask : masks) CPU_ZERO(&mask);
+#endif
+#pragma omp parallel num_threads(requested)
+    {
+#pragma omp single
+      team_size = omp_get_num_threads();
+#ifdef __linux__
+      const int worker = omp_get_thread_num();
+      valid[worker] = (::sched_getaffinity(0, sizeof(cpu_set_t), &masks[worker]) == 0);
+#endif
+    }
+    std::ostringstream message;
+    message << "KPM OpenMP runtime: diagnostic team threads = " << team_size;
+#ifdef __linux__
+    cpu_set_t combined;
+    CPU_ZERO(&combined);
+    int smallest = CPU_SETSIZE, largest = 0;
+    bool complete = true;
+    for (int worker = 0; worker < team_size; ++worker)
+    {
+      if (!valid[worker]) { complete = false; break; }
+      int count = 0;
+      for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        if (CPU_ISSET(cpu, &masks[worker]))
+        {
+          ++count;
+          CPU_SET(cpu, &combined);
+        }
+      smallest = std::min(smallest, count);
+      largest = std::max(largest, count);
+    }
+    int covered = 0;
+    if (complete)
+    {
+      for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        if (CPU_ISSET(cpu, &combined)) ++covered;
+      message << ", team affinity covers " << covered << " logical CPUs"
+          << ", per-thread affinity CPUs = " << smallest << ".." << largest;
+    }
+    else
+      message << ", team affinity unavailable (sched_getaffinity failed)";
+#endif
+    Messages::info(message.str());
+#ifdef __linux__
+    if (complete && covered > 0 && team_size > covered)
+      Messages::info("WARNING: KPM OpenMP team has more threads than logical CPUs in its combined affinity; "
+          "check SLURM/MPI binding and OpenMP affinity settings.");
+#endif
+  }
+#endif
 
   // Jobs are independent. Propagate worker exceptions outside the OpenMP team.
   template <typename Operation>
@@ -177,22 +243,6 @@ namespace
           std::perror("KPM: restoring stdout");
         ::close(_stdout);
         ::close(_sink);
-      }
-
-      // Keep KPM progress visible while the native integrator logs its own points.
-      void info(const std::string& message) const
-      {
-        if (_stdout >= 0)
-        {
-          flush();
-          redirect(_stdout);
-        }
-        Messages::info(message);
-        if (_stdout >= 0)
-        {
-          flush();
-          redirect(_sink);
-        }
       }
 
       QuietOutput(const QuietOutput&) = delete;
@@ -1793,7 +1843,7 @@ Kpm::build_k_path()
             table << "\n  (" << fractional(0) << ", " << fractional(1) << ", " << fractional(2)
                   << ") for " << counts[i] << " reference k-point(s)";
           }
-          Messages::info(table.str());
+          kpm::progress(table.str());
         }
       }
       else
@@ -2027,12 +2077,12 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
         if (total > 0)
         {
           if (cells > 0.0)
-            Messages::info("Processing supercell K " + moment_point_name(folded) +
+            kpm::progress("Processing supercell K " + moment_point_name(folded) +
                 " for " + std::to_string(projections) + " reference k-point(s) (" +
                 std::to_string(processed + 1) + "-" + std::to_string(processed + requests.size()) +
                 "/" + std::to_string(total) + ").");
           else
-            Messages::info(k_point_header(requests.front().scaled, processed + 1, total));
+            kpm::progress(k_point_header(requests.front().scaled, processed + 1, total));
         }
 
         const auto start = KpmClock::now();
@@ -2145,6 +2195,22 @@ Kpm::do_solve()
 
   const bool optical_stage = _plot_optical_transitions || _plot_optical_absorption ||
       _plot_spontaneous_emission || _plot_optical_gain;
+  if (root && (optical_stage || _plot_dos || _plot_ldos || _plot_spectral_function))
+  {
+    Messages::info(_use_gpu ? "KPM moment backend: CUDA" : "KPM moment backend: CPU");
+    if (!_use_gpu)
+    {
+      if (_plot_dos || _plot_spectral_function)
+      {
+        const char* mode = _cpu_parallel == CpuParallel::automatic ? "auto" :
+            (_cpu_parallel == CpuParallel::probe ? "probe" : "block");
+        Messages::info(std::string("KPM cpu_parallel = ") + mode);
+      }
+#ifdef _OPENMP
+      report_openmp_affinity();
+#endif
+    }
+  }
   if (optical_stage)
     solve_optics();
 
@@ -2194,7 +2260,6 @@ Kpm::do_solve()
     MomentCache unused;
     const auto energies = energy_grid(unused);
     double seconds = 0.0, ldos_output_seconds = 0.0;
-    if (root) Messages::info(_use_gpu ? "KPM LDOS moment backend: CUDA" : "KPM LDOS moment backend: CPU");
     solve_ldos(ldos_grid, ldos_tetrahedra, unused, energies, seconds, ldos_output_seconds);
     if (root) Messages::info("KPM LDOS wall time (s): " + std::to_string(elapsed_seconds(start)) +
         "; moments " + std::to_string(seconds) + ", output " + std::to_string(ldos_output_seconds) +
@@ -2211,19 +2276,11 @@ Kpm::do_solve()
 
   if (root)
   {
-    Messages::info(_use_gpu ? "KPM moment backend: CUDA" : "KPM moment backend: CPU");
-    if (!_use_gpu)
-    {
-      const char* mode = _cpu_parallel == CpuParallel::automatic ? "auto" :
-          (_cpu_parallel == CpuParallel::probe ? "probe" : "block");
-      Messages::info(std::string("KPM cpu_parallel = ") + mode);
-    }
 #ifdef _OPENMP
     const std::string moment_workers = _use_gpu ? "" :
         "moments " + std::to_string(omp_get_max_threads()) + ", ";
     Messages::info("KPM OpenMP worker limits: " + moment_workers +
-        "spectral reconstruction " + std::to_string(worker_count(std::max({grid.size(), path.size(), ldos_grid.size()}))) +
-        ", available logical CPUs " + std::to_string(omp_get_num_procs()));
+        "spectral reconstruction " + std::to_string(worker_count(std::max({grid.size(), path.size(), ldos_grid.size()}))));
 #endif
   }
 
@@ -2465,6 +2522,7 @@ Kpm::do_solve()
       explicit_input.dimension = 0;
     }
     std::vector<double> moments;
+    std::map<std::pair<std::string, std::string>, std::size_t> cache_failures;
     const std::array<CacheSource*, 2> sources{&previous, &explicit_input};
     for (std::size_t i = 0; i < jobs.size(); ++i)
     {
@@ -2483,11 +2541,15 @@ Kpm::do_solve()
         }
         catch (const std::exception& error)
         {
-          Messages::info("KPM cache entry skipped (" + std::string(error.what()) +
+          ++cache_failures[{cache.path, error.what()}];
+          kpm::progress("KPM cache entry skipped (" + std::string(error.what()) +
               " at " + moment_point_name(job.point) + ").");
         }
       }
     }
+    for (const auto& [failure, count] : cache_failures)
+      Messages::info("WARNING: KPM cache entries skipped: " + std::to_string(count) +
+          " in '" + failure.first + "'; reason: " + failure.second + ".");
     if (!previous.path.empty() || !explicit_input.path.empty())
     {
       const auto hits = std::count_if(reusable.begin(), reusable.end(), [](int source) { return source != 0; });
@@ -2583,11 +2645,11 @@ Kpm::do_solve()
     if (root)
     {
       if (ldos_first)
-        Messages::info("KPM LDOS k-points " + std::to_string(ldos_grid.size()) +
+        kpm::progress("KPM LDOS k-points " + std::to_string(ldos_grid.size()) +
             (ldos_reference ? ", total-spectrum reference traces still to compute " + std::to_string(count) :
                 ", no total-spectrum reference pass needed"));
       else
-        Messages::info(std::string("KPM ") + (dos_first ? "DOS" : "spectral function") +
+        kpm::progress(std::string("KPM ") + (dos_first ? "DOS" : "spectral function") +
             " k-points " + std::to_string(ids.size()) + ", still to compute " + std::to_string(count));
     }
 
@@ -2623,8 +2685,8 @@ Kpm::do_solve()
     }
 
     if (root && spectral_first && !path.empty() && path.front().cells > 0.0)
-      Messages::info("KPM unfolding: assembling " + std::to_string(folded_jobs.size()) +
-          " supercell Hamiltonians for " + std::to_string(count) + " remaining reference k-points.");
+      Messages::info("KPM unfolding Hamiltonians to compute: " + std::to_string(folded_jobs.size()) +
+          " for " + std::to_string(count) + " reference k-points.");
 
     std::size_t computed = 0;
     for (const auto& group : folded_jobs)
@@ -2671,13 +2733,18 @@ Kpm::do_solve()
       {
         dos_energies = energies;
         write_dos(grid, tetrahedra, samples, energies);
+        Messages::info("KPM DOS written to " + get_output_directory() + "/kpm_dos.dat");
       }
       else if (spectral_first)
+      {
         write_spectral_function(path, samples, energies);
+        Messages::info("KPM spectral function written to " + get_output_directory() + "/kpm_A(k,E).dat");
+      }
       if (output)
       {
         output->checkpoint(pending == 0);
-        Messages::info("KPM moments saved to " + cache_path);
+        if (pending == 0) Messages::info("KPM moments saved to " + cache_path);
+        else kpm::progress("KPM cache checkpoint saved to " + cache_path);
       }
       output_seconds += elapsed_seconds(output_start);
     });
@@ -3471,7 +3538,7 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
         throw SolveFailedException("KPM LDOS requires an identical consecutive spin-orbital basis on each ETB atom.");
       const int orbitals = dimension / atoms.size();
       const int nonzeros = prepare_csr(dimension, rows, columns, values);
-      Messages::info("KPM LDOS " + k_point_header(points[k].scaled, k + 1, points.size()));
+      kpm::progress("KPM LDOS " + k_point_header(points[k].scaled, k + 1, points.size()));
       // Build the unit-mass tetrahedron response once per k, then reuse it for
       // every atom. Linearity avoids storing atoms x k-points x moments/weights.
       std::unique_ptr<kpm::LdosBuffer> response;
@@ -3678,8 +3745,7 @@ print "LDOS: E = " + ldosRow[1] + " eV, method = " + ldosMethod;
 )Jmol";
     viewer.close();
     if (!viewer) throw SolveFailedException("Failed writing " + script_name);
-    Messages::info("KPM LDOS Jmol script written to " + script_name);
-    Messages::info("KPM LDOS written to " + filename);
+    Messages::info("KPM LDOS written to " + filename + "; Jmol script: " + script_name);
 
   });
 }
