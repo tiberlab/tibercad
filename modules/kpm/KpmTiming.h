@@ -11,13 +11,15 @@ enum Phase {
   Assembly, Prepare, Bounds, CpuExpansion, GpuWall, GpuSetup, GpuSeeds,
   GpuUpload, GpuKernels, GpuDownload, GpuRelease,
   OpticalWall, OpticalCpu, CarrierWall, CarrierCpu, Reconstruction, CacheIo,
-  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, PhaseCount
+  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, FastChebTransform, PhaseCount
 };
 enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension,
   MaxDimension, MinProbes, MaxProbes, MinOrders, MaxOrders, MinNnz, MaxNnz,
   OperatorReuses, GpuOperatorReuses, ProviderReinits, ProviderKUpdates, ProviderHReuses,
   CsrCalls, BsrCalls, BsrFallbacks, BsrStoredEntries, BsrLogicalEntries, BsrTiledBatches, CsrCooperativeBatches, CsrSortedBatches, CpuBoundsCalls, GpuBoundsCalls, GpuBoundsFallbacks,
-  PipelineJobs, MultiGpuCalls, MultiGpuFallbacks, OpticalCachedOrders, OpticalHistoryCalls, CommonDosReconstructions, MaxGpuDevices, OpticalOverlapTiles, CarrierHistoryCalls, CarrierCachedSteps, OpticalHReuses, MpiCalls, MpiWorkers, MpiBoundRetries, CounterCount };
+  PipelineJobs, MultiGpuCalls, MultiGpuFallbacks, OpticalCachedOrders, OpticalHistoryCalls, CommonDosReconstructions, MaxGpuDevices, OpticalOverlapTiles, CarrierHistoryCalls, CarrierCachedSteps, OpticalHReuses, MpiCalls, MpiWorkers, MpiBoundRetries,
+  OpticalProbeBatches, OpticalGemmCalls, CarrierProbeBatches,
+  OpticalFilterSteps, OpticalRecurrenceSteps, OpticalCustomLaunches, OpticalFilterReuses, FastChebRows, CounterCount };
 }
 extern "C" {
 double kpm_wall_seconds();

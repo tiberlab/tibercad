@@ -1,7 +1,180 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
+! Short CSR rows fit in cache. Give each thread entire probe recurrences,
+! avoiding an OpenMP team launch for every term of a long carrier filter.
+recursive subroutine kpm_local_filter(n,hr,hc,hv,count,coeff,x,y)
+  use, intrinsic :: iso_c_binding
+  implicit none
+  integer(c_int), intent(in) :: n,hr(*),hc(*),count
+  complex(c_double_complex), intent(in) :: hv(*),x(n)
+  real(c_double), intent(in) :: coeff(*)
+  complex(c_double_complex), intent(out) :: y(n)
+  complex(c_double_complex), allocatable :: b(:,:)
+  complex(c_double_complex) :: s
+  integer :: a,d,t,temp,i,j,k
+  real(c_double) :: factor
+  allocate(b(n,3))
+  a=1
+  d=2
+  t=3
+  b(:,a)=coeff(count)*x
+  b(:,d)=0
+  do j=count-1,1,-1
+    factor=merge(1.0_c_double,2.0_c_double,j==1)
+!$omp parallel do private(s,k) schedule(static) if(n>=1024)
+    do i=1,n
+      s=0
+      do k=hr(i),hr(i+1)-1
+        s=s+hv(k)*b(hc(k),a)
+      end do
+      b(i,t)=factor*s-b(i,d)+coeff(j)*x(i)
+    end do
+!$omp end parallel do
+    temp=d
+    d=a
+    a=t
+    t=temp
+  end do
+  y=b(:,a)
+end subroutine
+
+! Shared recurrence for two_energy's small CPU batch and FastCheb.
+! The history layout is (orbital, probe, order) on CPU and CUDA.
+recursive subroutine kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
+    ni,initial,nf,final,start,left,right,mass,status)
+  use, intrinsic :: iso_c_binding
+  implicit none
+  integer(c_int), intent(in) :: n,hr(*),hc(*),pr(*),pc(*),orders,batch,r,ni,nf
+  complex(c_double_complex), intent(in) :: hv(*),pv(*),start(n)
+  real(c_double), intent(in) :: initial(*),final(*)
+  complex(c_double_complex), intent(inout) :: left(n,batch,orders),right(n,batch,orders)
+  real(c_double), intent(out) :: mass
+  integer, intent(out) :: status
+  complex(c_double_complex), allocatable, target :: work(:,:)
+  complex(c_double_complex), pointer :: current(:),previous(:),next_value(:),temp(:)
+  complex(c_double_complex) :: s
+  integer :: i,j,k,leg
+  real(c_double) :: alpha
+  allocate(work(n,3),stat=status)
+  if(status/=0)return
+  current=>work(:,1)
+  previous=>work(:,2)
+  next_value=>work(:,3)
+  call kpm_local_filter(n,hr,hc,hv,ni,initial,start,current)
+  do leg=1,2
+    if(leg==2)then
+      call kpm_local_filter(n,hr,hc,hv,nf,final,left(:,r,1),previous)
+      mass=sum(real(previous,c_double)**2+aimag(previous)**2)
+      call kpm_local_filter(n,hr,hc,hv,nf,final,previous,current)
+    end if
+    previous=0
+    do j=1,orders
+      if(leg==1)then
+!$omp parallel do private(s,k) schedule(static) if(n>=1024)
+        do i=1,n
+          s=0
+          do k=pr(i),pr(i+1)-1
+            s=s+pv(k)*current(pc(k))
+          end do
+          left(i,r,j)=s
+        end do
+!$omp end parallel do
+      else
+        right(:,r,j)=current
+      end if
+      if(j==orders)exit
+      alpha=merge(1.0_c_double,2.0_c_double,j==1)
+!$omp parallel do private(s,k) schedule(static) if(n>=1024)
+      do i=1,n
+        s=0
+        do k=hr(i),hr(i+1)-1
+          s=s+hv(k)*current(hc(k))
+        end do
+        next_value(i)=alpha*s-previous(i)
+      end do
+!$omp end parallel do
+      temp=>previous
+      previous=>current
+      current=>next_value
+      next_value=>temp
+    end do
+  end do
+end subroutine
+
+! Export polynomial vectors without forming an orders-by-orders moment table.
+function kpm_optical_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,gpu,ni,initial,nf,final, &
+    starts,left,right,masses,error,error_size,workspace_mb,operator_tag,fast_plan) result(status) bind(C)
+  use, intrinsic :: iso_c_binding
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+  integer(c_int) :: status
+  integer(c_int), value :: n,orders,batch,gpu,ni,nf,error_size
+  type(c_ptr), value :: fast_plan
+  integer(c_int64_t), value :: operator_tag
+  real(c_double), value :: workspace_mb
+  integer(c_int), intent(in) :: hr(*),hc(*),pr(*),pc(*)
+  complex(c_double_complex), intent(in) :: hv(*),pv(*),starts(n,batch)
+  real(c_double), intent(in) :: initial(*),final(*)
+  complex(c_double_complex), intent(out) :: left(n,batch,orders),right(n,batch,orders)
+  real(c_double), intent(out) :: masses(batch)
+  character(c_char), intent(inout) :: error(*)
+  integer :: r
+  integer, allocatable :: statuses(:)
+#include "KpmTiming.fh"
+#ifdef KPM_WITH_CUDA
+  interface
+    function kpm_optical_vectors_cuda(n,hr,hc,hv,pr,pc,pv,orders,batch,ni,initial,nf,final, &
+        starts,left,right,masses,error,error_size,workspace_mb,operator_tag,fast_plan) result(code) bind(C)
+      import
+      integer(c_int) :: code
+      integer(c_int), value :: n,orders,batch,ni,nf,error_size
+      type(c_ptr), value :: fast_plan
+      integer(c_int64_t), value :: operator_tag
+      real(c_double), value :: workspace_mb
+      integer(c_int), intent(in) :: hr(*),hc(*),pr(*),pc(*)
+      complex(c_double_complex), intent(in) :: hv(*),pv(*),starts(*)
+      real(c_double), intent(in) :: initial(*),final(*)
+      complex(c_double_complex), intent(out) :: left(*),right(*)
+      real(c_double), intent(out) :: masses(*)
+      character(c_char), intent(inout) :: error(*)
+    end function
+  end interface
+#endif
+  status=1
+  if(n<1 .or. orders<2 .or. batch<1 .or. ni<1 .or. nf<1)return
+  if(gpu/=0)then
+#ifdef KPM_WITH_CUDA
+    status=kpm_optical_vectors_cuda(n,hr,hc,hv,pr,pc,pv,orders,batch,ni,initial,nf,final, &
+        starts,left,right,masses,error,error_size,workspace_mb,operator_tag,fast_plan)
+#else
+    status=4
+#endif
+    return
+  end if
+  allocate(statuses(batch),stat=status)
+  if(status/=0)then
+    status=2
+    return
+  end if
+  kpm_mark=kpm_wall_seconds()
+!$omp parallel do schedule(static) if(n<=256 .and. batch>1)
+  do r=1,batch
+    call kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r,ni,initial,nf,final, &
+        starts(:,r),left,right,masses(r),statuses(r))
+  end do
+!$omp end parallel do
+  status=2
+  if(all(statuses==0))then
+    status=3
+    if(all(ieee_is_finite(real(left,c_double))) .and. all(ieee_is_finite(aimag(left))) .and. &
+        all(ieee_is_finite(real(right,c_double))) .and. all(ieee_is_finite(aimag(right))) .and. &
+        all(ieee_is_finite(masses)))status=0
+  end if
+  call kpm_profile_add(kpm_t_opticalcpu,kpm_wall_seconds()-kpm_mark)
+end function
+
 ! Two-energy current matrix-element density, Weisse et al., RMP 78, Eq.155.
 function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
-    tile, gpu, hole_orders, hole, electron_orders, electron, history, moments, error, error_size, workspace_mb, operator_tag) &
+    tile, gpu, hole_orders, hole, electron_orders, electron, history_ptr, moments, error, error_size, workspace_mb, operator_tag) &
     result(status) bind(C)
   use, intrinsic :: iso_c_binding
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
@@ -13,10 +186,12 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
   integer(c_int), intent(in) :: hr(*), hc(*), pr(*), pc(*)
   complex(c_double_complex), intent(in) :: hv(*), pv(*)
   real(c_double), intent(in) :: hole(*), electron(*)
-  complex(c_double_complex), intent(out) :: history(n, orders)
+  type(c_ptr), value :: history_ptr
+  complex(c_double_complex), contiguous, pointer :: history(:,:)
   real(c_double), intent(out) :: moments(orders, orders)
   character(c_char), intent(inout) :: error(*)
-  complex(c_double_complex), allocatable, target :: work(:,:), beta(:,:), product(:,:), filter_work(:,:)
+  complex(c_double_complex), allocatable, target :: work(:,:), beta(:,:), filter_work(:,:)
+  real(c_double), contiguous, pointer :: left_ri(:,:), right_ri(:,:)
   complex(c_double_complex), pointer :: prev(:), curr(:), next(:), spare(:)
   complex(c_double_complex), parameter :: one=(1.0_c_double,0.0_c_double), zero=(0.0_c_double,0.0_c_double)
   complex(c_double_complex), parameter :: phases(0:3)=[one,(0.0_c_double,1.0_c_double), &
@@ -38,7 +213,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
       integer(c_int), intent(in) :: hr(*), hc(*), pr(*), pc(*)
       complex(c_double_complex), intent(in) :: hv(*), pv(*)
       real(c_double), intent(in) :: hole(*), electron(*)
-      complex(c_double_complex), intent(out) :: history(*)
+      type(c_ptr), value :: history
       real(c_double), intent(inout) :: moments(*)
       character(c_char), intent(inout) :: error(*)
     end function
@@ -53,7 +228,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
   if (gpu /= 0) then
 #ifdef KPM_WITH_CUDA
     status = kpm_optical_cuda(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, tile, &
-        hole_orders, hole, electron_orders, electron, history, moments, error, error_size, workspace_mb, operator_tag)
+        hole_orders, hole, electron_orders, electron, history_ptr, moments, error, error_size, workspace_mb, operator_tag)
     if (status /= 0) return
 #else
     status = 4
@@ -61,64 +236,48 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
 #endif
   else
     kpm_mark = kpm_wall_seconds()
-    allocate(work(n,3), beta(n,tile), product(orders,tile), stat=allocation_status)
-    status = 2
-    if (allocation_status /= 0) return
-    if (hole_orders > 0) then
-      allocate(filter_work(n,3),stat=allocation_status)
+    state=seed
+    if(state==0)state=1
+    allocation_status=1
+    if(n<=256 .and. hole_orders>0 .and. probes<=huge(n)/2/n .and. &
+        16.0_c_double*n*((2.0_c_double*orders+8)*probes+orders)<=workspace_mb*1048576.0_c_double)call batch_moments()
+    if(allocation_status/=0)then
+      if(.not.c_associated(history_ptr))then
+        status=5
+        return
+      end if
+      allocate(work(n,3), beta(n,tile), stat=allocation_status)
+      status = 2
       if (allocation_status /= 0) return
-    end if
-    state = seed
-    if (state == 0) state = 1
-    do probe = 1, probes
-      prev => work(:,1)
-      curr => work(:,2)
-      next => work(:,3)
-      prev = zero
-      do row = 1, n
-        state = ieor(state, ishft(state,13))
-        state = ieor(state, ishft(state,-7))
-        state = ieor(state, ishft(state,17))
-        curr(row) = phases(ibits(state,62,2))
-      end do
+      if (n > huge(n)/2 .or. .not.c_associated(history_ptr)) return
+      call c_f_pointer(history_ptr,history,[n,orders])
+      ! Re(A^H B) is the real dot product of the interleaved components.
+      call c_f_pointer(history_ptr,left_ri,[2*n,orders])
+      call c_f_pointer(c_loc(beta(1,1)),right_ri,[2*n,tile])
       if (hole_orders > 0) then
-        call apply_filter(curr, hole, hole_orders, prev)
-        curr = prev
-        prev = zero
+        allocate(filter_work(n,3),stat=allocation_status)
+        if (allocation_status /= 0) return
       end if
-      ! Keep only O T_m(H) r, in a caller-owned, reclaimable temporary mapping.
-      do m = 1, orders
-        call multiply(pr, pc, pv, curr, history(:,m))
-        if (m == orders) exit
-        call advance(curr, prev, next, merge(1.0_c_double,2.0_c_double,m == 1), &
-            merge(0.0_c_double,-1.0_c_double,m == 1))
-        spare => prev
-        prev => curr
-        curr => next
-        next => spare
-      end do
-      prev => work(:,1)
-      curr => work(:,2)
-      next => work(:,3)
-      prev = zero
-      if (electron_orders > 0) then
-        ! mu_mn^em = Tr[h(H) T_m(H) O f_c(H) T_n(H) O].
-        ! Apply sqrt(f_c(H)) twice. Squaring an amplitude filter avoids the
-        ! absolute-error floor of directly approximating tiny populations.
-        call apply_filter(history(:,1), electron, electron_orders, prev)
-        emission_mass = emission_mass + sum(real(prev,c_double)**2 + aimag(prev)**2)
-        call apply_filter(prev, electron, electron_orders, curr)
+      do probe = 1, probes
+        prev => work(:,1)
+        curr => work(:,2)
+        next => work(:,3)
         prev = zero
-      else
-        curr = history(:,1)
-      end if
-      first = 1
-      do while (first <= orders)
-        width = min(tile, orders-first+1)
-        do j = 1, width
-          m = first+j-1
-          beta(:,j) = curr
-          if (m == orders) cycle
+        do row = 1, n
+          state = ieor(state, ishft(state,13))
+          state = ieor(state, ishft(state,-7))
+          state = ieor(state, ishft(state,17))
+          curr(row) = phases(ibits(state,62,2))
+        end do
+        if (hole_orders > 0) then
+          call apply_filter(curr, hole, hole_orders, prev)
+          curr = prev
+          prev = zero
+        end if
+        ! Keep only O T_m(H) r, in a caller-owned, reclaimable temporary mapping.
+        do m = 1, orders
+          call multiply(pr, pc, pv, curr, history(:,m))
+          if (m == orders) exit
           call advance(curr, prev, next, merge(1.0_c_double,2.0_c_double,m == 1), &
               merge(0.0_c_double,-1.0_c_double,m == 1))
           spare => prev
@@ -126,18 +285,45 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
           curr => next
           next => spare
         end do
-        ! BLAS contracts both recurrence legs; filters are already in their starts.
-        call zgemm('C','N',orders,width,n,one,history,n,beta,n,zero,product,orders)
-        do j = 1, width
-          moments(:,first+j-1) = moments(:,first+j-1) + real(product(:,j),c_double)
+        prev => work(:,1)
+        curr => work(:,2)
+        next => work(:,3)
+        prev = zero
+        if (electron_orders > 0) then
+          ! mu_mn = Tr[w_i(H) T_m(H) O w_f(H) T_n(H) O].
+          ! Apply sqrt(w_f(H)) twice. Squaring an amplitude filter avoids the
+          ! absolute-error floor of directly approximating tiny populations.
+          call apply_filter(history(:,1), electron, electron_orders, prev)
+          emission_mass = emission_mass + sum(real(prev,c_double)**2 + aimag(prev)**2)
+          call apply_filter(prev, electron, electron_orders, curr)
+          prev = zero
+        else
+          curr = history(:,1)
+        end if
+        first = 1
+        do while (first <= orders)
+          width = min(tile, orders-first+1)
+          do j = 1, width
+            m = first+j-1
+            beta(:,j) = curr
+            if (m == orders) cycle
+            call advance(curr, prev, next, merge(1.0_c_double,2.0_c_double,m == 1), &
+                merge(0.0_c_double,-1.0_c_double,m == 1))
+            spare => prev
+            prev => curr
+            curr => next
+            next => spare
+          end do
+          call dgemm('T','N',orders,width,2*n,1.0_c_double,left_ri,2*n,right_ri,2*n, &
+              1.0_c_double,moments(1,first),orders)
+          first = first+width
         end do
-        first = first+width
       end do
-    end do
+    end if
   end if
   if (hole_orders > 0) then
-    ! Carrier populations distinguish initial VB holes from final CB electrons:
-    ! the weighted table is NOT symmetric under exchanging its energy axes.
+    ! Interband projectors distinguish the initial and final axes even
+    ! for a filled VB. Symmetrizing them would dilute the transition weight.
     if (gpu == 0) moments(1,1) = emission_mass
     moments = moments / probes
   else
@@ -153,6 +339,40 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
   if (all(ieee_is_finite(moments))) status = 0
   if (gpu == 0) call kpm_profile_add(kpm_t_opticalcpu, kpm_wall_seconds() - kpm_mark)
 contains
+  subroutine batch_moments()
+    complex(c_double_complex), allocatable, target :: left(:,:,:),right(:,:,:)
+    complex(c_double_complex), allocatable :: starts(:,:)
+    real(c_double), allocatable :: masses(:)
+    integer :: r,i
+    integer, allocatable :: statuses(:)
+    allocate(left(n,probes,orders),right(n,probes,orders),starts(n,probes),masses(probes), &
+        statuses(probes),stat=allocation_status)
+    if(allocation_status/=0)return
+    do r=1,probes
+      do i=1,n
+        state=ieor(state,ishft(state,13))
+        state=ieor(state,ishft(state,-7))
+        state=ieor(state,ishft(state,17))
+        starts(i,r)=phases(ibits(state,62,2))
+      end do
+    end do
+!$omp parallel do schedule(static) if(probes>1)
+    do r=1,probes
+      call kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,probes,r,hole_orders,hole, &
+          electron_orders,electron,starts(:,r),left,right,masses(r),statuses(r))
+    end do
+!$omp end parallel do
+    if(any(statuses/=0))then
+      allocation_status=1
+      return
+    end if
+    emission_mass=sum(masses)
+    call c_f_pointer(c_loc(left(1,1,1)),left_ri,[2*n*probes,orders])
+    call c_f_pointer(c_loc(right(1,1,1)),right_ri,[2*n*probes,orders])
+    call dgemm('T','N',orders,orders,2*n*probes,1.0_c_double,left_ri,2*n*probes,right_ri,2*n*probes, &
+        0.0_c_double,moments,orders)
+    nullify(left_ri,right_ri)
+  end subroutine
   subroutine multiply(rows, columns, values, x, y)
     integer(c_int), intent(in) :: rows(*), columns(*)
     complex(c_double_complex), intent(in) :: values(*), x(n)
@@ -183,27 +403,58 @@ contains
     b1 => filter_work(:,1)
     b2 => filter_work(:,2)
     b0 => filter_work(:,3)
-    b1 = zero
+    b1 = coefficients(count)*x
     b2 = zero
-    do order = count, 2, -1
-      call multiply(hr,hc,hv,b1,b0)
-      b0 = 2.0_c_double*b0 - b2 + coefficients(order)*x
+    do order = count-1, 2, -1
+      call apply_step(b1,b2,b0,2.0_c_double,coefficients(order),x)
       swap => b2
       b2 => b1
       b1 => b0
       b0 => swap
     end do
-    call multiply(hr,hc,hv,b1,y)
-    y = y - b2 + coefficients(1)*x
+    call apply_step(b1,b2,y,1.0_c_double,coefficients(1),x)
   end subroutine
   subroutine advance(x, previous, y, alpha, beta)
     complex(c_double_complex), intent(in) :: x(n), previous(n)
     complex(c_double_complex), intent(out) :: y(n)
     real(c_double), intent(in) :: alpha, beta
-    call multiply(hr,hc,hv,x,y)
-    y = alpha*y + beta*previous
+    if(beta==0)then
+      call multiply(hr,hc,hv,x,y)
+    else
+      call apply_step(x,previous,y,alpha,0.0_c_double,x)
+    end if
+  end subroutine
+  subroutine apply_step(x, previous, y, alpha, coefficient, source)
+    complex(c_double_complex), intent(in) :: x(n), previous(n)
+    complex(c_double_complex), intent(in) :: source(n)
+    complex(c_double_complex), intent(out) :: y(n)
+    real(c_double), intent(in) :: alpha, coefficient
+    complex(c_double_complex) :: sum
+    integer :: i,entry
+!$omp parallel do default(none) shared(n,hr,hc,hv,x,previous,y,alpha,coefficient,source) &
+!$omp& private(entry,sum) schedule(static) if(n>=1024)
+    do i=1,n
+      sum=zero
+      do entry=hr(i),hr(i+1)-1
+        sum=sum+hv(entry)*x(hc(entry))
+      end do
+      y(i)=alpha*sum-previous(i)
+      if(coefficient/=0)y(i)=y(i)+coefficient*source(i)
+    end do
+!$omp end parallel do
   end subroutine
 end function
+
+! Accumulate the quadrature on the common scale in the optimized core.
+subroutine kpm_optical_add(count,factor,moments,total) bind(C)
+  use, intrinsic :: iso_c_binding
+  implicit none
+  integer(c_int),value :: count
+  real(c_double),value :: factor
+  real(c_double),intent(in) :: moments(count)
+  real(c_double),intent(inout) :: total(count)
+  call daxpy(count,factor,moments,1,total,1)
+end subroutine
 
 ! Integrated Jackson basis functions (provided by C++) avoid endpoint
 ! singularities and produce bin MASSES, not pointwise samples of delta peaks.
@@ -230,7 +481,7 @@ end function
 ! No DOS grid or Jackson-broadened density is reconstructed. The caller reuses
 ! each small Jacobi matrix for all chemical potentials in the neutrality solve.
 function kpm_carrier_lanczos(n, hr, hc, hv, filter_orders, coefficients, steps, probes, seed, &
-    gpu, history, diagonal, off_diagonal, mass, counts, error, error_size) result(status) bind(C)
+    gpu, history_ptr, diagonal, off_diagonal, mass, counts, error, error_size) result(status) bind(C)
   use, intrinsic :: iso_c_binding
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
@@ -240,11 +491,13 @@ function kpm_carrier_lanczos(n, hr, hc, hv, filter_orders, coefficients, steps, 
   integer(c_int), intent(in) :: hr(*), hc(*)
   complex(c_double_complex), intent(in) :: hv(*)
   real(c_double), intent(in) :: coefficients(*)
-  complex(c_double_complex), intent(out) :: history(n,steps)
+  type(c_ptr), value :: history_ptr
+  complex(c_double_complex), contiguous, pointer :: history(:,:)
   real(c_double), intent(out) :: diagonal(steps,2,probes), off_diagonal(steps,2,probes), mass(2,probes)
   integer(c_int), intent(out) :: counts(2,probes)
   character(c_char), intent(inout) :: error(*)
   complex(c_double_complex), allocatable, target :: work(:,:), projection(:)
+  complex(c_double_complex), allocatable :: starts(:,:),projected(:,:)
   complex(c_double_complex), pointer :: b1(:), b2(:), b0(:), swap(:)
   complex(c_double_complex), parameter :: one=(1.0_c_double,0.0_c_double), zero=(0.0_c_double,0.0_c_double)
   complex(c_double_complex), parameter :: phases(0:3)=[one,(0.0_c_double,1.0_c_double), &
@@ -264,7 +517,7 @@ function kpm_carrier_lanczos(n, hr, hc, hv, filter_orders, coefficients, steps, 
       integer(c_int), intent(in) :: hr(*), hc(*)
       complex(c_double_complex), intent(in) :: hv(*)
       real(c_double), intent(in) :: coefficients(*)
-      complex(c_double_complex), intent(out) :: history(*)
+      type(c_ptr), value :: history
       real(c_double), intent(out) :: diagonal(*), off_diagonal(*), mass(*)
       integer(c_int), intent(out) :: counts(*)
       character(c_char), intent(inout) :: error(*)
@@ -280,45 +533,75 @@ function kpm_carrier_lanczos(n, hr, hc, hv, filter_orders, coefficients, steps, 
   if (gpu/=0) then
 #ifdef KPM_WITH_CUDA
     status=kpm_carrier_cuda(n,hr,hc,hv,filter_orders,coefficients,steps,probes,seed, &
-        history,diagonal,off_diagonal,mass,counts,error,error_size)
+        history_ptr,diagonal,off_diagonal,mass,counts,error,error_size)
 #else
     status=4
 #endif
     return
   end if
   kpm_mark = kpm_wall_seconds()
+  status=5
+  if(.not.c_associated(history_ptr))return
   status=2
+  call c_f_pointer(history_ptr,history,[n,steps])
   allocate(work(n,8),projection(steps),stat=allocation_status)
   if (allocation_status/=0) return
   state=seed
   if (state==0) state=1
-  do probe=1,probes
-    if (probes==n) then
-      work(:,1)=zero
-      work(probe,1)=one
-    else
-      do row=1,n
-        state=ieor(state,ishft(state,13))
-        state=ieor(state,ishft(state,-7))
-        state=ieor(state,ishft(state,17))
-        work(row,1)=phases(ibits(state,62,2))
-      end do
-    end if
-    b1=>work(:,6)
-    b2=>work(:,7)
-    b0=>work(:,8)
-    b1=zero
-    b2=zero
-    do order=filter_orders,2,-1
-      call multiply(b1,b0)
-      b0=2.0_c_double*b0-b2+coefficients(order)*work(:,1)
-      swap=>b2
-      b2=>b1
-      b1=>b0
-      b0=>swap
+  if(n<=64)then
+    allocate(starts(n,probes),projected(n,probes),stat=allocation_status)
+    if(allocation_status/=0)return
+    starts=zero
+    do probe=1,probes
+      if(probes==n)then
+        starts(probe,probe)=one
+      else
+        do row=1,n
+          state=ieor(state,ishft(state,13))
+          state=ieor(state,ishft(state,-7))
+          state=ieor(state,ishft(state,17))
+          starts(row,probe)=phases(ibits(state,62,2))
+        end do
+      end if
     end do
-    call multiply(b1,work(:,2))
-    work(:,2)=work(:,2)-b2+coefficients(1)*work(:,1)
+!$omp parallel do schedule(static) if(probes>1)
+    do probe=1,probes
+      call kpm_local_filter(n,hr,hc,hv,filter_orders,coefficients,starts(:,probe),projected(:,probe))
+    end do
+!$omp end parallel do
+  end if
+  do probe=1,probes
+    if(allocated(starts))then
+      work(:,1)=starts(:,probe)
+      work(:,2)=projected(:,probe)
+    else
+      if (probes==n) then
+        work(:,1)=zero
+        work(probe,1)=one
+      else
+        do row=1,n
+          state=ieor(state,ishft(state,13))
+          state=ieor(state,ishft(state,-7))
+          state=ieor(state,ishft(state,17))
+          work(row,1)=phases(ibits(state,62,2))
+        end do
+      end if
+      b1=>work(:,6)
+      b2=>work(:,7)
+      b0=>work(:,8)
+      b1=zero
+      b2=zero
+      do order=filter_orders,2,-1
+        call multiply(b1,b0)
+        b0=2.0_c_double*b0-b2+coefficients(order)*work(:,1)
+        swap=>b2
+        b2=>b1
+        b1=>b0
+        b0=>swap
+      end do
+      call multiply(b1,work(:,2))
+      work(:,2)=work(:,2)-b2+coefficients(1)*work(:,1)
+    end if
     ! S_C=I-S_V: one band-filter recurrence supplies both initial vectors.
     work(:,3)=work(:,1)-work(:,2)
     do band=1,2

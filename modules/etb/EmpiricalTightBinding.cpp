@@ -1144,14 +1144,12 @@ void ETB::do_assemble(const ModelOptions& options)
     int poldir = options.get_option("poldir",0);
     //inst->set_verbose(0);
     //optical matrix computed in UPPER format (now also full works)
-    char* sparse_fmt = new char[UPT_MC];    
-    memset(sparse_fmt, UPT_PADCHAR, UPT_MC);
-    std::string string_fmt = "upper";
-    // If provided in options, set format differently than upper
-    string_fmt = options.get_option("sparse_format", string_fmt);
-    string_fmt.copy( sparse_fmt, string_fmt.size() );
-
-    inst->compute_P_matrix(poldir, sparse_fmt);
+    // The Fortran wrapper reads a fixed-width, space-padded string during
+    // this call. Release the buffer after each k point and polarization.
+    std::string sparse_fmt(UPT_MC, UPT_PADCHAR);
+    const auto format = options.get_option("sparse_format", std::string("upper"));
+    format.copy(&sparse_fmt[0], sparse_fmt.size());
+    inst->compute_P_matrix(poldir, &sparse_fmt[0]);
     //inst->set_verbose(_upt_options.verbose);
   }
   else

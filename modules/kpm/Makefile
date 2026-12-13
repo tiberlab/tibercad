@@ -42,8 +42,8 @@ ifeq ($(have_cuda),yes)
   CUDA_SOURCES := ChebyshevKpmCuda.cu OpticalKpmCuda.cu
   core_objects += $(CUDA_OBJECTS)
   core_cppflags := -DKPM_WITH_CUDA
-  core_libs += $(CUDA_LDFLAGS) -lcublas
-  $(CUDA_OBJECTS): KpmTiming.h KpmCudaTiming.h KpmTaskWorker.h
+  core_libs += $(CUDA_LDFLAGS) -lcublas -lcufft
+  $(CUDA_OBJECTS): KpmTiming.h KpmCudaTiming.h KpmTaskWorker.h KpmFastChebData.h
 endif
 
 .PHONY: modules clean-core

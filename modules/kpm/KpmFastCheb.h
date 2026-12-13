@@ -1,0 +1,287 @@
+/* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
+#ifndef TC_KPM_FAST_CHEB_H
+#define TC_KPM_FAST_CHEB_H
+#include "KpmOccupation.h"
+#include "KpmFastChebData.h"
+#include <array>
+#include <cstddef>
+#include <iterator>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+namespace kpm {
+// Finite-frequency extension of the vector-first contraction in
+// Gimenez de Castro et al., PRL 132, 076302 (2024). The paper treats DC.
+// This implementation retains the same finite-M Jackson polynomial and
+// population filters as two_energy, but uses a distinct energy quadrature:
+// exact bin integrals of each vector, represented by constant bin averages.
+// Their continuous cross-correlation is evaluated by zero-padded FFTs.
+// It converges to the same spectral integral as bin widths tend to zero;
+// it is NOT identical to two_energy's bilinear quadrature at finite bin width.
+class FastCheb {
+  using Z=std::complex<double>;
+  static constexpr double pi=occupation_detail::pi;
+  static constexpr int stencil=fastcheb_stencil,rows_per_block=8;
+  using Node=FastChebNode;
+  struct Grid {
+    double origin=0,end=0,tail=0;
+    int full=0;
+    std::vector<Node> edges;
+    std::vector<double> tail_basis;
+    int bins() const {return full+(tail>0);}
+  };
+  struct Worker {
+    std::vector<Z> oscillatory,left,right,product,left_coeff,right_coeff;
+    std::vector<double> initial_tail,final_tail;
+    double corner=0;
+  };
+  int orders_,threads_=1;
+  bool gpu_=false;
+  FastChebData gpu_data_;
+  double center_,half_,step_,photon_start_,photon_step_,workspace_bytes_;
+  int photon_count_;
+  std::size_t transform_=1,correlation_=1;
+  Grid initial_,final_;
+  std::vector<double> jackson_;
+  std::vector<Worker> workers_;
+  std::vector<Z> total_;
+  static std::size_t power_of_two(std::size_t n) {
+    std::size_t p=1;
+    while(p<n) {
+      if(p>std::numeric_limits<std::size_t>::max()/2)
+        throw std::runtime_error("FastCheb FFT size overflow.");
+      p*=2;
+    }
+    return p;
+  }
+  Node node(double energy) const {
+    Node v;
+    v.theta=std::acos(std::clamp((energy-center_)/half_,-1.0,1.0));
+    const double position=v.theta*(double(transform_)/(2*pi));
+    const auto base=static_cast<long long>(std::floor(position))-stencil/2+1;
+    v.first=static_cast<std::size_t>(base)&(transform_-1);
+    // Barycentric interpolation on a uniform angular grid. With >=16M
+    // Fourier samples, the 24-point interpolation remainder is below the
+    // FFT roundoff scale for the retained trigonometric polynomial.
+    double choose=1,sum=0;
+    for(int j=0;j<stencil;++j) {
+      const double distance=position-double(base+j);
+      if(std::abs(distance)<8*std::numeric_limits<double>::epsilon()*std::max(1.0,std::abs(position))) {
+        std::fill(std::begin(v.weights),std::end(v.weights),0);v.weights[j]=1;return v;
+      }
+      v.weights[j]=choose/distance;sum+=v.weights[j];
+      choose*=-double(stencil-1-j)/(j+1);
+    }
+    for(auto& x:v.weights)x/=sum;
+    return v;
+  }
+  Grid grid(const std::array<double,2>& window) const {
+    Grid g;g.origin=window[0];g.end=window[1];
+    const double ratio=(g.end-g.origin)/step_,nearest=std::round(ratio);
+    if(!std::isfinite(ratio) || ratio>double(std::numeric_limits<int>::max()-2))
+      throw std::runtime_error("FastCheb common energy grid is too large.");
+    const bool integral=std::abs(ratio-nearest)<=64*std::numeric_limits<double>::epsilon()*std::max(1.0,ratio);
+    g.full=static_cast<int>(integral?nearest:std::floor(ratio));
+    if(!integral)g.tail=g.end-(g.origin+g.full*step_);
+    if(g.full<1 || g.tail<0)throw std::runtime_error("Invalid FastCheb energy grid.");
+    if((double(g.bins())+1)*sizeof(Node)>workspace_bytes_)
+      throw std::runtime_error("FastCheb energy-node plan exceeds optics.workspace_mb.");
+    g.edges.reserve(std::size_t(g.bins())+1);
+    for(int j=0;j<=g.bins();++j)
+      g.edges.push_back(node(j==g.bins()?g.end:g.origin+j*step_));
+    return g;
+  }
+  Z value(const Node& n,const std::vector<Z>& oscillatory,Z constant) const {
+    Z y=constant*n.theta;
+    for(int j=0;j<stencil;++j)y+=n.weights[j]*oscillatory[(n.first+j)&(transform_-1)];
+    return y;
+  }
+  void bins(const Z* coefficients,const Grid& g,Worker& w,std::vector<Z>& result) const {
+    std::fill(w.oscillatory.begin(),w.oscillatory.end(),Z{});
+    for(int m=1;m<orders_;++m) {
+      const Z amplitude=Z(0,-double(transform_)*jackson_[m]/m)*coefficients[m];
+      w.oscillatory[m]=amplitude;
+      w.oscillatory[transform_-m]=-amplitude;
+    }
+    occupation_detail::fft(w.oscillatory,true);
+    std::fill(result.begin(),result.end(),Z{});
+    Z previous=value(g.edges.front(),w.oscillatory,Z{});
+    for(int j=0;j<g.bins();++j) {
+      const Z next=value(g.edges[j+1],w.oscillatory,Z{});
+      if(j==g.full && g.tail>0) {
+        // A very narrow partial bin can lose digits in two antiderivatives.
+        // Its analytic difference-of-sines coefficients need only O(M) work.
+        for(int m=0;m<orders_;++m)result[j]+=g.tail_basis[m]*coefficients[m];
+      }else result[j]=(coefficients[0]*(g.edges[j].theta-g.edges[j+1].theta)+previous-next)/(pi*step_);
+      previous=next;
+    }
+  }
+public:
+  FastCheb(const OpticalOptions& o,double center,double half,int max_rows,bool gpu=false)
+    :orders_(o.moments),gpu_(gpu),center_(center),half_(half),
+     step_(std::min((o.valence[1]-o.valence[0])/o.initial_bins,
+                    (o.conduction[1]-o.conduction[0])/o.final_bins)),
+     photon_start_(o.photon[0]),photon_step_((o.photon[1]-o.photon[0])/(o.photon_points-1)),
+     workspace_bytes_(o.workspace_mb*1048576.0),
+     photon_count_(o.photon_points) {
+    if(!(step_>0) || !std::isfinite(step_) || !(half_>0) || !(photon_step_>0) || !std::isfinite(photon_step_))
+      throw std::runtime_error("Invalid FastCheb spectral scale.");
+    transform_=power_of_two(16*std::size_t(orders_));
+    initial_=grid(o.valence);final_=grid(o.conduction);
+    correlation_=power_of_two(std::size_t(initial_.bins())+final_.bins());
+    // Each worker owns FFTs and a small transpose tile. Histories have their
+    // own caller-owned (possibly mapped) storage. Limit FFT workers by budget.
+    const double fixed=sizeof(Z)*double(correlation_)+
+        sizeof(Node)*double(initial_.edges.size()+final_.edges.size())+2.0*sizeof(double)*orders_;
+    const double per_worker=sizeof(Z)*(double(transform_)+3*double(correlation_)+
+        2.0*rows_per_block*orders_)+sizeof(double)*(double(initial_.full)+final_.full);
+    const double budget=o.workspace_mb*1048576.0;
+    gpu_data_.workspace_mb=o.workspace_mb;
+    if(fixed+per_worker>budget)
+      throw std::runtime_error("optics.workspace_mb cannot hold one FastCheb FFT worker; increase it.");
+#ifdef _OPENMP
+    threads_=omp_get_max_threads();
+#endif
+    threads_=std::max(1,std::min({threads_,1+(max_rows-1)/rows_per_block,
+        static_cast<int>(std::min(double(threads_),std::floor((budget-fixed)/per_worker)))}));
+    jackson_.resize(orders_,1);
+    const double angle=pi/(orders_+1),cot=1/std::tan(angle);
+    for(int m=1;m<orders_;++m)
+      jackson_[m]=((orders_-m+1)*std::cos(m*angle)+std::sin(m*angle)*cot)/(orders_+1);
+    if(gpu_)threads_=1;
+    for(auto* g:{&initial_,&final_})if(g->tail>0) {
+      g->tail_basis.resize(orders_);
+      const double lo=g->edges[g->full].theta,hi=g->edges.back().theta;
+      g->tail_basis[0]=(lo-hi)/(pi*g->tail);
+      for(int m=1;m<orders_;++m)
+        g->tail_basis[m]=4*jackson_[m]*std::cos(m*(lo+hi)*0.5)*std::sin(m*(lo-hi)*0.5)/(pi*m*g->tail);
+    }
+    total_.resize(correlation_);
+    workers_.resize(threads_);
+    for(auto& w:workers_) {
+      w.product.resize(correlation_);
+      if(!gpu_) {
+        w.oscillatory.resize(transform_);w.left.resize(correlation_);w.right.resize(correlation_);
+        w.left_coeff.resize(std::size_t(rows_per_block)*orders_);
+        w.right_coeff.resize(std::size_t(rows_per_block)*orders_);
+      }
+      w.initial_tail.resize(final_.full);w.final_tail.resize(initial_.full);
+    }
+  }
+  double step() const {return step_;}
+  int workers() const {return gpu_?0:threads_;}
+  FastChebData* gpu_data(bool reset,bool download) {
+    if(!gpu_)return nullptr;
+    auto& d=gpu_data_;auto& w=workers_.front();
+    d.orders=orders_;d.initial_full=initial_.full;d.final_full=final_.full;
+    d.initial_bins=initial_.bins();d.final_bins=final_.bins();
+    d.angular_size=transform_;d.correlation_size=correlation_;
+    d.center=center_;d.half=half_;d.initial_origin=initial_.origin;d.initial_end=initial_.end;
+    d.final_origin=final_.origin;d.final_end=final_.end;d.step=step_;
+    d.initial_tail=initial_.tail;d.final_tail=final_.tail;
+    d.initial_nodes=initial_.edges.data();d.final_nodes=final_.edges.data();d.jackson=jackson_.data();
+    d.initial_tail_basis=initial_.tail_basis.data();d.final_tail_basis=final_.tail_basis.data();
+    d.reset=reset;d.download=download;
+    d.product=w.product.data();d.initial_edge=w.initial_tail.data();d.final_edge=w.final_tail.data();d.corner=&w.corner;
+    return &d;
+  }
+  // Rows stack orbitals and probes, matching the interleaved histories used
+  // by the two-energy DGEMM. No M*M object is formed.
+  void reset() {
+    for(auto& w:workers_) {
+      std::fill(w.product.begin(),w.product.end(),Z{});
+      std::fill(w.initial_tail.begin(),w.initial_tail.end(),0);
+      std::fill(w.final_tail.begin(),w.final_tail.end(),0);w.corner=0;
+    }
+  }
+  void add(int rows,const Z* left,const Z* right) {
+    const int blocks=1+(rows-1)/rows_per_block;
+#pragma omp parallel for schedule(static) num_threads(threads_)
+    for(int block=0;block<blocks;++block) {
+      int id=0;
+#ifdef _OPENMP
+      id=omp_get_thread_num();
+#endif
+      auto& w=workers_[id];
+      const int first=block*rows_per_block,count=std::min(rows_per_block,rows-first);
+      // Transpose eight neighboring rows together, so a mapped history is
+      // read in useful cache lines rather than one strided scalar at a time.
+      for(int m=0;m<orders_;++m)for(int r=0;r<count;++r) {
+        w.left_coeff[std::size_t(r)*orders_+m]=left[std::size_t(m)*rows+first+r];
+        w.right_coeff[std::size_t(r)*orders_+m]=right[std::size_t(m)*rows+first+r];
+      }
+      for(int r=0;r<count;++r) {
+        bins(w.left_coeff.data()+std::size_t(r)*orders_,initial_,w,w.left);
+        bins(w.right_coeff.data()+std::size_t(r)*orders_,final_,w,w.right);
+        if(initial_.tail>0) {
+          const Z x=std::conj(w.left[initial_.full]);
+          for(int j=0;j<final_.full;++j)w.initial_tail[j]+=std::real(x*w.right[j]);
+        }
+        if(final_.tail>0) {
+          const Z y=w.right[final_.full];
+          for(int i=0;i<initial_.full;++i)w.final_tail[i]+=std::real(std::conj(w.left[i])*y);
+          if(initial_.tail>0)w.corner+=std::real(std::conj(w.left[initial_.full])*y);
+        }
+        // Partial last bins are integrated separately. Include them in no FFT.
+        if(initial_.tail>0)w.left[initial_.full]=0;
+        if(final_.tail>0)w.right[final_.full]=0;
+        occupation_detail::fft(w.left,false);occupation_detail::fft(w.right,false);
+        for(std::size_t j=0;j<correlation_;++j)w.product[j]+=std::conj(w.left[j])*w.right[j];
+      }
+    }
+  }
+  std::vector<double> finish(double trace_mass,int probes) {
+    std::fill(total_.begin(),total_.end(),Z{});
+    std::vector<double> initial_tail(final_.full),final_tail(initial_.full);
+    double corner=0;
+    for(const auto& w:workers_) {
+      for(std::size_t j=0;j<correlation_;++j)total_[j]+=w.product[j];
+      for(int j=0;j<final_.full;++j)initial_tail[j]+=w.initial_tail[j];
+      for(int i=0;i<initial_.full;++i)final_tail[i]+=w.final_tail[i];
+      corner+=w.corner;
+    }
+    occupation_detail::fft(total_,true);
+    // Exact overlap of any two constant bins. The ramp form permits all
+    // partial-bin contributions on the requested photon grid in O(N_E+N_w).
+    std::vector<long double> slope(photon_count_+1),intercept(photon_count_+1);
+    const auto ramp=[&](double x,double weight) {
+      const double coordinate=(x-photon_start_)/photon_step_;
+      if(coordinate>=photon_count_-1)return;
+      const int j=coordinate<0?0:static_cast<int>(std::floor(coordinate))+1;
+      slope[j]+=weight;intercept[j]+=static_cast<long double>(weight)*(static_cast<long double>(photon_start_)-x);
+    };
+    const auto overlap=[&](double a,double b,double c,double d,double weight) {
+      ramp(c-b,weight);ramp(c-a,-weight);ramp(d-b,-weight);ramp(d-a,weight);
+    };
+    const double ix=initial_.origin+initial_.full*step_,fy=final_.origin+final_.full*step_;
+    if(initial_.tail>0)for(int j=0;j<final_.full;++j)
+      overlap(ix,initial_.end,final_.origin+j*step_,final_.origin+(j+1)*step_,initial_tail[j]);
+    if(final_.tail>0)for(int i=0;i<initial_.full;++i)
+      overlap(initial_.origin+i*step_,initial_.origin+(i+1)*step_,fy,final_.end,final_tail[i]);
+    if(initial_.tail>0 && final_.tail>0)overlap(ix,initial_.end,fy,final_.end,corner);
+    const auto at=[&](long long k) {
+      if(k<1-initial_.full || k>=final_.full)return 0.0;
+      const auto j=k>=0?std::size_t(k):correlation_-std::size_t(-k);
+      return total_[j].real();
+    };
+    std::vector<double> result(std::size_t(photon_count_)+1);
+    result[0]=trace_mass/probes;
+    long double a=0,b=0;
+    for(int j=0;j<photon_count_;++j) {
+      a+=slope[j];b+=intercept[j];
+      const double photon=photon_start_+j*photon_step_;
+      if(photon<=final_.origin-initial_.end || photon>=final_.end-initial_.origin)continue;
+      const double x=(photon-(final_.origin-initial_.origin))/step_;
+      // Clamp before integer conversion: photon windows may exceed all support.
+      if(x<double(std::numeric_limits<long long>::min()/2) ||
+         x>double(std::numeric_limits<long long>::max()/2))continue;
+      const auto k=static_cast<long long>(std::floor(x));const double fraction=x-double(k);
+      result[j+1]=(step_*((1-fraction)*at(k)+fraction*at(k+1))+a*(static_cast<long double>(j)*photon_step_)+b)/probes;
+    }
+    for(double x:result)if(!std::isfinite(x))throw std::runtime_error("Non-finite FastCheb photon contraction.");
+    return result;
+  }
+};
+}
+#endif

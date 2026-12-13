@@ -7,6 +7,7 @@
 #include <complex>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace kpm {
@@ -108,41 +109,80 @@ std::vector<double> approximate(const Function& function,double center,double ha
       const double exact=function(node_energy(j,check_samples,center,half));
       scale=std::max(scale,std::abs(exact));error=std::max(error,std::abs(values[j].real()-exact));
     }
-    if(scale==0)return {0};
+    // A cold carrier peak may lie entirely between coarse DCT nodes.
+    // Refine before accepting a filter that vanishes in floating point.
+    if(scale==0) {
+      if(samples==limit)throw std::runtime_error("KPM occupation filter is unresolved or below the floating-point range.");
+      continue;
+    }
     const double tolerance=256*std::numeric_limits<double>::epsilon()*scale;
     double tail=0;
     for(std::size_t m=c.size()-std::min<std::size_t>(64,c.size());m<c.size();++m)tail+=std::abs(c[m]);
     if(error<=tolerance && tail<=tolerance) {
+      // |T_m(x)|<=1 on the full scaled interval. Spend only the remaining
+      // error budget on trimming the FFT roundoff tail before sparse solves.
+      const double budget=std::min(tolerance/2,tolerance-error);
       double discarded=0;
-      while(c.size()>1 && discarded+std::abs(c.back())<=tolerance/64) {
+      while(c.size()>1 && discarded+std::abs(c.back())<=budget) {
         discarded+=std::abs(c.back());c.pop_back();
       }
       return c;
     }
   }
-  throw std::runtime_error("KPM emission occupation filter did not converge: temperature or the valence/conduction separation is too small for double-precision polynomial filtering.");
+  throw std::runtime_error("KPM optical occupation filter did not converge: temperature or the valence/conduction separation is too small for double-precision polynomial filtering.");
 }
+}
+// Forward and reverse are the two directions of the same interband pair.
+// Apply amplitudes to vectors. The trace contains the squared amplitudes.
+enum class OpticalWeight { bare, forward, reverse };
+inline double transition_occupation(const OpticalOptions& o,OpticalWeight kind,bool initial,double energy)
+{
+  if(kind==OpticalWeight::bare)return 1;
+  // Forward uses f_v and 1-f_c, reverse uses 1-f_v and f_c.
+  // f(-E,-mu) evaluates 1-f without cancellation in a full band.
+  const double mu=initial?o.mu_v:o.mu_c;
+  const double sign=initial!=(kind==OpticalWeight::reverse)?1.0:-1.0;
+  return occupation_detail::fermi(sign*energy,sign*mu,o.temperature);
 }
 struct OccupationFilters {
-  std::vector<double> sqrt_hole,sqrt_electron;
+  std::vector<double> initial,final;
 };
-inline OccupationFilters emission_filters(const OpticalOptions& o,double center,double half)
+inline OccupationFilters optical_filters(const OpticalOptions& o,double center,double half,OpticalWeight kind)
 {
-  if(o.ground_state)return {{0},{0}};
-  if(o.temperature==0 && (o.mu_c<=o.conduction[0] || o.mu_v>=o.valence[1]))return {{0},{0}};
+  const bool bare=kind==OpticalWeight::bare;
   const double gap=o.conduction[0]-o.valence[1];
-  if(gap<=0)throw std::runtime_error("KPM spontaneous emission requires separated valence/conduction windows.");
-  const auto hole=[&](double energy){
-    const double band=occupation_detail::band_step((o.conduction[0]-energy)/gap);
-    return band*std::sqrt(occupation_detail::fermi(-energy,-o.mu_v,o.temperature));
+  const auto amplitude=[&](double energy,bool initial){
+    const double distance=initial?o.conduction[0]-energy:energy-o.valence[1];
+    // Touching windows have a sharp band boundary. Assign equality to VB.
+    const double band=gap>0 ? occupation_detail::band_step(distance/gap) :
+        double(initial?distance>=0:distance>0);
+    return band==0?0.0:band*std::sqrt(transition_occupation(o,kind,initial,energy));
   };
-  const auto electron=[&](double energy){
-    return occupation_detail::band_step((energy-o.valence[1])/gap)*
-        std::sqrt(occupation_detail::fermi(energy,o.mu_c,o.temperature));
+  const int sharp=std::min(occupation_filter_max_orders,std::max(256,2*o.moments));
+  const auto filter=[&](bool initial) -> std::vector<double> {
+    const double lower=initial?center-half:std::max(center-half,o.valence[1]);
+    const double upper=initial?std::min(center+half,o.conduction[0]):center+half;
+    if(lower>upper)return {0};
+    const double mu=initial?o.mu_v:o.mu_c;
+    if(!bare && o.temperature==0) {
+      const bool electrons=initial!=(kind==OpticalWeight::reverse);
+      if(electrons?mu<lower:mu>upper)return {0};
+    }
+    const auto value=[&](double e){return amplitude(e,initial);};
+    // Only a step inside the support of this band needs Jackson damping.
+    // A filled/empty side remains a smooth band filter at zero temperature.
+    const bool step=!bare && o.temperature==0 && mu>center-half && mu<center+half &&
+        (initial?mu<o.conduction[0]:mu>o.valence[1]);
+    return occupation_detail::approximate(value,center,half,gap==0 || step ? sharp:0);
   };
-  const int zero_orders=o.temperature==0?std::min(occupation_filter_max_orders,std::max(256,2*o.moments)):0;
-  return {occupation_detail::approximate(hole,center,half,zero_orders),
-      occupation_detail::approximate(electron,center,half,zero_orders)};
+  auto initial=filter(true);
+  if(bare && gap>0) {
+    auto final=initial;
+    final[0]=1-final[0];
+    for(std::size_t i=1;i<final.size();++i)final[i]=-final[i];
+    return {std::move(initial),std::move(final)};
+  }
+  return {std::move(initial),filter(false)};
 }
 }
 #endif

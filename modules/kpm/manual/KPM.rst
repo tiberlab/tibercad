@@ -661,8 +661,10 @@ For absorption::
   }
 
 The numbers are examples, not material-independent windows or converged
-settings. Windows must be ordered and disjoint. Emission and auto Fermi
-also require a positive VB/CB separation lying inside an empty physical gap.
+settings. Windows must be ordered and disjoint. Place the interval between
+the upper VB and lower CB limits inside an empty physical gap. Emission
+and auto Fermi require a positive separation. With touching windows the
+trace uses a Jackson approximation to a sharp band projector.
 
 Physical and output settings in ``optics``:
 
@@ -705,6 +707,14 @@ Physical and output settings in ``optics``:
      - ``(2*M, 2*M)``
      - Initial/final reconstruction bins. One integer uses the same count
        on both axes; each >= 2. M is the optical moment count.
+       FastCheb derives a common step as the smaller requested bin width;
+       the wider window may therefore use more bins than requested.
+
+For an experimental photon-only FastCheb calculation, set
+``optics.Solver { method = fastcheb }``. The default ``method = two_energy``
+retains the general two-energy KPM and the benchmark implementation.
+FastCheb currently supports absorption, gain and spontaneous emission.
+The full ``optical_transitions`` map requires ``two_energy``.
 
 Numerical settings in ``optics.Solver``:
 
@@ -715,6 +725,9 @@ Numerical settings in ``optics.Solver``:
    * - Keyword
      - Default
      - Use
+   * - ``method``
+     - ``two_energy``
+     - ``two_energy`` or experimental ``fastcheb``.
    * - ``num_moments``
      - ``256``
      - Optical order, 2--46340; independent of scalar KPM order.
@@ -726,10 +739,10 @@ Numerical settings in ``optics.Solver``:
      - Positive seed; inherits ``Solver.seed``.
    * - ``workspace_mb``
      - ``512``
-     - Positive tile-workspace budget, excluding H, mapped history and output arrays.
+     - Positive tile-workspace budget, excluding H, histories and output arrays.
    * - ``block_size``
      - ``32``
-     - Positive maximum contraction tile; reduced automatically to fit workspace.
+     - Positive maximum contraction tile for two_energy; reduced automatically to fit workspace.
    * - ``fermi_num_random_vectors``
      - Optical probes
      - Auto-Fermi trace probes; small matrices can use the complete basis.
@@ -761,15 +774,83 @@ bound stochastic error. Check the reported Fermi sampling uncertainty.
 Unresolved band separation or carrier precision produces an explicit failure.
 Carrier quadratures are recomputed even when optical moments are cached.
 
-Optical moments have two energy indices and cannot reuse scalar moments.
-Absorption/gain apply occupation differences after reconstruction; emission
-includes electron/hole populations before Jackson broadening. This avoids
-populating broadened in-gap tails artificially. Finite-probe optical
-estimates may be negative; the code reports them without clipping.
+Optical moments have two energy indices. For a VB state v and a CB state c,
+let f_v and f_c be their electron occupations. The forward transition
+carries f_v (1 - f_c) and the reverse transition carries f_c (1 - f_v).
+Net absorption uses their difference f_v - f_c. Spontaneous emission
+reuses the reverse weight with its own photon prefactor. Both weights
+act on H before Jackson broadening. The photon integral uses the resulting
+density directly. The transition-density file contains interband matrix
+elements without carrier occupations. At zero temperature a Fermi step
+outside a band's support needs no additional Jackson damping. An unresolved
+positive-temperature filter produces an error instead of a silent zero table.
+
+One enclosing spectral interval across k permits a single reconstruction
+for each weight. With absorption/gain alone, the code subtracts the reverse
+moment table first and reconstructs just the net density. The common interval
+can give a larger Jackson width than local per-k bounds at fixed order.
+For multiple k points an initial H sweep provides the bounds. The automatic
+Fermi prepass then uses one band filter across the mesh. Finite-probe
+estimates can be negative and are reported without clipping.
 
 The background-index approximation excludes excitons, phonon-assisted
 transitions, cavities, extraction and local-field corrections.
 This is an independent-particle interband spectrum, not a full PL model.
+
+FastCheb photon contraction
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The FastCheb paper [FastCheb2024]_ establishes a vector-first Fourier-Chebyshev
+contraction for DC response. The finite-frequency implementation here extends
+that idea; it is not the DC formula used with a photon argument substituted.
+For each stochastic probe the same recurrence and population filters produce
+``L_m = P T_m(H) sqrt(w_i(H)) r`` and
+``R_n = T_n(H) w_f(H) P sqrt(w_i(H)) r``.
+The ordinary implementation first forms ``Re(L_m^dagger R_n)``.
+FastCheb instead transforms each vector sequence to energy space before
+contracting it. Jackson factors, band projectors, probe phases, forward and
+reverse occupations, polarization averaging and cell normalization agree
+between the methods. Neither method diagonalizes H.
+
+An oversampled angular FFT evaluates the sine antiderivative of the retained
+Jackson series. A 24-point local interpolation at energy-bin boundaries gives
+bin integrals; the angular FFT has at least 16 samples per retained order.
+The implementation represents each energy-space vector by its constant bin
+average. Zero-padded energy FFTs then evaluate its cross-correlation with the
+other vector. Exact interval overlaps handle off-grid photon energies and
+partial bins at window boundaries, without circular wrap-around.
+
+This energy quadrature differs from ``two_energy``'s bilinear interpolation
+of the reconstructed two-energy density. At finite bin width the spectra are
+not expected to agree to roundoff. At fixed moments and probes, refine
+``num_energy_bins`` in both methods until the spectra agree to the desired
+accuracy. Next check moment and probe convergence separately. With an energy
+grid proportional to M, vector transforms and correlation take
+O(D R M log M) work, besides population filtering and sparse recurrences.
+There is no M-by-M moment table or two-dimensional energy map in FastCheb.
+
+CPU FFTs run across orbital/probe rows with OpenMP. GPU runs use cuFFT, which
+is linked with the CUDA core. Small-H fused batches feed their resident
+histories directly to cuFFT. Large histories use reclaimable host backing
+and bounded GPU upload/FFT batches. GPU plans, factors and work buffers are
+reused across compatible records. ``workspace_mb`` bounds FFT worker/tile
+storage; CSR data, mapped histories and output vectors remain separate.
+The final inverse correlation FFT and interval-overlap evaluation are on CPU.
+Timings report the combined FFT/correlation work, included in optical time
+and, for GPU runs, CUDA time; do not add these times together.
+
+This path is experimental until numerical and performance benchmarks are
+completed. A smaller output/cache does not imply a measured speedup.
+For a first comparison use the same k-grid, moments, probes, seed, windows,
+occupations and polarization, with separate output directories and caches.
+Include CPU/GPU agreement, absorption with and without emission output,
+ground-state zero emission, equilibrium and inverted populations, unequal
+window widths, photon endpoints, and cold/warm cache runs. These are a
+validation protocol, not a claim that those runs have been performed.
+
+.. [FastCheb2024] S. Gimenez de Castro et al.,
+   *Fast Fourier-Chebyshev Approach to Real-Space Simulations of the Kubo Formula*,
+   Phys. Rev. Lett. **132**, 076302 (2024), doi:10.1103/PhysRevLett.132.076302.
 
 Cache and reproducibility
 -------------------------
@@ -798,11 +879,18 @@ Output energy grids and k-point sets can change without invalidating matching
 moments. A changed moment/probe count, seed or relevant algorithm settings
 requires recomputation. Scalar LDOS itself is not cached.
 
-Optical storage is separate: ``kpm_optics_cache.bin``. Unweighted optical
-moments can be reused for new photon grids and occupations; population-weighted
-emission records require matching temperature and chemical potentials.
-For emission, the VB/CB separator must also match. Optical moments are not
-extended from a shorter recurrence. See the log for rejection reasons.
+Optics uses ``kpm_optics_cache.bin``. The cache stores separate bare,
+forward and reverse moment tables. All require matching bounds and band
+separator. Forward and reverse records also require matching temperature
+and chemical potentials. An incompatible append target is preserved.
+Use ``save_cache = overwrite`` to replace it explicitly.
+
+FastCheb uses the separate ``kpm_optics_fastcheb_cache.bin``. Each record holds
+one trace-mass diagnostic and the photon-integrated spectrum for one
+k/channel/occupation, before physical-volume normalization. Its signature
+also includes M, the energy windows/bin counts and photon grid. Changing
+those settings invalidates FastCheb records; two-energy moment caches cannot
+be used as FastCheb caches. No conversion or silent overwrite is performed.
 
 Execution and memory
 --------------------
@@ -825,12 +913,32 @@ Automatic sparse layout is a structural eligibility choice, not a promise
 that BSR is faster for every matrix. Explicit ``csr`` remains available.
 Runtime summaries report actual kernels, devices, reuse and overlap.
 
-Optics retains one probe history of about ``16 * D * M`` bytes in a
-temporary file mapping, where D is Hamiltonian dimension and M the optical
-order. It also needs moment tables of order ``M*M``; contractions scale
-as ``O(R*D*M*M)``. Ensure sufficient output-directory disk space.
-``workspace_mb`` is not a total-RSS limit. Device history caches and
-tiles are bounded; mapped storage is removed after the solve.
+For matrices of dimension at most 64, CUDA can keep a probe's recurrence
+vectors in shared memory. One block processes each probe with the same
+Chebyshev polynomials and random stream. When the histories fit, a single
+real matrix product sums all probes for one k, polarization and weight.
+Optical diagnostics report the filter and Chebyshev H/P-vector application
+counts separately from application kernel launches and cuBLAS DGEMM calls.
+Fused probe kernels perform many polynomial applications per launch. The
+scalar sparse-format counters do not include optics. For this reason zero
+scalar CSR counts do not imply that optical CSR kernels were unused.
+
+The automatic Fermi calculation also batches the band-projected Lanczos
+probes on device. On CPU, matrices of dimension at most 256 can process
+whole probe histories in parallel and combine them in one BLAS call.
+These CPU batches allocate their own storage and do not request an extra
+caller-owned history. Fixed-shape CUDA batch buffers are reused across k
+points and populations, then released when the timing run finishes. Compatible
+occupation filters remain on device for reuse across the same k mesh.
+Larger matrices and batches that exceed the workspace use tiled contractions.
+
+An optical probe history takes about ``16 * D * M`` bytes for Hamiltonian
+dimension D and optical order M. GPU-resident histories need no temporary
+file. CPU and spill buffers use spare workspace or a reclaimable mapped file.
+Reserve output-directory space for large histories. Optical moment tables
+use order ``M*M`` storage and contractions cost ``O(R*D*M*M)``.
+``workspace_mb`` limits work buffers and excludes CSR, mapped history and
+output grids.
 
 Output reference
 ----------------
@@ -897,12 +1005,17 @@ Convergence in practice
 2. Increase ``num_random_vectors`` to check stochastic error.
 3. Refine ``k-sampling`` and/or ``Dispersion`` nodes independently.
 4. For tetrahedra, also check quantiles. For optics, use its own moments,
-   probes and two-energy bins.
+   probes and energy bins. For FastCheb also compare against the converged
+   two-energy result before relying on its performance.
 5. For alloys, vary disorder realizations separately.
 
 Energy/photon grid refinement alone cannot remove Jackson tails. Fermi-root
 tolerances do not remove probe noise. No default parameter set guarantees
 a converged band gap or optical onset.
+
+Project follow-up: after validating the optical algorithms, return to
+k-sampling convergence. That study is deferred while the optical
+implementation and its benchmarks are being established.
 
 Existing inputs
 ---------------

@@ -142,6 +142,9 @@ std::vector<std::string> kpm::timing_report() {
     line("KPM optics times (s): ",{{"optical moments",times[OpticalWall]},{"optical CPU",times[OpticalCpu]},
         {"carrier Lanczos",times[CarrierWall]},{"carrier CPU",times[CarrierCpu]},
         {"reconstruction",times[Reconstruction]}});
+  if(times[FastChebTransform])
+    line("KPM FastCheb FFT/correlation (included in optical/CUDA times): ",
+        {{"seconds",times[FastChebTransform]},{"orbital/probe rows",double(counts[FastChebRows])}});
   if(times[GpuWall] || times[GpuInit]) {
     line("KPM CUDA wall times (s): ",{{"init/check",times[GpuInit]},{"expansions",times[GpuWall]},
       {"GPU bounds (included in host bounds)",times[GpuBounds]},{"workspace release",times[GpuRelease]}});
@@ -151,9 +154,9 @@ std::vector<std::string> kpm::timing_report() {
     // Intervals can overlap across GPUs and upload/compute streams.
     line("KPM CUDA stream times (s, sum, included in GPU tasks/bounds): ",{{"H2D",times[GpuUpload]},
       {"kernels",times[GpuKernels]},{"D2H",times[GpuDownload]}});
-    std::ostringstream s;s<<"KPM CUDA paths: scalar fused="<<counts[Fused]<<", scalar streamed="<<counts[Streamed]
+    std::ostringstream s;s<<"KPM CUDA scalar paths: fused="<<counts[Fused]<<", scalar streamed="<<counts[Streamed]
       <<", buffer allocations="<<counts[Allocations]<<", scalar kernel launches="<<counts[Launches];result.push_back(s.str());
-    std::ostringstream f;f<<"KPM CUDA sparse formats actually used: CSR calls="<<counts[CsrCalls]
+    std::ostringstream f;f<<"KPM CUDA scalar sparse formats actually used: CSR calls="<<counts[CsrCalls]
       <<", BSR calls="<<counts[BsrCalls]<<", BSR fallbacks to CSR (layout/padding)="<<counts[BsrFallbacks]
       <<", BSR tiled batches="<<counts[BsrTiledBatches]
       <<", CSR cooperative batches="<<counts[CsrCooperativeBatches]
@@ -170,8 +173,20 @@ std::vector<std::string> kpm::timing_report() {
       std::ostringstream o;o<<"KPM GPU history reuse: optical cached orders (sum/calls)="
         <<counts[OpticalCachedOrders]<<"/"<<counts[OpticalHistoryCalls]
         <<", carrier cached steps (sum/calls)="<<counts[CarrierCachedSteps]<<"/"<<counts[CarrierHistoryCalls]
-        <<", overlapped optical uploads="<<counts[OpticalOverlapTiles]<<", optical H reuse="<<counts[OpticalHReuses];
+        <<", overlapped optical uploads="<<counts[OpticalOverlapTiles]<<", optical H reuse="<<counts[OpticalHReuses]
+        <<", optical probe batches="<<counts[OpticalProbeBatches]<<", optical DGEMMs="<<counts[OpticalGemmCalls]
+        <<", carrier probe batches="<<counts[CarrierProbeBatches];
       result.push_back(o.str());
+      if(counts[OpticalCustomLaunches]) {
+        std::ostringstream c;
+        c<<"KPM optical CUDA work: filter H-vector applications="<<counts[OpticalFilterSteps]
+            <<", Chebyshev H/P-vector applications="<<counts[OpticalRecurrenceSteps]
+            <<", application kernel launches="<<counts[OpticalCustomLaunches]
+            <<", DGEMM calls="<<counts[OpticalGemmCalls]
+            <<", occupation filter device reuses="<<counts[OpticalFilterReuses]
+            <<" (application launches exclude FFT kernels and cuBLAS; scalar path counters exclude optics)";
+        result.push_back(c.str());
+      }
     }
   }
   if(counts[MpiCalls]) {

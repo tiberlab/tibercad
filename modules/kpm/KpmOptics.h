@@ -14,7 +14,7 @@ struct OpticalOptions {
   double fermi_sampling_error=0;
   int moments=256,probes=8,seed=12345,initial_bins=512,final_bins=512,photon_points=501,block_size=32;
   double temperature=300,mu_v=0,mu_c=0,refractive_index=1,workspace_mb=512;
-  std::string save_cache="none",load_cache_from;
+  std::string method="two_energy",save_cache="none",load_cache_from;
 };
 }
 #endif
