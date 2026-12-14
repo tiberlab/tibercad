@@ -44,6 +44,13 @@ struct Context {
   std::int64_t h_tag=0;
   int h_dimension=0,h_nonzeros=0;
   bool h_valid=false;
+  // Optional sums over k/polarization, one table per physical weight.
+  // Cache-enabled runs keep per-record host output instead.
+  std::array<std::unique_ptr<Device<double>>,3> sums;
+  std::size_t sum_count=0,sum_bytes=0;
+  int sum_kind=-1;
+  double sum_factor=0;
+  bool sum_consumed=false;
   cudaStream_t stream=nullptr,upload=nullptr; cublasHandle_t blas=nullptr;
   kpm::CudaEventPool events,upload_events;
   int device=0;
@@ -115,6 +122,19 @@ __global__ void optical_finite(std::size_t count,const double* values,int* inval
 void check_optical(std::size_t count,const double* values,int* invalid,cudaStream_t q) {
   const auto blocks=std::min<std::size_t>(65535,(count+255)/256);
   if(blocks){optical_finite<<<unsigned(blocks),256,0,q>>>(count,values,invalid);cuda_check(cudaGetLastError());}
+}
+// The positive trace mass replaces mu_00 just as on the host path.
+__global__ void add_optical(std::size_t count,std::size_t offset,const double* record,
+    double* total,double factor,const double* mass,int probes) {
+  const auto stride=std::size_t(blockDim.x)*gridDim.x;
+  for(auto i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=stride) {
+    double value=record[i];
+    if(offset+i==0) {
+      value=0;for(int r=0;r<probes;++r)value+=mass[r];
+      value/=probes;
+    }
+    total[offset+i]+=factor*value;
+  }
 }
 __global__ void apply(int n,const int* rows,const int* cols,const cuDoubleComplex* values,
     const cuDoubleComplex* x,const cuDoubleComplex* previous,cuDoubleComplex* y,double a,double b,
@@ -637,7 +657,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
     // workspace_mb; falling back here would relaunch every filter order.
     const double histories_bytes=double(vector_bytes)*probes*(2.0*orders+1)+sizeof(double)*double(probes)+sizeof(int);
     const double recoverable=available+(context.small?double(context.small->bytes()):0);
-    const double batch_budget=std::min(0.6*recoverable,workspace_mb*1024*1024);
+    const double batch_budget=std::min(0.6*recoverable,std::max(0.0,workspace_mb*1024*1024-context.sum_bytes));
     const double column_bytes=sizeof(double)*double(orders);
     const int result_columns=batch_budget>=histories_bytes+column_bytes?
         int(std::min(double(orders),std::floor((batch_budget-histories_bytes)/column_bytes))):0;
@@ -671,6 +691,8 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
       cuda_check(cudaGetLastError());
       timing.end();
       const double trace_scale=hole_orders?1.0/probes:1.0,zero=0;
+      const bool accumulate=hole_orders>0 && context.sum_kind>=0 && context.sum_kind<3 &&
+          context.sum_count==moment_count && bool(context.sums[context.sum_kind]);
       int gemms=0;
       for(int first=0;first<orders;) {
         const int columns=std::min(result_columns,orders-first);
@@ -679,12 +701,17 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
             reinterpret_cast<const double*>(left.p),2*stride,
             reinterpret_cast<const double*>(right.p+std::size_t(first)*stride),2*stride,
             &zero,result.p,orders));
-        check_optical(std::size_t(columns)*orders,result.p,invalid.p,q);
+        const auto count=std::size_t(columns)*orders;
+        check_optical(count,result.p,invalid.p,q);
+        if(accumulate) {
+          const auto blocks=std::min<std::size_t>(65535,(count+255)/256);
+          add_optical<<<unsigned(blocks),256,0,q>>>(count,std::size_t(first)*orders,result.p,
+              context.sums[context.sum_kind]->p,context.sum_factor,mass.p,probes);
+          cuda_check(cudaGetLastError());
+        }
         timing.end();timing.begin(kpm::GpuDownload);
-        // Same-stream ordering protects result.p until the download completes.
-        // Every column is assigned once, including a partial final slab.
-        cuda_check(cudaMemcpyAsync(moments+std::size_t(first)*orders,result.p,
-            std::size_t(columns)*orders*sizeof(double),cudaMemcpyDeviceToHost,q));
+        if(!accumulate)cuda_check(cudaMemcpyAsync(moments+std::size_t(first)*orders,result.p,
+            count*sizeof(double),cudaMemcpyDeviceToHost,q));
         first+=columns;++gemms;
         if(first==orders) {
           if(hole_orders)cuda_check(cudaMemcpyAsync(norms.data(),mass.p,probes*sizeof(double),cudaMemcpyDeviceToHost,q));
@@ -699,6 +726,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
         moments[0]/=probes;
         if(!std::isfinite(moments[0]))throw std::runtime_error("Non-finite CUDA optical trace mass.");
       }
+      if(accumulate){context.sum_consumed=true;kpm_profile_count(kpm::OpticalDeviceRecords,1);}
       context.h_tag=operator_tag;context.h_dimension=n;context.h_nonzeros=hr[n]-1;context.h_valid=true;
       kpm_profile_count(kpm::OpticalHistoryCalls,1);kpm_profile_count(kpm::OpticalCachedOrders,orders);
       kpm_profile_count(kpm::OpticalProbeBatches,1);kpm_profile_count(kpm::OpticalGemmCalls,gemms);
@@ -719,7 +747,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
     // Reserve room for the live vectors before deciding how much of the
     // history fits. A resident prefix is contracted in one call per right tile.
     const std::size_t usable=std::min(available-available/5,
-        static_cast<std::size_t>(workspace_mb*1048576.0));
+        static_cast<std::size_t>(std::max(0.0,workspace_mb*1048576.0-context.sum_bytes)));
     const bool device_sum=table_bytes<=usable/4;
     int width=std::min(tile,orders),cached_orders=0;
     for(;;) {
@@ -1177,6 +1205,59 @@ extern "C" int kpm_carrier_cuda(int n,const int* hr,const int* hc,const void* hv
   }catch(const std::exception& e){std::snprintf(error,error_size,"KPM carrier CUDA: %s",e.what());return 4;}
 }
 
+extern "C" void kpm_optical_cuda_end() {
+  if(!shared_context)return;
+  auto& c=*shared_context;
+  for(auto& sum:c.sums)sum.reset();
+  c.sum_count=c.sum_bytes=0;c.sum_kind=-1;c.sum_factor=0;c.sum_consumed=false;
+}
+extern "C" int kpm_optical_cuda_begin(int count,int mask,double workspace_mb) {
+  try {
+    kpm_optical_cuda_end();
+    if(count<=0 || !(mask&7))return 0;
+    auto& c=get_context();
+    std::size_t available=0,total=0;cuda_check(cudaMemGetInfo(&available,&total));
+    const int tables=bool(mask&1)+bool(mask&2)+bool(mask&4);
+    const double bytes=double(count)*sizeof(double)*tables;
+    // Leave at least half the workspace for fused histories and contraction.
+    if(bytes>0.5*workspace_mb*1048576.0 || bytes>0.25*available)return 0;
+    for(int kind=0;kind<3;++kind)if(mask&(1<<kind)) {
+      c.sums[kind].reset(new Device<double>(std::size_t(count),true));
+      if(!c.sums[kind]->p){kpm_optical_cuda_end();return 0;}
+      cuda_check(cudaMemsetAsync(c.sums[kind]->p,0,std::size_t(count)*sizeof(double),c.stream));
+    }
+    cuda_check(cudaStreamSynchronize(c.stream));
+    c.sum_count=std::size_t(count);c.sum_bytes=std::size_t(bytes);
+    return 1;
+  }catch(...){kpm_optical_cuda_end();return 0;}
+}
+extern "C" void kpm_optical_cuda_select(int kind,double factor) {
+  if(!shared_context)return;
+  auto& c=*shared_context;c.sum_kind=kind;c.sum_factor=factor;c.sum_consumed=false;
+}
+extern "C" int kpm_optical_cuda_consumed() {
+  return shared_context && shared_context->sum_consumed;
+}
+extern "C" int kpm_optical_cuda_download(int kind,double* values) {
+  try {
+    if(!shared_context || kind<0 || kind>=3 || !values)return 1;
+    auto& c=*shared_context;
+    if(!c.sums[kind])return 1;
+    kpm::PhaseTimer whole(kpm::GpuWall),work_time(kpm::GpuWork);(void)whole;(void)work_time;
+    Device<int> invalid(1);int flag=0;
+    kpm::CudaTimeline timing(c.stream,c.events);
+    timing.begin(kpm::GpuKernels);
+    cuda_check(cudaMemsetAsync(invalid.p,0,sizeof(int),c.stream));
+    check_optical(c.sum_count,c.sums[kind]->p,invalid.p,c.stream);
+    timing.end();timing.begin(kpm::GpuDownload);
+    cuda_check(cudaMemcpyAsync(values,c.sums[kind]->p,c.sum_count*sizeof(double),cudaMemcpyDeviceToHost,c.stream));
+    cuda_check(cudaMemcpyAsync(&flag,invalid.p,sizeof(int),cudaMemcpyDeviceToHost,c.stream));
+    timing.end();timing.collect();
+    if(flag)return 1;
+    kpm_profile_count(kpm::OpticalDeviceTables,1);
+    return 0;
+  }catch(...){return 1;}
+}
 extern "C" double kpm_optical_cuda_memory_mb() {
   std::size_t free=0,total=0;
   if(cudaMemGetInfo(&free,&total)!=cudaSuccess){cudaGetLastError();return 0;}

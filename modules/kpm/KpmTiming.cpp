@@ -20,6 +20,11 @@ extern "C" int kpm_cuda_set_worker_device(int);
 extern "C" int kpm_cuda_device_identity(char*,int);
 extern "C" void kpm_optical_cuda_release_workspace();
 extern "C" double kpm_optical_cuda_memory_mb();
+extern "C" int kpm_optical_cuda_begin(int,int,double);
+extern "C" void kpm_optical_cuda_select(int,double);
+extern "C" int kpm_optical_cuda_consumed();
+extern "C" int kpm_optical_cuda_download(int,double*);
+extern "C" void kpm_optical_cuda_end();
 #endif
 namespace {
 // Provider assembly and compute-only GPU workers can overlap.
@@ -28,6 +33,13 @@ std::array<double,kpm::PhaseCount> times{};
 std::array<long long,kpm::CounterCount> counts{};
 bool active=false;
 std::string multi_gpu_reason;
+int linked_blas_threads() {
+#if defined(__GNUC__) && defined(__linux__)
+  if(openblas_get_num_threads)return openblas_get_num_threads();
+  if(mkl_get_max_threads)return mkl_get_max_threads();
+#endif
+  return 0;
+}
 }
 extern "C" int kpm_reconstruct_jackson(int,const double*,double,double,int,const double*,double*,double*,int);
 // Preserve the existing public numeric-core entry point.
@@ -38,11 +50,8 @@ extern "C" int kpm_reconstruct_dos(int orders,const double* moments,double cente
 // Do not put an OpenMP team around an already multithreaded BLAS.
 // Unknown vendors retain their own thread policy.
 extern "C" int kpm_blas_outer_threads() {
-#if defined(_OPENMP) && defined(__GNUC__) && defined(__linux__)
-  int blas_threads=0;
-  if(openblas_get_num_threads)blas_threads=openblas_get_num_threads();
-  else if(mkl_get_max_threads)blas_threads=mkl_get_max_threads();
-  if(blas_threads==1)return std::max(1,omp_get_max_threads());
+#ifdef _OPENMP
+  if(linked_blas_threads()==1)return std::max(1,omp_get_max_threads());
 #endif
   return 1;
 }
@@ -51,6 +60,39 @@ extern "C" double kpm_optical_gpu_memory_mb() {
   return kpm_optical_cuda_memory_mb();
 #else
   return 0;
+#endif
+}
+extern "C" int kpm_optical_gpu_begin(int count,int mask,double workspace_mb) {
+#ifdef KPM_WITH_CUDA
+  return kpm_optical_cuda_begin(count,mask,workspace_mb);
+#else
+  (void)count;(void)mask;(void)workspace_mb;return 0;
+#endif
+}
+extern "C" void kpm_optical_gpu_select(int kind,double factor) {
+#ifdef KPM_WITH_CUDA
+  kpm_optical_cuda_select(kind,factor);
+#else
+  (void)kind;(void)factor;
+#endif
+}
+extern "C" int kpm_optical_gpu_consumed() {
+#ifdef KPM_WITH_CUDA
+  return kpm_optical_cuda_consumed();
+#else
+  return 0;
+#endif
+}
+extern "C" int kpm_optical_gpu_download(int kind,double* values) {
+#ifdef KPM_WITH_CUDA
+  return kpm_optical_cuda_download(kind,values);
+#else
+  (void)kind;(void)values;return 1;
+#endif
+}
+extern "C" void kpm_optical_gpu_end() {
+#ifdef KPM_WITH_CUDA
+  kpm_optical_cuda_end();
 #endif
 }
 extern "C" double kpm_wall_seconds() {
@@ -168,9 +210,25 @@ std::vector<std::string> kpm::timing_report() {
     line("KPM optics times (s): ",{{"optical moments",times[OpticalWall]},{"optical CPU",times[OpticalCpu]},
         {"carrier Lanczos",times[CarrierWall]},{"carrier CPU",times[CarrierCpu]},
         {"reconstruction",times[Reconstruction]}});
+  if(times[OpticalCpuVectors] || times[OpticalCpuContract]) {
+    line("KPM two-energy CPU work (s, included in optical CPU): ",
+        {{"probe vectors",times[OpticalCpuVectors]},{"GEMM/validation",times[OpticalCpuContract]}});
+  }
+  if(times[OpticalCpu] || times[OpticalCpuContract]) {
+    const int threads=linked_blas_threads();
+    std::ostringstream s;s<<"KPM CPU BLAS: threads="<<(threads>0?std::to_string(threads):"unknown")
+        <<"; outer GEMM worker limit="<<kpm_blas_outer_threads();
+    result.push_back(s.str());
+  }
+  if(counts[OpticalDeviceRecords]) {
+    std::ostringstream s;s<<"KPM CUDA optical device accumulation: records="<<counts[OpticalDeviceRecords]
+        <<", downloaded total tables="<<counts[OpticalDeviceTables];result.push_back(s.str());
+  }
   if(times[FastChebTransform])
-    line("KPM FastCheb FFT/correlation (included in optical/CUDA times): ",
+    line("KPM FastCheb projection/FFT/correlation (included in optical/CUDA times): ",
         {{"seconds",times[FastChebTransform]},{"orbital/probe rows",double(counts[FastChebRows])}});
+  if(times[FastChebProjection])
+    line("KPM FastCheb CPU bin projection (s, included above): ",{{"BLAS",times[FastChebProjection]}});
   if(times[GpuWall] || times[GpuInit]) {
     line("KPM CUDA wall times (s): ",{{"init/check",times[GpuInit]},{"expansions",times[GpuWall]},
       {"GPU bounds (included in host bounds)",times[GpuBounds]},{"workspace release",times[GpuRelease]}});
@@ -211,7 +269,7 @@ std::vector<std::string> kpm::timing_report() {
             <<", application kernel launches="<<counts[OpticalCustomLaunches]
             <<", DGEMM calls="<<counts[OpticalGemmCalls]
             <<", occupation filter device reuses="<<counts[OpticalFilterReuses]
-            <<" (application launches exclude validation kernels, FFT kernels and cuBLAS; scalar path counters exclude optics)";
+            <<" (application launches exclude validation/accumulation kernels, FFT kernels and cuBLAS; scalar path counters exclude optics)";
         result.push_back(c.str());
       }
     }

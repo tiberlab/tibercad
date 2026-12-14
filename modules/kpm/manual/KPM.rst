@@ -829,6 +829,16 @@ between the methods. Neither method diagonalizes H.
 An oversampled angular FFT evaluates the sine antiderivative of the retained
 Jackson series. A 24-point local interpolation at energy-bin boundaries gives
 bin integrals; the angular FFT has at least 16 samples per retained order.
+CPU FFT plans cache bit reversal and stage twiddles across rows and records,
+with vectorizable butterflies and no trigonometric calls in the hot loop.
+For orders at least 64 and at most 4096 total initial/final bins, CPU runs
+instead use BLAS vector-to-bin projection when the precomputed bases and
+projected vectors fit within 40 percent of the transform budget. These bases
+are the analytic integrals of the same Jackson polynomials over each bin,
+including partial last bins. This removes the oversampled angular FFTs,
+retains the bin-average quadrature, and forms no two-energy moment table.
+The log reports ``projection = BLAS bin integrals`` or ``planned FFT``.
+This is a numerical implementation choice, not Hamiltonian diagonalization.
 The implementation represents each energy-space vector by its constant bin
 average. Zero-padded energy FFTs then evaluate its cross-correlation with the
 other vector. Exact interval overlaps handle off-grid photon energies and
@@ -840,7 +850,9 @@ not expected to agree to roundoff. At fixed moments and probes, refine
 ``num_energy_bins`` in both methods until the spectra agree to the desired
 accuracy. Next check moment and probe convergence separately. With an energy
 grid proportional to M, vector transforms and correlation take
-O(D R M log M) work, besides population filtering and sparse recurrences.
+O(D R M log M) work for the FFT path, besides population filtering and sparse
+recurrences. The optional BLAS path costs O(D R M N_E) and is intended for
+moderate energy grids; its energy correlation still uses zero-padded FFTs.
 There is no M-by-M moment table or two-dimensional energy map in FastCheb.
 
 CPU FFTs run across orbital/probe rows with OpenMP. GPU runs use cuFFT, which
@@ -850,7 +862,8 @@ and bounded GPU upload/FFT batches. GPU plans, factors and work buffers are
 reused across compatible records. ``workspace_mb`` bounds FFT worker/tile
 storage; CSR data, mapped histories and output vectors remain separate.
 The final inverse correlation FFT and interval-overlap evaluation are on CPU.
-Timings report the combined FFT/correlation work, included in optical time
+Timings report the combined projection/FFT/correlation work, including the
+separate CPU BLAS projection subtime when applicable, included in optical time
 and, for GPU runs, CUDA time; do not add these times together.
 
 The finite-frequency extension requires independent numerical and
@@ -950,17 +963,36 @@ or rescan the entire M-by-M host table after each CUDA record. This matters
 when many k/channel records would otherwise incur repeated host memory
 passes. Unweighted legacy moments retain their symmetrization convention.
 
+For small-H (dimension at most 64) two-energy runs without per-record cache
+reading/writing, sufficient VRAM enables accumulation of weighted moments
+over k and polarization on device. Only the final tables are downloaded,
+one per required physical weight. The positive trace mass replaces mu_00
+before accumulation, as on the per-record path. The aggregate tables use at
+most half of the configured workspace and one quarter of currently free
+VRAM; this allocation is subtracted from the remaining recurrence budget.
+Insufficient memory or an unavailable fused path retains per-record host
+accumulation. Final downloads combine any host fallback records with device
+totals. The log reports device-accumulated records and downloaded total
+tables. Saving/loading cache records retains the ordinary per-record path.
+
 The automatic Fermi calculation also batches the band-projected Lanczos
 probes on device. On CPU, whole probe histories are processed in parallel
 in batches sized to fit memory, including a partial final probe batch.
 Exceeding the memory needed for all probes no longer forces a switch to
 per-order threaded filtering when a smaller whole-probe batch still fits.
 Clenshaw filters and whole-history Chebyshev recurrences reuse one OpenMP
-team over their polynomial orders; inner row teams are disabled inside a probe team. Normalization/validation
+team over their polynomial orders; inner row teams are disabled inside a
+probe team. Normalization/validation
 and large moment accumulation use parallel passes without large temporary
 logical arrays. For a known single-thread OpenBLAS/MKL configuration,
 independent GEMM column tiles can use an outer OpenMP team; already threaded
-or unknown BLAS libraries retain their own thread policy.
+or unknown BLAS libraries retain their own thread policy and receive one
+full batched contraction instead of repeated narrow calls when block sizing
+is automatic. Explicit CPU block sizes retain their contraction tile limit.
+Weighted CPU
+batched moments are normalized in DGEMM, avoiding a separate division pass.
+Additional timing separates probe vectors from GEMM/validation; BLAS thread
+counts are reported when the linked library exposes a known query API.
 These CPU batches allocate their own storage and do not request an extra
 caller-owned history. Fixed-shape CUDA batch buffers are reused across k
 points and populations, then released when the timing run finishes. Compatible

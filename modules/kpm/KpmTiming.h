@@ -11,7 +11,7 @@ enum Phase {
   Assembly, Prepare, Bounds, CpuExpansion, GpuWall, GpuSetup, GpuSeeds,
   GpuUpload, GpuKernels, GpuDownload, GpuRelease,
   OpticalWall, OpticalCpu, CarrierWall, CarrierCpu, Reconstruction, CacheIo,
-  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, FastChebTransform, PhaseCount
+  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, FastChebTransform, OpticalCpuVectors, OpticalCpuContract, FastChebProjection, PhaseCount
 };
 enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension,
   MaxDimension, MinProbes, MaxProbes, MinOrders, MaxOrders, MinNnz, MaxNnz,
@@ -19,7 +19,7 @@ enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension
   CsrCalls, BsrCalls, BsrFallbacks, BsrStoredEntries, BsrLogicalEntries, BsrTiledBatches, CsrCooperativeBatches, CsrSortedBatches, CpuBoundsCalls, GpuBoundsCalls, GpuBoundsFallbacks,
   PipelineJobs, MultiGpuCalls, MultiGpuFallbacks, OpticalCachedOrders, OpticalHistoryCalls, CommonDosReconstructions, MaxGpuDevices, OpticalOverlapTiles, CarrierHistoryCalls, CarrierCachedSteps, OpticalHReuses, MpiCalls, MpiWorkers, MpiBoundRetries,
   OpticalProbeBatches, OpticalGemmCalls, CarrierProbeBatches,
-  OpticalFilterSteps, OpticalRecurrenceSteps, OpticalCustomLaunches, OpticalFilterReuses, FastChebRows, OpticalTiledBatches, CounterCount };
+  OpticalFilterSteps, OpticalRecurrenceSteps, OpticalCustomLaunches, OpticalFilterReuses, FastChebRows, OpticalTiledBatches, OpticalDeviceRecords, OpticalDeviceTables, CounterCount };
 }
 extern "C" {
 double kpm_wall_seconds();
@@ -31,6 +31,11 @@ void kpm_profile_multi_fallback(const char* reason);
 void kpm_profile_scalar(int dimension, int nonzeros, int probes, int orders);
 void kpm_profile_reset();
 void kpm_profile_finish();
+int kpm_optical_gpu_begin(int count,int mask,double workspace_mb);
+void kpm_optical_gpu_select(int kind,double factor);
+int kpm_optical_gpu_consumed();
+int kpm_optical_gpu_download(int kind,double* values);
+void kpm_optical_gpu_end();
 }
 namespace kpm {
 class PhaseTimer {

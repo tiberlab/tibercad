@@ -207,13 +207,14 @@ end function
 
 ! Two-energy current matrix-element density, Weisse et al., RMP 78, Eq.155.
 function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
-    tile, gpu, hole_orders, hole, electron_orders, electron, history_ptr, moments, error, error_size, workspace_mb, operator_tag) &
+    tile, gpu, hole_orders, hole, electron_orders, electron, history_ptr, moments, error, error_size, &
+    workspace_mb, operator_tag, auto_block) &
     result(status) bind(C)
   use, intrinsic :: iso_c_binding
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
   integer(c_int) :: status
-  integer(c_int), value :: n, orders, probes, tile, gpu, hole_orders, electron_orders, error_size
+  integer(c_int), value :: n, orders, probes, tile, gpu, hole_orders, electron_orders, error_size, auto_block
   real(c_double), value :: workspace_mb
   integer(c_int64_t), value :: seed, operator_tag
   integer(c_int), intent(in) :: hr(*), hc(*), pr(*), pc(*)
@@ -229,7 +230,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
   complex(c_double_complex), parameter :: one=(1.0_c_double,0.0_c_double), zero=(0.0_c_double,0.0_c_double)
   complex(c_double_complex), parameter :: phases(0:3)=[one,(0.0_c_double,1.0_c_double), &
       (-1.0_c_double,0.0_c_double),(0.0_c_double,-1.0_c_double)]
-  integer :: allocation_status, probe, m, j, first, width, row
+  integer :: allocation_status, probe, m, j, first, width, row, batch_status
   integer(c_int64_t) :: state
   real(c_double) :: value, emission_mass, accumulation
 #include "KpmTiming.fh"
@@ -272,7 +273,16 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
     state=seed
     if(state==0)state=1
     allocation_status=1
+    batch_status=0
     if(hole_orders>0 .and. n<=huge(n)/2)call batch_moments()
+    if(allocation_status==0)then
+      ! Batched DGEMM already normalized and validated every output column.
+      moments(1,1)=emission_mass/probes
+      status=batch_status
+      if(.not.ieee_is_finite(moments(1,1)))status=3
+      call kpm_profile_add(kpm_t_opticalcpu,kpm_wall_seconds()-kpm_mark)
+      return
+    end if
     if(allocation_status/=0)then
       emission_mass=0.0_c_double
       state=seed
@@ -385,8 +395,8 @@ contains
     complex(c_double_complex), allocatable :: starts(:,:)
     real(c_double), allocatable :: masses(:)
     integer, allocatable :: statuses(:)
-    integer :: r,i,batch,first_probe,width,first_order,columns,outer_threads
-    real(c_double) :: beta_factor,capacity
+    integer :: r,i,j,batch,first_probe,width,first_order,columns,outer_threads,contract_tile,invalid
+    real(c_double) :: beta_factor,capacity,mark,trace_scale
     interface
       function kpm_blas_outer_threads() result(threads) bind(C)
         import
@@ -404,7 +414,13 @@ contains
     call c_f_pointer(c_loc(left(1,1,1)),left_ri,[2*n*batch,orders])
     call c_f_pointer(c_loc(right(1,1,1)),right_ri,[2*n*batch,orders])
     outer_threads=kpm_blas_outer_threads()
+    contract_tile=tile
+    ! Give a threaded/unknown BLAS one full contraction instead of repeatedly
+    ! starting its team for narrow column slabs.
+    if(outer_threads==1 .and. auto_block/=0)contract_tile=orders
+    trace_scale=1.0_c_double/probes
     emission_mass=0
+    invalid=0
     do first_probe=1,probes,batch
       width=min(batch,probes-first_probe+1)
       do r=1,width
@@ -415,27 +431,49 @@ contains
           starts(i,r)=phases(ibits(state,62,2))
         end do
       end do
+      mark=kpm_wall_seconds()
 !$omp parallel do schedule(static) if(width>1)
       do r=1,width
         call kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r,hole_orders,hole, &
             electron_orders,electron,starts(:,r),left,right,masses(r),statuses(r))
       end do
 !$omp end parallel do
+      call kpm_profile_add(kpm_t_opticalvectors,kpm_wall_seconds()-mark)
       if(any(statuses(1:width)/=0))then
         allocation_status=1
         return
       end if
       emission_mass=emission_mass+sum(masses(1:width))
       beta_factor=merge(0.0_c_double,1.0_c_double,first_probe==1)
-      ! When BLAS already uses a thread team this loop stays serial.
-!$omp parallel do private(columns) schedule(static) num_threads(outer_threads) if(outer_threads>1)
-      do first_order=1,orders,tile
-        columns=min(tile,orders-first_order+1)
-        call dgemm('T','N',orders,columns,2*n*width,1.0_c_double,left_ri,2*n*batch, &
+      mark=kpm_wall_seconds()
+      ! Known single-thread BLAS: independent output columns on outer workers.
+!$omp parallel do private(columns,i,j) reduction(max:invalid) schedule(static) &
+!$omp& num_threads(outer_threads) if(outer_threads>1)
+      do first_order=1,orders,contract_tile
+        columns=min(contract_tile,orders-first_order+1)
+        call dgemm('T','N',orders,columns,2*n*width,trace_scale,left_ri,2*n*batch, &
             right_ri(1,first_order),2*n*batch,beta_factor,moments(1,first_order),orders)
+        if(outer_threads>1 .and. first_probe+width-1==probes)then
+          do j=first_order,first_order+columns-1
+            do i=1,orders
+              if(.not.ieee_is_finite(moments(i,j)))invalid=3
+            end do
+          end do
+        end if
       end do
 !$omp end parallel do
+      if(outer_threads==1 .and. first_probe+width-1==probes)then
+!$omp parallel do collapse(2) schedule(static) reduction(max:invalid)
+        do j=1,orders
+          do i=1,orders
+            if(.not.ieee_is_finite(moments(i,j)))invalid=3
+          end do
+        end do
+!$omp end parallel do
+      end if
+      call kpm_profile_add(kpm_t_opticalcontract,kpm_wall_seconds()-mark)
     end do
+    batch_status=invalid
     nullify(left_ri,right_ri)
   end subroutine
   subroutine multiply(rows, columns, values, x, y)
@@ -510,6 +548,33 @@ subroutine kpm_optical_add(count,factor,moments,total) bind(C)
     end do
 !$omp end parallel do simd
   end if
+end subroutine
+
+! Vector-first FastCheb CPU projection onto exact Jackson bin integrals.
+! Interleaved real/imaginary rows let existing real BLAS process complex vectors.
+subroutine kpm_fastcheb_project(rows,orders,bins,coefficients,basis,result) bind(C)
+  use, intrinsic :: iso_c_binding
+  implicit none
+  integer(c_int),value :: rows,orders,bins
+  real(c_double),intent(in) :: coefficients(2*rows,orders),basis(orders,bins)
+  real(c_double),intent(out) :: result(2*rows,bins)
+  integer :: workers,tile,first,count
+  interface
+    function kpm_blas_outer_threads() result(threads) bind(C)
+      import
+      integer(c_int) :: threads
+    end function
+  end interface
+  workers=min(kpm_blas_outer_threads(),max(1,(bins+31)/32))
+  tile=bins
+  if(workers>1)tile=32*((1+(bins-1)/workers+31)/32)
+!$omp parallel do private(count) schedule(static) num_threads(workers) if(workers>1)
+  do first=1,bins,tile
+    count=min(tile,bins-first+1)
+    call dgemm('N','N',2*rows,count,orders,1.0_c_double,coefficients,2*rows,basis(1,first),orders, &
+        0.0_c_double,result(1,first),2*rows)
+  end do
+!$omp end parallel do
 end subroutine
 
 ! Integrated Jackson basis functions (provided by C++) avoid endpoint

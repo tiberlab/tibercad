@@ -3,6 +3,7 @@
 #define TC_KPM_FAST_CHEB_H
 #include "KpmOccupation.h"
 #include "KpmFastChebData.h"
+#include "KpmTiming.h"
 #include <array>
 #include <cstddef>
 #include <iterator>
@@ -10,6 +11,8 @@
 #include <omp.h>
 #endif
 
+extern "C" void kpm_fastcheb_project(int rows,int orders,int bins,
+    const void* coefficients,const double* basis,void* result);
 namespace kpm {
 // Finite-frequency extension of the vector-first contraction in
 // Gimenez de Castro et al., PRL 132, 076302 (2024). The paper treats DC.
@@ -31,6 +34,47 @@ class FastCheb {
     std::vector<double> tail_basis;
     int bins() const {return full+(tail>0);}
   };
+  // Reusable radix-2 plans: no trigonometry, allocation or twiddle
+  // recurrence in the hot FFT loop. Both signs share the same root table.
+  struct FftPlan {
+    std::size_t n=1;
+    std::vector<std::size_t> reverse;
+    std::vector<Z> roots;
+    void reset(std::size_t size) {
+      n=size;reverse.resize(n);roots.resize(n-1);
+      for(std::size_t i=1;i<n;++i)
+        reverse[i]=(reverse[i>>1]>>1)|((i&1)?n>>1:0);
+      for(std::size_t length=2;length<=n;length*=2) {
+        const auto half=length/2;
+        for(std::size_t j=0;j<half;++j)
+          roots[half-1+j]=std::polar(1.0,2*pi*double(j)/double(length));
+      }
+    }
+    void apply(std::vector<Z>& data,bool inverse) const {
+      for(std::size_t i=1;i<n;++i)if(i<reverse[i])std::swap(data[i],data[reverse[i]]);
+      for(std::size_t length=2;length<=n;length*=2) {
+        const auto half=length/2;
+        const Z* twiddle=roots.data()+half-1;
+        const double sign=inverse?1.0:-1.0;
+        for(std::size_t first=0;first<n;first+=length) {
+          Z* lo=data.data()+first;Z* hi=lo+half;
+#pragma omp simd
+          for(std::size_t j=0;j<half;++j) {
+            const double ar=lo[j].real(),ai=lo[j].imag();
+            const double br=hi[j].real(),bi=hi[j].imag();
+            const double wr=twiddle[j].real(),wi=sign*twiddle[j].imag();
+            const double re=wr*br-wi*bi,im=wr*bi+wi*br;
+            lo[j]=Z(ar+re,ai+im);hi[j]=Z(ar-re,ai-im);
+          }
+        }
+      }
+      if(inverse) {
+        const double scale=1.0/double(n);
+#pragma omp simd
+        for(std::size_t i=0;i<n;++i)data[i]*=scale;
+      }
+    }
+  };
   struct Worker {
     std::vector<Z> oscillatory,left,right,product,left_coeff,right_coeff;
     std::vector<double> initial_tail,final_tail;
@@ -38,15 +82,17 @@ class FastCheb {
     bool invalid=false;
   };
   int orders_,threads_=1;
-  bool gpu_=false;
+  bool gpu_=false,direct_bins_=false;
   FastChebData gpu_data_;
   double center_,half_,step_,photon_start_,photon_step_,workspace_bytes_;
   int photon_count_;
   std::size_t transform_=1,correlation_=1;
   Grid initial_,final_;
   std::vector<double> jackson_;
+  FftPlan angular_plan_,correlation_plan_;
   std::vector<Worker> workers_;
-  std::vector<Z> total_;
+  std::vector<Z> total_,projected_left_,projected_right_;
+  std::vector<double> initial_basis_,final_basis_;
   static std::size_t power_of_two(std::size_t n) {
     std::size_t p=1;
     while(p<n) {
@@ -93,6 +139,18 @@ class FastCheb {
       g.edges.push_back(node(j==g.bins()?g.end:g.origin+j*step_));
     return g;
   }
+  std::vector<double> bin_basis(const Grid& g) const {
+    std::vector<double> result(std::size_t(orders_)*g.bins());
+    for(int j=0;j<g.bins();++j) {
+      const double lo=g.edges[j].theta,hi=g.edges[j+1].theta;
+      const double width=j==g.full && g.tail>0?g.tail:step_;
+      auto* column=result.data()+std::size_t(j)*orders_;
+      column[0]=(lo-hi)/(pi*width);
+      for(int m=1;m<orders_;++m)
+        column[m]=4*jackson_[m]*std::cos(m*(lo+hi)*0.5)*std::sin(m*(lo-hi)*0.5)/(pi*m*width);
+    }
+    return result;
+  }
   Z value(const Node& n,const std::vector<Z>& oscillatory,Z constant) const {
     Z y=constant*n.theta;
     for(int j=0;j<stencil;++j)y+=n.weights[j]*oscillatory[(n.first+j)&(transform_-1)];
@@ -105,7 +163,7 @@ class FastCheb {
       w.oscillatory[m]=amplitude;
       w.oscillatory[transform_-m]=-amplitude;
     }
-    occupation_detail::fft(w.oscillatory,true);
+    angular_plan_.apply(w.oscillatory,true);
     std::fill(result.begin(),result.end(),Z{});
     Z previous=value(g.edges.front(),w.oscillatory,Z{});
     for(int j=0;j<g.bins();++j) {
@@ -133,11 +191,20 @@ public:
     correlation_=power_of_two(std::size_t(initial_.bins())+final_.bins());
     // Each worker owns FFTs and a small transpose tile. Histories have their
     // own caller-owned (possibly mapped) storage. Limit FFT workers by budget.
-    const double fixed=sizeof(Z)*double(correlation_)+
-        sizeof(Node)*double(initial_.edges.size()+final_.edges.size())+2.0*sizeof(double)*orders_;
-    const double per_worker=sizeof(Z)*(double(transform_)+3*double(correlation_)+
-        2.0*rows_per_block*orders_)+sizeof(double)*(double(initial_.full)+final_.full);
     const double budget=o.workspace_mb*1048576.0;
+    const double bins_sum=double(initial_.bins())+final_.bins();
+    const double projection_bytes=bins_sum*(sizeof(double)*double(orders_)+sizeof(Z)*double(max_rows));
+    // For moderate energy grids, a single BLAS projection is cheaper on CPU
+    // than two highly oversampled angular FFTs per orbital/probe row.
+    direct_bins_=!gpu_ && orders_>=64 && bins_sum<=4096 && projection_bytes<=0.4*budget;
+    const double angular_size=!gpu_ && !direct_bins_?double(transform_):0;
+    const double fixed=sizeof(Z)*double(correlation_)+
+        sizeof(Node)*double(initial_.edges.size()+final_.edges.size())+2.0*sizeof(double)*orders_+
+        double(sizeof(Z)+sizeof(std::size_t))*(gpu_?0.0:double(correlation_)+angular_size)+
+        (direct_bins_?projection_bytes:0.0);
+    const double per_worker=sizeof(Z)*(angular_size+3*double(correlation_)+
+        (direct_bins_?0.0:2.0*rows_per_block*orders_))+
+        sizeof(double)*(double(initial_.full)+final_.full);
     gpu_data_.workspace_mb=o.workspace_mb;
     if(fixed+per_worker>budget)
       throw std::runtime_error("optics.workspace_mb cannot hold one FastCheb FFT worker; increase it.");
@@ -158,20 +225,31 @@ public:
       for(int m=1;m<orders_;++m)
         g->tail_basis[m]=4*jackson_[m]*std::cos(m*(lo+hi)*0.5)*std::sin(m*(lo-hi)*0.5)/(pi*m*g->tail);
     }
+    if(!gpu_)correlation_plan_.reset(correlation_);
+    if(!gpu_ && !direct_bins_)angular_plan_.reset(transform_);
+    if(direct_bins_) {
+      initial_basis_=bin_basis(initial_);final_basis_=bin_basis(final_);
+      projected_left_.resize(std::size_t(max_rows)*initial_.bins());
+      projected_right_.resize(std::size_t(max_rows)*final_.bins());
+    }
     total_.resize(correlation_);
     workers_.resize(threads_);
     for(auto& w:workers_) {
       w.product.resize(correlation_);
       if(!gpu_) {
-        w.oscillatory.resize(transform_);w.left.resize(correlation_);w.right.resize(correlation_);
-        w.left_coeff.resize(std::size_t(rows_per_block)*orders_);
-        w.right_coeff.resize(std::size_t(rows_per_block)*orders_);
+        w.left.resize(correlation_);w.right.resize(correlation_);
+        if(!direct_bins_) {
+          w.oscillatory.resize(transform_);
+          w.left_coeff.resize(std::size_t(rows_per_block)*orders_);
+          w.right_coeff.resize(std::size_t(rows_per_block)*orders_);
+        }
       }
       w.initial_tail.resize(final_.full);w.final_tail.resize(initial_.full);
     }
   }
   double step() const {return step_;}
   int workers() const {return gpu_?0:threads_;}
+  const char* projection() const {return gpu_?"cuFFT":(direct_bins_?"BLAS bin integrals":"planned FFT");}
   FastChebData* gpu_data(bool reset,bool download) {
     if(!gpu_)return nullptr;
     auto& d=gpu_data_;auto& w=workers_.front();
@@ -197,6 +275,11 @@ public:
     }
   }
   void add(int rows,const Z* left,const Z* right) {
+    if(direct_bins_) {
+      PhaseTimer projection(FastChebProjection);(void)projection;
+      kpm_fastcheb_project(rows,orders_,initial_.bins(),left,initial_basis_.data(),projected_left_.data());
+      kpm_fastcheb_project(rows,orders_,final_.bins(),right,final_basis_.data(),projected_right_.data());
+    }
     const int blocks=1+(rows-1)/rows_per_block;
 #pragma omp parallel for schedule(static) num_threads(threads_)
     for(int block=0;block<blocks;++block) {
@@ -210,14 +293,23 @@ public:
       // read in useful cache lines rather than one strided scalar at a time.
       for(int m=0;m<orders_;++m)for(int r=0;r<count;++r) {
         const Z a=left[std::size_t(m)*rows+first+r],b=right[std::size_t(m)*rows+first+r];
-        w.left_coeff[std::size_t(r)*orders_+m]=a;
-        w.right_coeff[std::size_t(r)*orders_+m]=b;
+        if(!direct_bins_) {
+          w.left_coeff[std::size_t(r)*orders_+m]=a;
+          w.right_coeff[std::size_t(r)*orders_+m]=b;
+        }
         if(!std::isfinite(a.real()) || !std::isfinite(a.imag()) ||
            !std::isfinite(b.real()) || !std::isfinite(b.imag()))w.invalid=true;
       }
       for(int r=0;r<count;++r) {
-        bins(w.left_coeff.data()+std::size_t(r)*orders_,initial_,w,w.left);
-        bins(w.right_coeff.data()+std::size_t(r)*orders_,final_,w,w.right);
+        if(direct_bins_) {
+          std::fill(w.left.begin(),w.left.end(),Z{});
+          std::fill(w.right.begin(),w.right.end(),Z{});
+          for(int j=0;j<initial_.bins();++j)w.left[j]=projected_left_[std::size_t(j)*rows+first+r];
+          for(int j=0;j<final_.bins();++j)w.right[j]=projected_right_[std::size_t(j)*rows+first+r];
+        }else {
+          bins(w.left_coeff.data()+std::size_t(r)*orders_,initial_,w,w.left);
+          bins(w.right_coeff.data()+std::size_t(r)*orders_,final_,w,w.right);
+        }
         if(initial_.tail>0) {
           const Z x=std::conj(w.left[initial_.full]);
           for(int j=0;j<final_.full;++j)w.initial_tail[j]+=std::real(x*w.right[j]);
@@ -230,7 +322,7 @@ public:
         // Partial last bins are integrated separately. Include them in no FFT.
         if(initial_.tail>0)w.left[initial_.full]=0;
         if(final_.tail>0)w.right[final_.full]=0;
-        occupation_detail::fft(w.left,false);occupation_detail::fft(w.right,false);
+        correlation_plan_.apply(w.left,false);correlation_plan_.apply(w.right,false);
         for(std::size_t j=0;j<correlation_;++j)w.product[j]+=std::conj(w.left[j])*w.right[j];
       }
     }
@@ -246,7 +338,7 @@ public:
       for(int i=0;i<initial_.full;++i)final_tail[i]+=w.final_tail[i];
       corner+=w.corner;
     }
-    occupation_detail::fft(total_,true);
+    if(gpu_)occupation_detail::fft(total_,true);else correlation_plan_.apply(total_,true);
     // Exact overlap of any two constant bins. The ramp form permits all
     // partial-bin contributions on the requested photon grid in O(N_E+N_w).
     std::vector<long double> slope(photon_count_+1),intercept(photon_count_+1);

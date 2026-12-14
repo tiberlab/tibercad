@@ -17,6 +17,8 @@ integer(c_int), parameter :: kpm_t_carriercpu = 14
 integer(c_int), parameter :: kpm_t_reconstruction = 15
 integer(c_int), parameter :: kpm_t_cacheio = 16
 integer(c_int), parameter :: kpm_t_gpuinit = 17
+integer(c_int), parameter :: kpm_t_opticalvectors = 27
+integer(c_int), parameter :: kpm_t_opticalcontract = 28
 interface
   function kpm_wall_seconds() result(seconds) bind(C)
     import c_double

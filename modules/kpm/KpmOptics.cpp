@@ -37,7 +37,7 @@ extern "C" {
 double kpm_optical_gpu_memory_mb();
 int kpm_optical_moments(int, const int*, const int*, const libMesh::Complex*,
     const int*, const int*, const libMesh::Complex*, int, int, std::int64_t,
-    int, int, int, const double*, int, const double*, void*, double*, char*, int, double, std::int64_t);
+    int, int, int, const double*, int, const double*, void*, double*, char*, int, double, std::int64_t, int);
 int kpm_optical_vectors(int,const int*,const int*,const libMesh::Complex*,
     const int*,const int*,const libMesh::Complex*,int,int,int,int,const double*,int,const double*,
     const libMesh::Complex*,libMesh::Complex*,libMesh::Complex*,double*,char*,int,double,std::int64_t,void*);
@@ -707,7 +707,7 @@ void Kpm::solve_optics()
               throw std::runtime_error("optics.workspace_mb cannot hold FastCheb recurrence vectors; increase it.");
             fast_batch=std::max(1,int(std::min(double(o.probes),
                 std::floor(history_budget/(16.0*dimension*(2.0*o.moments+8))))));
-            if(fast_batch>std::numeric_limits<int>::max()/dimension)
+            if(fast_batch>std::numeric_limits<int>::max()/2/dimension)
               throw std::runtime_error("FastCheb probe batch dimension exceeds 32 bits.");
             auto fft_options=o;fft_options.workspace_mb*=0.75;
             fast_transform=std::make_unique<kpm::FastCheb>(fft_options,center,half,dimension*fast_batch,_use_gpu);
@@ -716,6 +716,7 @@ void Kpm::solve_optics()
                 <<" eV; FFT workers = "<<fast_transform->workers()<<"; probe batch = "<<fast_batch
                 <<"; host history capacity = "<<32.0*dimension*fast_batch*o.moments/(1024*1024*1024)<<" GiB"
                 <<"; recurrence = "<<(_use_gpu?"CUDA":"CPU")
+                <<", projection = "<<fast_transform->projection()
                 <<", FFT/correlation = "<<(_use_gpu?"CUDA/cuFFT":"CPU")<<"; no two-energy moment table."
                 <<" Bin averages use exact interval overlaps; converge num_energy_bins separately.";
             Messages::info(fast.str());
@@ -839,9 +840,24 @@ void Kpm::solve_optics()
         }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
       });
       Tables sums;
+      struct DeviceSums {
+        bool active=false;
+        ~DeviceSums(){if(active)kpm_optical_gpu_end();}
+      } device_sums;
       on_root([&]{
         for(int kind=0;kind<3;++kind)if(need[kind])
           sums[kind].assign(config.orders,0);
+        // Keep cache records byte-compatible. Device reduction is optional
+        // and only used for fresh, weighted, small-H two-energy runs.
+        const double fused_bytes=16.0*dimension*o.probes*(2.0*o.moments+1)+
+            8.0*(double(config.orders)+o.probes);
+        if(_use_gpu && !fastcheb && dimension<=64 && !writer && sources.empty() &&
+            fused_bytes<=0.5*o.workspace_mb*1048576.0) {
+          int mask=0;for(int kind=0;kind<3;++kind)if(need[kind])mask|=1<<kind;
+          device_sums.active=kpm_optical_gpu_begin(config.orders,mask,o.workspace_mb)!=0;
+          if(device_sums.active)
+            Messages::info("KPM optics: accumulate weighted moments on CUDA; download totals once per weight.");
+        }
       });
       for(std::size_t k=0;k<points.size();++k) {
         OpticalMatrix h;kpm::Fingerprint h_hash;double c=0,a=0;
@@ -867,6 +883,8 @@ void Kpm::solve_optics()
               if(!need[kind])continue;
               const auto key=kind==bare_index?optical_key(points[k].cartesian,channel):
                   population_key(points[k].cartesian,channel,o,kind);
+              const double factor=points[k].weight/(weight_sum*channels);
+              if(device_sums.active)kpm_optical_gpu_select(kind,factor);
               bool found=false;
               for(auto& source:sources) {
                 if(!source.reader)continue;
@@ -911,7 +929,8 @@ void Kpm::solve_optics()
                       p.rows.data(),p.columns.data(),p.values.data(),o.moments,o.probes,seed,tile,_use_gpu,
                       static_cast<int>(filter->initial.size()),filter->initial.data(),
                       static_cast<int>(filter->final.size()),filter->final.data(),
-                      data,moments.data(),error.data(),error.size(),o.workspace_mb,static_cast<std::int64_t>(device_key.value()));
+                      data,moments.data(),error.data(),error.size(),o.workspace_mb,
+                      static_cast<std::int64_t>(device_key.value()),o.block_auto?1:0);
                   });
                   if(status)throw std::runtime_error(error[0]?error.data():
                       (status==2?"Cannot allocate KPM optical recurrence workspace.":"Non-finite or invalid KPM optical moments."));
@@ -929,9 +948,9 @@ void Kpm::solve_optics()
               if(writer && stored.find(key)==stored.end())try {
                 kpm::timed_cache([&] { writer->append(key,record,moments); });stored.insert(key);
               }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
-              const double factor=points[k].weight/(weight_sum*channels);
               auto& target=sums[kind];
-              kpm_optical_add(config.orders,factor,moments.data(),target.data());
+              if(!device_sums.active || !kpm_optical_gpu_consumed())
+                kpm_optical_add(config.orders,factor,moments.data(),target.data());
               kpm::progress(std::string("KPM optics channel ")+(o.isotropic?std::string(1,"xyz"[channel]):"selected")+
                   " ("+weight_name(kind)+")"+(found?": cache hit.":(fastcheb?": photon contraction computed.":": moments computed.")));
             }
@@ -939,6 +958,17 @@ void Kpm::solve_optics()
         }
         on_root([&]{
           if(k+1<points.size())return;
+          if(device_sums.active) {
+            kpm::PhaseTimer optical_time(kpm::OpticalWall);
+            for(int kind=0;kind<3;++kind)if(need[kind]) {
+              moments.resize(config.orders);
+              if(kpm_optical_gpu_download(kind,moments.data()))
+                throw std::runtime_error("Cannot download finite CUDA optical totals.");
+              // A resource fallback may have added some records on the host.
+              kpm_optical_add(config.orders,1,moments.data(),sums[kind].data());
+            }
+            kpm_optical_gpu_end();device_sums.active=false;
+          }
           kpm::PhaseTimer reconstruction(kpm::Reconstruction);
           if(fastcheb) {
             if(reconstruct_net && need[reverse_index])
