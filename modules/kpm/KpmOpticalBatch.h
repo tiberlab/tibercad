@@ -21,7 +21,9 @@ using OpticalCpuConsumer=void(*)(int,double,const void*,const void*,void*);
 }
 extern "C" {
 // Status 6 requests the history-backed path before any record is accumulated.
+// Capacity modes: 0 moment tables, 1 angular projection, 2 analytic bin projection.
 int kpm_optical_cpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int weights);
+// A nonzero fast flag returns validated vector histories through callbacks.
 int kpm_optical_cpu_batch(int n,int orders,int probes,int capacity,int count,
     const kpm::OpticalBatchRecord*,double workspace_mb,int fast,double* const* totals,
     kpm::OpticalCpuPrepare,void*,kpm::OpticalCpuConsumer,void*,char* error,int error_size);

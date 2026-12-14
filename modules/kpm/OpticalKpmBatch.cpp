@@ -16,12 +16,13 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-extern "C" int kpm_optical_cpu_probe(int,const int*,const int*,const void*,
+extern "C" int kpm_optical_cpu_probe_work(int,const int*,const int*,const void*,
     const int*,const int*,const void*,int,int,int,int,const double*,int,const double*,
-    const void*,void*,void*,double*);
+    const void*,void*,void*,double*,void*);
 extern "C" int kpm_optical_cpu_block(int,const int*,const int*,const void*,
     const int*,const int*,const void*,int,int,int,int,const double*,int,const double*,
     const void*,void*,void*,double*);
+extern "C" int kpm_optical_cpu_validate_vectors(std::size_t,const void*,const void*);
 extern "C" int kpm_optical_cpu_contract(int,int,int,double,const void*,const void*,double*);
 namespace {
 using Z=std::complex<double>;
@@ -46,6 +47,7 @@ class History {
   std::size_t count=0;
  public:
   explicit History(std::size_t size):count(size) {
+    if(!count)return;
     values=allocator.allocate(count);
 #pragma omp parallel for schedule(static)
     for(std::size_t i=0;i<count;++i)::new(static_cast<void*>(values+i)) Z;
@@ -60,18 +62,19 @@ class History {
   Z& operator[](std::size_t index){return values[index];}
 };
 struct Buffers {
-  int n,m,r,capacity;bool fast;
+  int n,m,r,capacity,threads;bool fast;
   std::vector<Z> starts;
-  History left,right;
+  History left,right,scratch;
   std::vector<double> mass;
   std::vector<int> status,order,inverse;
   Buffers(int dim,int count,int probes,int cap,bool photon)
-      :n(dim),m(count),r(probes),capacity(cap),fast(photon),
+      :n(dim),m(count),r(probes),capacity(cap),threads(cpu_threads()),fast(photon),
        starts(std::size_t(n)*r*cap),left(std::size_t(n)*r*cap*m),
-       right(left.size()),mass(std::size_t(r)*cap),status(mass.size()),
+       right(left.size()),scratch(n>=8LL*threads?0:std::size_t(n)*6*std::min<long long>(threads,1LL*cap*r)),
+       mass(std::size_t(r)*cap),status(mass.size()),
        order(cap),inverse(cap) {}
   bool matches(int dim,int count,int probes,int cap,bool photon)const {
-    return n==dim && m==count && r==probes && capacity==cap && fast==photon;
+    return n==dim && m==count && r==probes && capacity==cap && fast==photon && threads==cpu_threads();
   }
 };
 thread_local std::unique_ptr<Buffers> storage;
@@ -80,6 +83,13 @@ extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace
   if(n<1 || m<2 || r<1 || !std::isfinite(workspace_mb) || workspace_mb<=0)return 1;
   const int workers=cpu_threads();
   auto desired=std::max(2LL,2*((static_cast<long long>(workers)+r-1)/r));
+  if(fast>1) {
+    // Reuse a large analytic basis across enough rows to amortize BLAS packing.
+    // This mode is requested only for analytic vector-to-bin projection.
+    const auto target=std::min(2LL*m,std::max(4096LL,256LL*workers));
+    const auto rows=2LL*n*r;
+    desired=std::max(desired,(target+rows-1)/rows);
+  }
   if(!fast) {
     // A longer reduction amortizes repeatedly reading/writing a large M*M
     // output. This is a geometry target, always bounded by actual memory.
@@ -155,9 +165,13 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
         for(int task=0;task<tasks;++task) {
           const int slot=task/r;
           const auto& d=records[b.order[slot]];
-          b.status[task]=kpm_optical_cpu_probe(n,d.hr,d.hc,d.hv,d.pr,d.pc,d.pv,m,
+          int worker=0;
+#ifdef _OPENMP
+          worker=omp_get_thread_num();
+#endif
+          b.status[task]=kpm_optical_cpu_probe_work(n,d.hr,d.hc,d.hv,d.pr,d.pc,d.pv,m,
               tasks,task+1,d.ni,d.initial,d.nf,d.final,
-              b.starts.data()+std::size_t(task)*n,b.left.data(),b.right.data(),&b.mass[task]);
+              b.starts.data()+std::size_t(task)*n,b.left.data(),b.right.data(),&b.mass[task],b.scratch.data()+std::size_t(worker)*n*6);
         }
       }
     }
@@ -165,6 +179,12 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
       throw std::runtime_error("Cannot allocate optical CPU probe workspace");
     for(int task=0;task<tasks;++task)if(!std::isfinite(b.mass[task]))
       throw std::runtime_error("Non-finite optical CPU batch trace norm");
+    {
+      kpm::PhaseTimer cpu(kpm::OpticalCpu),validation(kpm::OpticalCpuValidation);
+      (void)cpu;(void)validation;
+      if(kpm_optical_cpu_validate_vectors(std::size_t(pitch)*m,b.left.data(),b.right.data()))
+        throw std::runtime_error("Non-finite optical CPU recurrence history");
+    }
     if(fast && prepare)prepare(count,int(stride),b.left.data(),b.right.data(),prepare_state);
     if(!fast) {
       kpm::PhaseTimer cpu(kpm::OpticalCpu),contract(kpm::OpticalCpuContract);
@@ -196,7 +216,7 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
           auto* target=totals[kind];const double old_mass=target[0];
           const int status=kpm_optical_cpu_contract(2*int(stride)*(end-first),2*pitch,m,scale/r,
               b.left.data()+std::size_t(first)*stride,b.right.data()+std::size_t(first)*stride,target);
-          if(status)throw std::runtime_error("Non-finite grouped CPU optical moments");
+          if(status || !std::isfinite(target[0]))throw std::runtime_error("Non-finite grouped CPU optical moments");
           target[0]=old_mass+mass;
           if(!std::isfinite(target[0]))throw std::runtime_error("Non-finite grouped CPU trace mass");
           kpm_profile_count(kpm::OpticalCpuContractionGroups,1);

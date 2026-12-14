@@ -254,7 +254,8 @@ std::vector<std::string> kpm::timing_report() {
         {"reconstruction",times[Reconstruction]}});
   if(times[OpticalCpuVectors] || times[OpticalCpuContract]) {
     line("KPM optical CPU work (s, included in optical CPU): ",
-        {{"probe vectors",times[OpticalCpuVectors]},{"GEMM/validation",times[OpticalCpuContract]}});
+        {{"probe vectors",times[OpticalCpuVectors]},{"GEMM",times[OpticalCpuContract]},{"validation",times[OpticalCpuValidation]},
+         {"two-energy bin projection",times[OpticalCpuGridProjection]}});
   }
   if(times[OpticalCpu] || times[OpticalCpuContract]) {
     const int threads=linked_blas_threads();
@@ -284,6 +285,10 @@ std::vector<std::string> kpm::timing_report() {
     std::ostringstream s;s<<"KPM CUDA CSR block recurrence: records="<<counts[OpticalBlockRecords]
         <<", cooperative launches="<<counts[OpticalCooperativeLaunches]
         <<", FastCheb streaming records="<<counts[OpticalStreamRecords];result.push_back(s.str());
+  }
+  if(counts[OpticalCpuGridRecords]) {
+    std::ostringstream s;s<<"KPM CPU exact two-energy grid: records="<<counts[OpticalCpuGridRecords]
+        <<", streamed probes="<<counts[OpticalCpuGridStreamProbes];result.push_back(s.str());
   }
   if(times[OpticalHostAdd])
     line("KPM optical host table accumulation (s): ",{{"add",times[OpticalHostAdd]}});
@@ -368,4 +373,8 @@ std::vector<std::string> kpm::timing_report() {
     line("KPM reconstruction/output time (s): ",{{"total",times[Reconstruction]}});
   if(times[CacheIo])line("KPM cache I/O time (s): ",{{"total",times[CacheIo]}});
   active=false;return result;
+}
+extern "C" void kpm_profile_cpu_grid_stream(double vectors,double projection) {
+  kpm_profile_add(kpm::OpticalCpuVectors,vectors);
+  kpm_profile_add(kpm::OpticalCpuGridProjection,projection);
 }

@@ -47,6 +47,12 @@ int kpm_carrier_lanczos(int,const int*,const int*,const libMesh::Complex*,int,co
 int kpm_carrier_quadrature(int,const double*,const double*,double*,double*);
 void kpm_optical_add(int,double,const double*,double*);
 int kpm_optical_reconstruct(int, int, int, const double*, const double*, const double*, double*);
+int kpm_optical_cpu_validate(std::size_t,const double*);
+double kpm_optical_cpu_dot(int,const void*,const void*);
+int kpm_optical_cpu_bin_contract(int,int,int,int,int,int,double,double,
+    const void*,const void*,const double*,const double*,double*);
+int kpm_optical_cpu_stream_bins(int,const int*,const int*,const void*,const int*,const int*,const void*,
+    int,int,const double*,int,const double*,int,int,int,const double*,const double*,const void*,void*,void*,double*,double*);
 }
 
 namespace {
@@ -292,6 +298,109 @@ std::vector<double> integrated_basis(int orders,int bins,const std::array<double
   }
   return a;
 }
+
+// Ai^T Re(L^dagger R) Af = Re[(L Ai)^dagger (R Af)]. This is the
+// existing two_energy bin quadrature, not FastCheb's photon correlation.
+// Keep full moments for cache records and when the projected geometry costs more.
+class CpuTwoEnergyGrid {
+  int n_,m_,ni_,nf_,max_rows_,prepared_pitch_=0;
+  double budget_;
+  std::vector<double> ai_,af_,record_;
+  std::vector<Complex> left_,right_;
+  void reserve_rows(int rows) {
+    if(rows<1 || rows>max_rows_)throw std::runtime_error("CPU two-energy projected vectors exceed workspace.");
+    if(left_.size()>=std::size_t(rows)*ni_ && right_.size()>=std::size_t(rows)*nf_)return;
+    std::vector<Complex>().swap(left_);std::vector<Complex>().swap(right_);
+    left_.resize(std::size_t(rows)*ni_);right_.resize(std::size_t(rows)*nf_);
+  }
+  void contract(int rows,int leading,int offset,int probes,double mass,double raw00,double factor,double* total) {
+    kpm::PhaseTimer contraction(kpm::OpticalCpuContract);(void)contraction;
+    if(kpm_optical_cpu_bin_contract(rows,leading,ni_,nf_,m_,probes,mass,raw00,
+        left_.data()+offset,right_.data()+offset,ai_.data(),af_.data(),record_.data()))
+      throw std::runtime_error("Non-finite CPU two-energy projected bin integrals.");
+    kpm_optical_add(int(record_.size()),factor,record_.data(),total);
+  }
+ public:
+  static bool eligible(const kpm::OpticalOptions& o,int n) {
+    const double bins=double(o.initial_bins)+o.final_bins;
+    const double grid=double(o.initial_bins)*o.final_bins;
+    const double budget=o.workspace_mb*1048576.0;
+    return n>0 && n<=std::numeric_limits<int>::max()/2 &&
+        grid<=std::numeric_limits<int>::max() &&
+        double(o.moments)*bins+grid<0.8*double(o.moments)*o.moments &&
+        8.0*o.moments*bins+8*grid+16.0*n*bins<0.7*budget &&
+        16.0*n*9<0.2*budget;
+  }
+  CpuTwoEnergyGrid(const kpm::OpticalOptions& o,int n,double center,double half)
+      :n_(n),m_(o.moments),ni_(o.initial_bins),nf_(o.final_bins),
+       budget_(o.workspace_mb*1048576.0),
+       ai_(integrated_basis(m_,ni_,o.valence,center,half)),
+       af_(integrated_basis(m_,nf_,o.conduction,center,half)),record_(std::size_t(ni_)*nf_) {
+    const double remaining=0.7*budget_-8.0*(double(ai_.size())+af_.size()+record_.size());
+    max_rows_=int(std::min(double(std::numeric_limits<int>::max()/2),
+        std::floor(remaining/(16.0*(double(ni_)+nf_)))));
+    reserve_rows(n_);
+  }
+  int rows_limit()const{return max_rows_;}
+  int size()const{return int(record_.size());}
+  void prepare(int rows,const Complex* left,const Complex* right) {
+    kpm::PhaseTimer cpu(kpm::OpticalCpu),projection(kpm::OpticalCpuGridProjection);
+    (void)cpu;(void)projection;
+    prepared_pitch_=0;
+    if(rows>max_rows_)return;
+    try{reserve_rows(rows);}
+    catch(const std::bad_alloc&) {
+      std::vector<Complex>().swap(left_);std::vector<Complex>().swap(right_);return;
+    }
+    kpm_fastcheb_project(rows,m_,ni_,left,ai_.data(),left_.data());
+    kpm_fastcheb_project(rows,m_,nf_,right,af_.data(),right_.data());
+    prepared_pitch_=rows;
+  }
+  void add(int rows,int history_pitch,int offset,const Complex* left,const Complex* right,
+      int probes,double mass,double factor,double* total) {
+    kpm::PhaseTimer cpu(kpm::OpticalCpu);(void)cpu;
+    int pitch=prepared_pitch_,first=offset;
+    if(!pitch) {
+      kpm::PhaseTimer projection(kpm::OpticalCpuGridProjection);(void)projection;
+      reserve_rows(rows);pitch=rows;first=0;
+      kpm_fastcheb_project_ld(rows,history_pitch,m_,ni_,left,ai_.data(),left_.data());
+      kpm_fastcheb_project_ld(rows,history_pitch,m_,nf_,right,af_.data(),right_.data());
+    }
+    const double raw00=kpm_optical_cpu_dot(rows,left,right);
+    contract(rows,pitch,first,probes,mass,raw00,factor,total);
+    kpm_profile_count(kpm::OpticalCpuGridRecords,1);
+  }
+  // One probe and one recurrence tile at a time: memory does not grow as N*M.
+  // Normalization uses total R on every probe, preserving the original estimator.
+  double stream(const OpticalMatrix& h,const OpticalMatrix& p,const kpm::OccupationFilters& filter,
+      std::int64_t seed,int probes,double factor,double* total) {
+    kpm::PhaseTimer cpu(kpm::OpticalCpu);(void)cpu;
+    prepared_pitch_=0;reserve_rows(n_);
+    const int tile=int(std::min({double(m_),512.0,std::floor(0.2*budget_/(16.0*n_))-8}));
+    if(tile<1)throw std::runtime_error("CPU two-energy recurrence tile exceeds workspace.");
+    std::vector<Complex> start(n_);
+    const Complex phases[4]={{1,0},{0,1},{-1,0},{0,-1}};
+    std::uint64_t rng=static_cast<std::uint64_t>(seed);if(!rng)rng=1;
+    double trace=0;
+    for(int probe=0;probe<probes;++probe) {
+      for(auto& value:start) {
+        rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;value=phases[rng>>62];
+      }
+      double mass=0,raw00=0;
+      if(kpm_optical_cpu_stream_bins(n_,h.rows.data(),h.columns.data(),h.values.data(),
+          p.rows.data(),p.columns.data(),p.values.data(),m_,int(filter.initial.size()),filter.initial.data(),
+          int(filter.final.size()),filter.final.data(),tile,ni_,nf_,ai_.data(),af_.data(),start.data(),
+          left_.data(),right_.data(),&mass,&raw00))
+        throw std::runtime_error("CPU two-energy streaming recurrence failed (allocation or non-finite result).");
+      contract(n_,n_,0,probes,mass,raw00,factor,total);trace+=mass;
+      kpm_profile_count(kpm::OpticalCpuGridStreamProbes,1);
+    }
+    if(!std::isfinite(trace))throw std::runtime_error("Non-finite CPU two-energy streaming trace.");
+    kpm_profile_count(kpm::OpticalCpuGridRecords,1);
+    return trace/probes;
+  }
+};
+
 kpm::MomentKey optical_key(const libMesh::Point& k,int channel)
 {
   kpm::MomentKey key{};
@@ -622,6 +731,7 @@ void Kpm::solve_optics()
   std::unique_ptr<kpm::MomentFileWriter> writer;
   OpticalHistory history;
   std::unique_ptr<kpm::FastCheb> fast_transform;
+  std::unique_ptr<CpuTwoEnergyGrid> cpu_grid;
   int fast_batch=1;
   double history_budget=0;
   std::set<kpm::MomentKey> stored;
@@ -862,10 +972,17 @@ void Kpm::solve_optics()
         ~DeviceSums(){if(active)kpm_optical_gpu_end();}
       } device_sums;
       on_root([&]{
+        if(!_use_gpu && !fastcheb && !writer && sources.empty() && CpuTwoEnergyGrid::eligible(o,dimension)) {
+          try{cpu_grid=std::make_unique<CpuTwoEnergyGrid>(o,dimension,center,half);}
+          catch(const std::bad_alloc&) {
+            Messages::info("KPM optics: exact CPU grid workspace unavailable; using moment tables.");
+          }
+        }
         for(int kind=0;kind<3;++kind)if(need[kind])
-          sums[kind].assign(config.orders,0);
+          sums[kind].assign(cpu_grid?cpu_grid->size():config.orders,0);
+        if(cpu_grid)Messages::info("KPM optics: exact CPU two-energy contraction on energy bins; no moment table, same finite-M quadrature.");
         const double all_probe_bytes=16.0*dimension*(double(o.moments)*(2.0*o.probes+1)+8.0*o.probes);
-        cpu_sum=!_use_gpu && !fastcheb && !writer && sources.empty() &&
+        cpu_sum=!_use_gpu && !fastcheb && !cpu_grid && !writer && sources.empty() &&
             all_probe_bytes<=o.workspace_mb*1048576.0;
         if(cpu_sum)Messages::info("KPM optics: accumulate CPU moments directly in weighted totals.");
         // Keep cache records byte-compatible. Device reduction is optional
@@ -934,20 +1051,28 @@ void Kpm::solve_optics()
         int cpu_pitch=0;
         bool cpu_projected=false;
         auto cpu_prepare=[&](int count,int rows,const void* left,const void* right){
-          kpm::PhaseTimer fft(kpm::FastChebTransform);
           cpu_pitch=count*rows;
-          cpu_projected=fast_transform->project_batch(cpu_pitch,
-              static_cast<const Complex*>(left),static_cast<const Complex*>(right));
+          if(cpu_grid)cpu_grid->prepare(cpu_pitch,static_cast<const Complex*>(left),static_cast<const Complex*>(right));
+          else {
+            kpm::PhaseTimer fft(kpm::FastChebTransform);(void)fft;
+            cpu_projected=fast_transform->project_batch(cpu_pitch,
+                static_cast<const Complex*>(left),static_cast<const Complex*>(right));
+          }
         };
         const kpm::OpticalCpuPrepare cpu_prepare_callback=[](int count,int rows,const void* left,const void* right,void* state){
           (*static_cast<decltype(cpu_prepare)*>(state))(count,rows,left,right);
         };
         auto cpu_consume=[&](int index,double mass,const void* left,const void* right){
-          if(fastcheb) {
+          if(cpu_grid) {
+            const auto& job=pending.at(std::size_t(index));
+            cpu_grid->add(dimension*o.probes,cpu_pitch,index*dimension*o.probes,
+                static_cast<const Complex*>(left),static_cast<const Complex*>(right),
+                o.probes,mass,job.factor,sums[job.kind].data());
+          }else if(fastcheb) {
             kpm::PhaseTimer fft(kpm::FastChebTransform);
             fast_transform->reset();fast_transform->add(dimension*o.probes,
                 static_cast<const Complex*>(left),static_cast<const Complex*>(right),
-                cpu_pitch,cpu_projected?cpu_pitch:0,index*dimension*o.probes);
+                cpu_pitch,cpu_projected?cpu_pitch:0,index*dimension*o.probes,true);
             kpm_profile_count(kpm::FastChebRows,static_cast<long long>(dimension)*o.probes);
           }
           consume(index,mass);
@@ -962,8 +1087,8 @@ void Kpm::solve_optics()
                 records.data(),o.workspace_mb,fastcheb?fast_transform->gpu_data(true,true):nullptr,
                 callback,&consume,error.data(),int(error.size())):
             kpm_optical_cpu_batch(dimension,o.moments,o.probes,batch_capacity,int(pending.size()),
-                records.data(),o.workspace_mb,fastcheb?1:0,targets.data(),
-                fastcheb?cpu_prepare_callback:nullptr,&cpu_prepare,cpu_callback,&cpu_consume,
+                records.data(),o.workspace_mb,cpu_grid?2:(fastcheb?1:0),targets.data(),
+                (fastcheb || cpu_grid)?cpu_prepare_callback:nullptr,&cpu_prepare,cpu_callback,&cpu_consume,
                 error.data(),int(error.size()));
         if(status==6) {
           // No contraction/callback has run: replay every queued record exactly
@@ -975,7 +1100,9 @@ void Kpm::solve_optics()
             std::array<char,512> serial_error{};double mass=0;
             if(device_sums.active)kpm_optical_gpu_select(job.kind,job.factor);
             int result=0;
-            if(fastcheb)result=fast_photon_record(*fast_transform,history,directory,job.h,job.p,o,*job.filter,
+            if(cpu_grid) {
+              moments.assign(1,cpu_grid->stream(job.h,job.p,*job.filter,job.seed,o.probes,job.factor,sums[job.kind].data()));
+            }else if(fastcheb)result=fast_photon_record(*fast_transform,history,directory,job.h,job.p,o,*job.filter,
                 job.seed,fast_batch,_use_gpu,history_budget,job.tag,moments,serial_error);
             else {
               moments.resize(config.orders);
@@ -988,7 +1115,7 @@ void Kpm::solve_optics()
               });
             }
             if(result)throw std::runtime_error(serial_error[0]?serial_error.data():"Optical serial fallback failed.");
-            if(fastcheb || !_use_gpu || !kpm_optical_gpu_consumed()) {
+            if(!cpu_grid && (fastcheb || !_use_gpu || !kpm_optical_gpu_consumed())) {
               kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
               kpm_optical_add(config.orders,job.factor,moments.data(),sums[job.kind].data());
             }
@@ -1002,8 +1129,11 @@ void Kpm::solve_optics()
             (!_use_gpu || (dimension<=64 && (fastcheb || device_sums.active)))) {
           batch_capacity=_use_gpu?
               kpm_optical_gpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0,maximum_row):
-              kpm_optical_cpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0,
+              kpm_optical_cpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,
+                  (cpu_grid || (fastcheb && fast_transform->cpu_bin_projection()))?2:(fastcheb?1:0),
                   int(std::count(need.begin(),need.end(),true)));
+          if(cpu_grid)batch_capacity=std::min(batch_capacity,cpu_grid->rows_limit()/dimension/o.probes);
+          batch_capacity=std::max(1,batch_capacity);
           // Do not reserve a full batch for a smaller requested mesh.
           const auto requested=std::min<std::size_t>(batch_capacity,points.size())*channels*
               std::count(need.begin(),need.end(),true);
@@ -1099,7 +1229,7 @@ void Kpm::solve_optics()
                 // Keep accumulation order when a record takes a different path.
                 flush_records();
                 if(device_sums.active)kpm_optical_gpu_select(kind,factor);
-                moments.resize(cpu_sum?1:config.orders);
+                moments.resize((cpu_sum || cpu_grid)?1:config.orders);
                 if((filter->initial.size()==1 && filter->initial.front()==0) ||
                    (filter->final.size()==1 && filter->final.front()==0)) {
                   std::fill(moments.begin(),moments.end(),0);
@@ -1119,7 +1249,14 @@ void Kpm::solve_optics()
                         static_cast<std::int64_t>(device_key.value()),o.block_auto?1:0,reduce?1:0,factor,&trace_mass);
                     });
                   };
-                  int status=fastcheb?fast_photon_record(*fast_transform,history,directory,h,p,o,*filter,
+                  int status=0;
+                  if(cpu_grid) {
+                    // A serial tile uses the history fraction of workspace.
+                    // Release an earlier completed batch before allocating it.
+                    kpm_optical_cpu_batch_release();
+                    moments[0]=cpu_grid->stream(h,p,*filter,seed,o.probes,factor,sums[kind].data());
+                    record_reduced=true;
+                  }else status=fastcheb?fast_photon_record(*fast_transform,history,directory,h,p,o,*filter,
                       seed,fast_batch,_use_gpu,history_budget,static_cast<std::int64_t>(device_key.value()),moments,error):
                       two_energy_record(cpu_sum);
                   if(cpu_sum && status==6) {
@@ -1171,6 +1308,13 @@ void Kpm::solve_optics()
             }
             kpm_optical_gpu_end();device_sums.active=false;
           }
+          if(!_use_gpu && !fastcheb) {
+            kpm::PhaseTimer cpu(kpm::OpticalCpu),optical_time(kpm::OpticalWall),validation(kpm::OpticalCpuValidation);
+            (void)cpu;(void)optical_time;(void)validation;
+            for(int kind=0;kind<3;++kind)if(need[kind] &&
+                kpm_optical_cpu_validate(sums[kind].size(),sums[kind].data()))
+              throw std::runtime_error("Non-finite CPU optical accumulated integrals.");
+          }
           kpm::PhaseTimer reconstruction(kpm::Reconstruction);
           if(fastcheb) {
             if(reconstruct_net && need[reverse_index])
@@ -1182,7 +1326,12 @@ void Kpm::solve_optics()
           const double di=(o.valence[1]-o.valence[0])/o.initial_bins,df=(o.conduction[1]-o.conduction[0])/o.final_bins;
           const double normalization=1/(volume*di*df);
           if(reconstruct_net && need[reverse_index])
-            kpm_optical_add(config.orders,-1,sums[reverse_index].data(),sums[forward_index].data());
+            kpm_optical_add(cpu_grid?cpu_grid->size():config.orders,-1,sums[reverse_index].data(),sums[forward_index].data());
+          if(cpu_grid) {
+            for(int kind=0;kind<3;++kind)if(!densities[kind].empty())
+              for(std::size_t j=0;j<sums[kind].size();++j)densities[kind][j]=sums[kind][j]*normalization;
+            return;
+          }
           {
             const auto ai=integrated_basis(o.moments,o.initial_bins,o.valence,c,a);
             const auto af=integrated_basis(o.moments,o.final_bins,o.conduction,c,a);
@@ -1205,6 +1354,7 @@ void Kpm::solve_optics()
     }
   }
   history=OpticalHistory();
+  const bool cpu_grid_used=bool(cpu_grid);cpu_grid.reset();
   std::vector<double>().swap(moments);
   on_root([&]{
     const double di=(o.valence[1]-o.valence[0])/o.initial_bins,df=(o.conduction[1]-o.conduction[0])/o.final_bins;
@@ -1248,7 +1398,8 @@ void Kpm::solve_optics()
     if(weak_emission)Messages::info("WARNING: KPM emission carrier weight is at or below polynomial-filter precision; the thermal spectrum and its peak may be numerically unresolved.");
     if(!std::isfinite(minimum_resolution))minimum_resolution=maximum_resolution=0;
     std::ostringstream summary;
-    summary<<(fastcheb?"KPM FastCheb photon records: computed = ":"KPM optics moment tables: computed = ")<<computed<<", reused = "<<reused
+    summary<<(fastcheb?"KPM FastCheb photon records: computed = ":
+        (cpu_grid_used?"KPM exact two-energy grid records: computed = ":"KPM optics moment tables: computed = "))<<computed<<", reused = "<<reused
         <<"; approximate Jackson energy width = "<<minimum_resolution<<" to "<<maximum_resolution<<" eV per energy axis.";
     Messages::info(summary.str());
     const auto open=[&](const std::string& name){

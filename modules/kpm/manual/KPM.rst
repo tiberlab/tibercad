@@ -1063,10 +1063,11 @@ provider/MPI work and result callbacks stay on the root thread. FFT and BLAS
 run after the recurrence team has joined, avoiding nested numerical teams.
 
 The CPU batch size follows the thread/probe ratio, workspace and BLAS index
-limits. For two-energy runs, its geometry target also considers the number
-of requested weights and the GEMM reduction rows per record. Larger reduction
-groups amortize large M*M output updates and validation; this heuristic does
-not remove the quadratic moment cost or guarantee a speedup for every BLAS.
+limits. Analytic vector-to-bin projection also targets enough rows to amortize
+packing and reuse of the shared basis. For explicit moment-table contractions,
+the geometry target considers the requested weights and GEMM reduction rows.
+These heuristics remain bounded by workspace; they do not guarantee the fastest
+batch size for every BLAS library.
 The CPU batch is not restricted to small Hamiltonian dimensions. Large row work
 retains a full row-parallel CSR probe-block team for each staged record;
 smaller rows use the cross-record probe team. History pages are initialized
@@ -1118,10 +1119,44 @@ full batched contraction instead of repeated narrow calls when block sizing
 is automatic. Explicit CPU block sizes retain their contraction tile limit.
 Weighted CPU batched moments are normalized in DGEMM, avoiding a separate
 division pass.
-Additional timing separates probe vectors from GEMM/validation; BLAS thread
-counts are reported when the linked library exposes a known query API.
+Probe workers reuse caller-owned recurrence and Clenshaw scratch across
+records, avoiding repeated allocation inside long occupation filters. Batched
+histories receive one contiguous finite-value validation before projection or
+contraction. FastCheb then skips its duplicate history scan. Uncached moment
+totals receive one final validation per weight rather than a full M*M scan
+after every grouped GEMM; cache-producing record tables keep their validation.
+Additional timing separates probe vectors, GEMM, validation and exact two-energy
+bin projection. BLAS thread counts are reported when the library exposes a
+known query API.
 
-Without per-record cache reading/writing, CPU runs can accumulate DGEMM
+Without per-record cache reading/writing, CPU two-energy runs first consider
+an exact change in contraction order:
+``Ai^T Re(L^dagger R) Af = Re[(L Ai)^dagger (R Af)]``.
+Here Ai and Af are the same integrated Jackson bases used by the moment-table
+reconstruction. The planner selects this path only when its operation estimate
+is lower and the bases, projected vectors and one bin grid fit workspace.
+It retains the original two-energy energy grid, finite-M quadrature, occupation
+filters, random streams and physical normalization. This is not a switch to
+FastCheb's photon correlation quadrature. Rounding can differ because products
+are summed in a different order.
+
+Each record contracts only its own projected rows. The positive mu_00
+replacement is retained by adding
+``(positive_mass - Re(L0^dagger R0)) / R * Ai(0,i) * Af(0,j)``
+to its bin integrals before applying the k/polarization weight. If a batch
+projection does not fit, records use strided projection. If complete histories
+do not fit or batch allocation is unavailable, the CPU generates one probe's
+recurrence in tiles and projects each tile immediately, avoiding N*M resident
+or mapped histories. The denominator remains the total R for every streamed
+probe. This path has no restriction to small Hamiltonian dimensions.
+
+The log announces ``exact CPU two-energy contraction on energy bins`` and
+counts projected records and streamed probes. The output method remains
+``two_energy``. Per-record cache reading/writing preserves the full moment-table
+path and cache format, as does a geometry for which projection is more expensive
+or cannot fit. No new input keywords are required.
+
+For the remaining uncached moment-table path, CPU runs can accumulate DGEMM
 results directly in the k/polarization totals when all probes fit one batch.
 This avoids a working M-by-M record and the separate host addition pass.
 The positive per-record trace mass is still returned for diagnostics and
@@ -1143,7 +1178,9 @@ An optical probe history takes about ``16 * D * M`` bytes for Hamiltonian
 dimension D and optical order M. GPU-resident histories need no temporary
 file. CPU and spill buffers use spare workspace or a reclaimable mapped file.
 Reserve output-directory space for large histories. Optical moment tables
-use order ``M*M`` storage and contractions cost ``O(R*D*M*M)``.
+use order ``M*M`` storage and contractions cost ``O(R*D*M*M)``. The optional
+exact CPU grid contraction instead costs
+``O(R*D*(M*(N_i+N_f)+N_i*N_f))`` and stores bin grids rather than moment tables.
 ``workspace_mb`` limits work buffers and excludes CSR, mapped history and
 output grids.
 
