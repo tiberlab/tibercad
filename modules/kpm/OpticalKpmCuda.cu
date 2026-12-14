@@ -470,6 +470,23 @@ __global__ void fast_bins(kpm::FastChebData d,int batch,int active,int stride,in
   if(j==0 && tail==0)ends[row]=make_cuDoubleComplex(0,0);
   energy[index]=x;
 }
+// cuBLAS produces (orbital/probe, energy bin) columns. Pack rows for
+// the energy FFT, excluding partial last bins exactly as fast_bins does.
+__global__ void fast_projected_bins(kpm::FastChebData d,int batch,int active,int pitch,
+    const Z* projected,Z* energy,Z* ends) {
+  const auto index=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  if(index>=2*std::size_t(batch)*d.correlation_size)return;
+  const auto row=index/d.correlation_size,j=index%d.correlation_size;
+  const int probe=int(row%batch),axis=int(row/batch);
+  const int count=axis?d.final_bins:d.initial_bins,full=axis?d.final_full:d.initial_full;
+  const double tail=axis?d.final_tail:d.initial_tail;
+  Z x=make_cuDoubleComplex(0,0);
+  if(probe<active && j<std::size_t(count))
+    x=projected[std::size_t(axis)*batch*pitch+j*batch+probe];
+  if(j==std::size_t(full) && tail>0){ends[row]=x;x=make_cuDoubleComplex(0,0);}
+  if(j==0 && tail==0)ends[row]=make_cuDoubleComplex(0,0);
+  energy[index]=x;
+}
 __global__ void fast_edges(kpm::FastChebData d,int batch,const Z* energy,const Z* ends,double* edges) {
   const int j=blockIdx.x*blockDim.x+threadIdx.x;
   if(j>=(d.initial_full>d.final_full?d.initial_full:d.final_full))return;
@@ -499,6 +516,9 @@ __global__ void fast_product(std::size_t count,int batch,const Z* energy,Z* prod
 struct FastFFT {
   kpm::FastChebData shape;
   int batch=128;
+  bool direct=false;
+  std::unique_ptr<Device<double>> initial_bin,final_bin;
+  std::unique_ptr<Device<Z>> projected;
   Device<kpm::FastChebNode> initial,final;
   Device<double> jackson,edges,initial_basis,final_basis;
   Device<Z> product;
@@ -512,7 +532,9 @@ struct FastFFT {
         d.initial_bins==shape.initial_bins && d.final_bins==shape.final_bins &&
         d.center==shape.center && d.half==shape.half && d.step==shape.step &&
         d.initial_origin==shape.initial_origin && d.initial_end==shape.initial_end &&
-        d.final_origin==shape.final_origin && d.final_end==shape.final_end && d.workspace_mb==shape.workspace_mb;
+        d.final_origin==shape.final_origin && d.final_end==shape.final_end && d.workspace_mb==shape.workspace_mb &&
+        bool(d.initial_bin_basis)==bool(shape.initial_bin_basis) &&
+        bool(d.final_bin_basis)==bool(shape.final_bin_basis);
   }
   FastFFT(const kpm::FastChebData& d,cudaStream_t q,int rows)
       :shape(d),initial(std::size_t(d.initial_bins)+1),final(std::size_t(d.final_bins)+1),
@@ -523,18 +545,29 @@ struct FastFFT {
       throw std::runtime_error("FastCheb cuFFT dimensions exceed 32 bits.");
     batch=1;while(batch<std::min(128,rows))batch*=2;
     std::size_t available,total;cuda_check(cudaMemGetInfo(&available,&total));
+    const double limit=std::min(0.7*double(available),d.workspace_mb*1048576.0);
+    const double basis_bytes=sizeof(double)*double(d.orders)*(double(d.initial_bins)+d.final_bins);
+    direct=d.initial_bin_basis && d.final_bin_basis && basis_bytes<=0.4*limit;
+    if(direct) {
+      initial_bin.reset(new Device<double>(std::size_t(d.orders)*d.initial_bins,true));
+      final_bin.reset(new Device<double>(std::size_t(d.orders)*d.final_bins,true));
+      if(!initial_bin->p || !final_bin->p){initial_bin.reset();final_bin.reset();direct=false;}
+    }
+    if(direct)while(batch<std::min(1024,rows))batch*=2;
     const double fixed=sizeof(kpm::FastChebNode)*(double(d.initial_bins)+d.final_bins+2)+
         sizeof(double)*(double(d.orders)*(1+(d.initial_tail>0)+(d.final_tail>0))+
-            d.initial_full+double(d.final_full)+1)+sizeof(Z)*double(d.correlation_size);
-    const double budget=std::min(0.7*double(available),d.workspace_mb*1048576.0-fixed);
+            d.initial_full+double(d.final_full)+1)+sizeof(Z)*double(d.correlation_size)+(direct?basis_bytes:0);
+    const double budget=limit-fixed;
+    const auto projection_pitch=std::max(d.initial_bins,d.final_bins);
     for(;;) {
-      angular_plan.reset(new FftPlan(int(d.angular_size),2*batch,q));
+      if(!direct)angular_plan.reset(new FftPlan(int(d.angular_size),2*batch,q));
       energy_plan.reset(new FftPlan(int(d.correlation_size),2*batch,q));
-      const auto bytes=std::max(angular_plan->workspace,energy_plan->workspace);
-      const double need=sizeof(Z)*2.0*batch*(double(d.angular_size)+double(d.correlation_size)+d.orders+1)+bytes;
+      const auto bytes=std::max(angular_plan?angular_plan->workspace:std::size_t(0),energy_plan->workspace);
+      const double need=sizeof(Z)*2.0*batch*((direct?double(projection_pitch):double(d.angular_size))+
+          double(d.correlation_size)+d.orders+1)+bytes;
       if(need<=budget) {
         workspace.reset(new Device<char>(bytes));
-        fft_check(cufftSetWorkArea(angular_plan->handle,workspace->p));
+        if(angular_plan)fft_check(cufftSetWorkArea(angular_plan->handle,workspace->p));
         fft_check(cufftSetWorkArea(energy_plan->handle,workspace->p));
         break;
       }
@@ -542,7 +575,8 @@ struct FastFFT {
       if(batch==1)throw std::runtime_error("optics.workspace_mb cannot hold one FastCheb cuFFT row pair.");
       batch/=2;
     }
-    angular.reset(new Device<Z>(2*std::size_t(batch)*d.angular_size));
+    if(direct)projected.reset(new Device<Z>(2*std::size_t(batch)*projection_pitch));
+    else angular.reset(new Device<Z>(2*std::size_t(batch)*d.angular_size));
     energy.reset(new Device<Z>(2*std::size_t(batch)*d.correlation_size));
     ends.reset(new Device<Z>(2*std::size_t(batch)));
     coefficients.reset(new Device<Z>(2*std::size_t(batch)*d.orders));
@@ -551,6 +585,10 @@ struct FastFFT {
     jackson.put(d.jackson,d.orders,q);
     if(d.initial_tail>0)initial_basis.put(d.initial_tail_basis,d.orders,q);
     if(d.final_tail>0)final_basis.put(d.final_tail_basis,d.orders,q);
+    if(direct) {
+      initial_bin->put(d.initial_bin_basis,std::size_t(d.orders)*d.initial_bins,q);
+      final_bin->put(d.final_bin_basis,std::size_t(d.orders)*d.final_bins,q);
+    }
   }
 };
 void fast_cuda_add(Context& context,const kpm::FastChebData& d,int rows,
@@ -582,15 +620,37 @@ void fast_cuda_add(Context& context,const kpm::FastChebData& d,int rows,
       stride=f.batch;offset=0;
       timing.end();timing.begin(kpm::GpuKernels);
     }
-    const auto angular_count=2*std::size_t(f.batch)*d.angular_size;
-    fast_angular<<<unsigned((angular_count+255)/256),256,0,q>>>(d.orders,d.angular_size,f.batch,active,
-        stride,offset,a,b,f.jackson.p,f.angular->p);
-    cuda_check(cudaGetLastError());
-    fft_check(cufftExecZ2Z(f.angular_plan->handle,f.angular->p,f.angular->p,CUFFT_INVERSE));
     const auto energy_count=2*std::size_t(f.batch)*d.correlation_size;
-    fast_bins<<<unsigned((energy_count+255)/256),256,0,q>>>(d,f.batch,active,stride,offset,a,b,
-        f.initial.p,f.final.p,f.initial_basis.p,f.final_basis.p,f.angular->p,f.energy->p,f.ends->p);
-    cuda_check(cudaGetLastError());
+    if(f.direct) {
+      timing.end();timing.begin(kpm::FastChebGpuProjection,kpm::GpuKernels);
+      const int pitch=std::max(d.initial_bins,d.final_bins);
+      const double one=1,zero=0;
+      for(int axis=0;axis<2;++axis) {
+        const auto* input=(axis?b:a)+offset;
+        const int bins=axis?d.final_bins:d.initial_bins;
+        const auto* basis=axis?f.final_bin->p:f.initial_bin->p;
+        auto* output=f.projected->p+std::size_t(axis)*f.batch*pitch;
+        blas_check(cublasDgemm(context.blas,CUBLAS_OP_N,CUBLAS_OP_N,2*active,bins,d.orders,&one,
+            reinterpret_cast<const double*>(input),2*stride,basis,d.orders,&zero,
+            reinterpret_cast<double*>(output),2*f.batch));
+        kpm_profile_count(kpm::OpticalGemmCalls,1);
+      }
+      fast_projected_bins<<<unsigned((energy_count+255)/256),256,0,q>>>(d,f.batch,active,pitch,
+          f.projected->p,f.energy->p,f.ends->p);
+      cuda_check(cudaGetLastError());
+      timing.end();timing.begin(kpm::GpuKernels);
+      kpm_profile_count(kpm::FastChebGpuBlasRows,active);
+    }else {
+      const auto angular_count=2*std::size_t(f.batch)*d.angular_size;
+      fast_angular<<<unsigned((angular_count+255)/256),256,0,q>>>(d.orders,d.angular_size,f.batch,active,
+          stride,offset,a,b,f.jackson.p,f.angular->p);
+      cuda_check(cudaGetLastError());
+      fft_check(cufftExecZ2Z(f.angular_plan->handle,f.angular->p,f.angular->p,CUFFT_INVERSE));
+      fast_bins<<<unsigned((energy_count+255)/256),256,0,q>>>(d,f.batch,active,stride,offset,a,b,
+          f.initial.p,f.final.p,f.initial_basis.p,f.final_basis.p,f.angular->p,f.energy->p,f.ends->p);
+      cuda_check(cudaGetLastError());
+      kpm_profile_count(kpm::FastChebGpuFftRows,active);
+    }
     if(d.initial_tail>0 || d.final_tail>0) {
       const auto count=std::max(d.initial_full,d.final_full);
       fast_edges<<<1+(count-1)/256,256,0,q>>>(d,f.batch,f.energy->p,f.ends->p,f.edges.p);
@@ -684,7 +744,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
       const auto* initial=context.small->filter(hole,hole_orders,q);
       const auto* final=context.small->filter(electron,electron_orders,q);
       seeds.put(start.data(),stride,q);
-      timing.end();timing.begin(kpm::GpuKernels);
+      timing.end();timing.begin(kpm::OpticalGpuVectors,kpm::GpuKernels);
       cuda_check(cudaMemsetAsync(invalid.p,0,sizeof(int),q));
       optical_probe<<<probes,threads,0,q>>>(n,orders,stride,view(h),view(*context.small->optical),seeds.p,
           initial,hole_orders,final,electron_orders,left.p,right.p,mass.p);
@@ -696,7 +756,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
       int gemms=0;
       for(int first=0;first<orders;) {
         const int columns=std::min(result_columns,orders-first);
-        timing.begin(kpm::GpuKernels);
+        timing.begin(kpm::OpticalGpuContract,kpm::GpuKernels);
         blas_check(cublasDgemm(context.blas,CUBLAS_OP_T,CUBLAS_OP_N,orders,columns,2*stride,&trace_scale,
             reinterpret_cast<const double*>(left.p),2*stride,
             reinterpret_cast<const double*>(right.p+std::size_t(first)*stride),2*stride,
@@ -981,7 +1041,7 @@ extern "C" int kpm_optical_vectors_cuda(int n,const int* hr,const int* hc,const 
       b.optical->put(n,pr,pc,pv,q);
       const auto* ci=b.filter(initial,ni,q);const auto* cf=b.filter(final,nf,q);
       b.seeds.put(starts,stride,q);
-      timing.end();timing.begin(kpm::GpuKernels);
+      timing.end();timing.begin(kpm::OpticalGpuVectors,kpm::GpuKernels);
       const int threads=32*((n*lanes+31)/32);
       optical_probe<<<batch,threads,0,q>>>(n,orders,int(stride),view(h),view(*b.optical),b.seeds.p,
           ci,ni,cf,nf,b.left.p,b.right.p,b.mass.p);

@@ -220,6 +220,12 @@ std::vector<std::string> kpm::timing_report() {
         <<"; outer GEMM worker limit="<<kpm_blas_outer_threads();
     result.push_back(s.str());
   }
+  if(times[OpticalHostAdd])
+    line("KPM optical host table accumulation (s): ",{{"add",times[OpticalHostAdd]}});
+  if(counts[OpticalCpuReducedRecords]) {
+    std::ostringstream s;s<<"KPM CPU optical direct accumulation: records="<<counts[OpticalCpuReducedRecords];
+    result.push_back(s.str());
+  }
   if(counts[OpticalDeviceRecords]) {
     std::ostringstream s;s<<"KPM CUDA optical device accumulation: records="<<counts[OpticalDeviceRecords]
         <<", downloaded total tables="<<counts[OpticalDeviceTables];result.push_back(s.str());
@@ -229,6 +235,14 @@ std::vector<std::string> kpm::timing_report() {
         {{"seconds",times[FastChebTransform]},{"orbital/probe rows",double(counts[FastChebRows])}});
   if(times[FastChebProjection])
     line("KPM FastCheb CPU bin projection (s, included above): ",{{"BLAS",times[FastChebProjection]}});
+  if(times[OpticalGpuVectors] || times[OpticalGpuContract] || times[FastChebGpuProjection])
+    line("KPM optical CUDA kernel split (s, included in GPU kernels): ",
+        {{"probe vectors",times[OpticalGpuVectors]},{"moment contraction/validation/accumulation",times[OpticalGpuContract]},
+         {"bin projection",times[FastChebGpuProjection]}});
+  if(counts[FastChebGpuBlasRows] || counts[FastChebGpuFftRows]) {
+    std::ostringstream s;s<<"KPM FastCheb CUDA projection rows: cuBLAS="<<counts[FastChebGpuBlasRows]
+        <<", angular cuFFT="<<counts[FastChebGpuFftRows];result.push_back(s.str());
+  }
   if(times[GpuWall] || times[GpuInit]) {
     line("KPM CUDA wall times (s): ",{{"init/check",times[GpuInit]},{"expansions",times[GpuWall]},
       {"GPU bounds (included in host bounds)",times[GpuBounds]},{"workspace release",times[GpuRelease]}});

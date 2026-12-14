@@ -838,6 +838,14 @@ are the analytic integrals of the same Jackson polynomials over each bin,
 including partial last bins. This removes the oversampled angular FFTs,
 retains the bin-average quadrature, and forms no two-energy moment table.
 The log reports ``projection = BLAS bin integrals`` or ``planned FFT``.
+GPU runs can use the same analytic bases with cuBLAS and pack projected
+columns into rows for the energy cuFFT. If the device basis budget is too
+small or optional basis allocation fails, the angular cuFFT path is kept.
+The runtime report counts actual cuBLAS and angular-cuFFT projection rows,
+including partial batches; the initial log describes the requested plan.
+cuBLAS projection batches can grow up to 1024 rows when workspace permits,
+while angular FFT batches retain the smaller limit. GPU projected vectors
+are batched on device rather than allocated for all orbital/probe rows on host.
 This is a numerical implementation choice, not Hamiltonian diagonalization.
 The implementation represents each energy-space vector by its constant bin
 average. Zero-padded energy FFTs then evaluate its cross-correlation with the
@@ -855,9 +863,9 @@ recurrences. The optional BLAS path costs O(D R M N_E) and is intended for
 moderate energy grids; its energy correlation still uses zero-padded FFTs.
 There is no M-by-M moment table or two-dimensional energy map in FastCheb.
 
-CPU FFTs run across orbital/probe rows with OpenMP. GPU runs use cuFFT, which
-is linked with the CUDA core. Small-H fused batches feed their resident
-histories directly to cuFFT. Large histories use reclaimable host backing
+CPU FFTs run across orbital/probe rows with OpenMP. GPU runs use cuBLAS and
+cuFFT, which are linked with the CUDA core. Small-H fused batches feed their
+resident histories directly to the chosen projection. Large histories use reclaimable host backing
 and bounded GPU upload/FFT batches. GPU plans, factors and work buffers are
 reused across compatible records. ``workspace_mb`` bounds FFT worker/tile
 storage; CSR data, mapped histories and output vectors remain separate.
@@ -953,8 +961,9 @@ per-order CUDA launches solely because the result table is too large.
 The timing summary reports batches with tiled output and actual DGEMM counts.
 Optical diagnostics report the filter and Chebyshev H/P-vector application
 counts separately from application kernel launches and cuBLAS DGEMM calls.
-Fused probe kernels perform many polynomial applications per launch. The
-scalar sparse-format counters do not include optics. For this reason zero
+Fused probe kernels perform many polynomial applications per launch. Optical
+DGEMM counts include both two-energy contraction and FastCheb bin projection;
+neither entails Hamiltonian diagonalization. The scalar sparse-format counters do not include optics. For this reason zero
 scalar CSR counts do not imply that optical CSR kernels were unused.
 
 Weighted CUDA moments are normalized inside DGEMM and checked for finite
@@ -982,17 +991,31 @@ Exceeding the memory needed for all probes no longer forces a switch to
 per-order threaded filtering when a smaller whole-probe batch still fits.
 Clenshaw filters and whole-history Chebyshev recurrences reuse one OpenMP
 team over their polynomial orders; inner row teams are disabled inside a
-probe team. Normalization/validation
-and large moment accumulation use parallel passes without large temporary
+probe team. Small/serial probe recurrences bypass OpenMP regions and
+work-sharing directives entirely, avoiding runtime barriers at each order.
+Normalization/validation and large moment accumulation use parallel passes without large temporary
 logical arrays. For a known single-thread OpenBLAS/MKL configuration,
 independent GEMM column tiles can use an outer OpenMP team; already threaded
 or unknown BLAS libraries retain their own thread policy and receive one
 full batched contraction instead of repeated narrow calls when block sizing
 is automatic. Explicit CPU block sizes retain their contraction tile limit.
-Weighted CPU
-batched moments are normalized in DGEMM, avoiding a separate division pass.
+Weighted CPU batched moments are normalized in DGEMM, avoiding a separate
+division pass.
 Additional timing separates probe vectors from GEMM/validation; BLAS thread
 counts are reported when the linked library exposes a known query API.
+
+Without per-record cache reading/writing, CPU runs can accumulate DGEMM
+results directly in the k/polarization totals when all probes fit one batch.
+This avoids a working M-by-M record and the separate host addition pass.
+The positive per-record trace mass is still returned for diagnostics and
+replaces the corresponding contribution to mu_00. Failure to allocate or
+generate the complete batch falls back before changing the aggregate table;
+partial probe batches retain the per-record path. The log counts direct
+CPU accumulation records and separately times any host table addition.
+CUDA kernel timing separates fused probe vectors, moment contraction with
+validation/accumulation, and cuBLAS bin projection. These subphases remain
+included in the existing total GPU-kernel time and must not be added again.
+
 These CPU batches allocate their own storage and do not request an extra
 caller-owned history. Fixed-shape CUDA batch buffers are reused across k
 points and populations, then released when the timing run finishes. Compatible

@@ -32,12 +32,12 @@ class CudaTimeline {
   CudaTimeline(cudaStream_t stream,CudaEventPool& events):_stream(stream),_events(events){}
   CudaTimeline(const CudaTimeline&)=delete;
   CudaTimeline& operator=(const CudaTimeline&)=delete;
-  void begin(Phase phase) {
-    _phase=phase;_first=_used++;timing_check(cudaEventRecord(_events.at(_first),_stream));
+  void begin(Phase phase,Phase aggregate=PhaseCount) {
+    _phase=phase;_aggregate=aggregate;_first=_used++;timing_check(cudaEventRecord(_events.at(_first),_stream));
   }
   void end() {
     const auto last=_used++;timing_check(cudaEventRecord(_events.at(last),_stream));
-    _segments.push_back({_phase,_first,last});
+    _segments.push_back({_phase,_aggregate,_first,last});
     // Bound driver-side event storage even for many optical/Lanczos tiles.
     if(_segments.size()>=256)collect();
   }
@@ -46,14 +46,15 @@ class CudaTimeline {
     for(const auto& part:_segments) {
       float milliseconds=0;timing_check(cudaEventElapsedTime(&milliseconds,_events.at(part.first),_events.at(part.last)));
       kpm_profile_add(part.phase,milliseconds*0.001);
+      if(part.aggregate!=PhaseCount)kpm_profile_add(part.aggregate,milliseconds*0.001);
     }
     _segments.clear();_used=0;
   }
  private:
-  struct Segment{Phase phase;std::size_t first,last;};
+  struct Segment{Phase phase,aggregate;std::size_t first,last;};
   cudaStream_t _stream;CudaEventPool& _events;
   std::vector<Segment> _segments;
-  std::size_t _used=0,_first=0;Phase _phase=GpuKernels;
+  std::size_t _used=0,_first=0;Phase _phase=GpuKernels,_aggregate=PhaseCount;
 };
 }
 #endif

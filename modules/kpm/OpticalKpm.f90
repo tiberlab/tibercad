@@ -30,7 +30,24 @@ recursive subroutine kpm_local_filter(n,hr,hc,hv,count,coeff,x,y)
   t=3
   b(:,a)=coeff(count)*x
   b(:,d)=0
-!$omp parallel private(j,factor,s,k,temp) if(parallel_rows)
+  if(.not.parallel_rows)then
+    ! A serialized OpenMP region still executes work-sharing/barrier calls
+    ! at every polynomial order. Probe workers need plain serial loops.
+    do j=count-1,1,-1
+      factor=merge(1.0_c_double,2.0_c_double,j==1)
+      do i=1,n
+        s=0
+        do k=hr(i),hr(i+1)-1
+          s=s+hv(k)*b(hc(k),a)
+        end do
+        b(i,t)=factor*s-b(i,d)+coeff(j)*x(i)
+      end do
+      temp=d;d=a;a=t;t=temp
+    end do
+    y=b(:,a)
+    return
+  end if
+!$omp parallel private(j,factor,s,k,temp)
   do j=count-1,1,-1
     factor=merge(1.0_c_double,2.0_c_double,j==1)
 !$omp do schedule(static)
@@ -91,7 +108,33 @@ recursive subroutine kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
       call kpm_local_filter(n,hr,hc,hv,nf,final,previous,current)
     end if
     previous=0
-!$omp parallel private(j,alpha,s,k,temp) if(parallel_rows)
+    if(.not.parallel_rows)then
+      do j=1,orders
+        if(leg==1)then
+          do i=1,n
+            s=0
+            do k=pr(i),pr(i+1)-1
+              s=s+pv(k)*current(pc(k))
+            end do
+            left(i,r,j)=s
+          end do
+        else
+          right(:,r,j)=current
+        end if
+        if(j==orders)exit
+        alpha=merge(1.0_c_double,2.0_c_double,j==1)
+        do i=1,n
+          s=0
+          do k=hr(i),hr(i+1)-1
+            s=s+hv(k)*current(hc(k))
+          end do
+          next_value(i)=alpha*s-previous(i)
+        end do
+        temp=>previous;previous=>current;current=>next_value;next_value=>temp
+      end do
+      cycle
+    end if
+!$omp parallel private(j,alpha,s,k,temp)
     do j=1,orders
       if(leg==1)then
 !$omp do schedule(static)
@@ -208,21 +251,22 @@ end function
 ! Two-energy current matrix-element density, Weisse et al., RMP 78, Eq.155.
 function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
     tile, gpu, hole_orders, hole, electron_orders, electron, history_ptr, moments, error, error_size, &
-    workspace_mb, operator_tag, auto_block) &
+    workspace_mb, operator_tag, auto_block, accumulate, factor, trace_mass) &
     result(status) bind(C)
   use, intrinsic :: iso_c_binding
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
   integer(c_int) :: status
-  integer(c_int), value :: n, orders, probes, tile, gpu, hole_orders, electron_orders, error_size, auto_block
-  real(c_double), value :: workspace_mb
+  integer(c_int), value :: n, orders, probes, tile, gpu, hole_orders, electron_orders, error_size, auto_block, accumulate
+  real(c_double), value :: workspace_mb, factor
+  real(c_double), intent(out) :: trace_mass
   integer(c_int64_t), value :: seed, operator_tag
   integer(c_int), intent(in) :: hr(*), hc(*), pr(*), pc(*)
   complex(c_double_complex), intent(in) :: hv(*), pv(*)
   real(c_double), intent(in) :: hole(*), electron(*)
   type(c_ptr), value :: history_ptr
   complex(c_double_complex), contiguous, pointer :: history(:,:)
-  real(c_double), intent(out) :: moments(orders, orders)
+  real(c_double), intent(inout) :: moments(orders, orders)
   character(c_char), intent(inout) :: error(*)
   complex(c_double_complex), allocatable, target :: work(:,:), beta(:,:)
   real(c_double), contiguous, pointer :: left_ri(:,:), right_ri(:,:)
@@ -232,7 +276,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
       (-1.0_c_double,0.0_c_double),(0.0_c_double,-1.0_c_double)]
   integer :: allocation_status, probe, m, j, first, width, row, batch_status
   integer(c_int64_t) :: state
-  real(c_double) :: value, emission_mass, accumulation
+  real(c_double) :: value, emission_mass, accumulation, old_mass
 #include "KpmTiming.fh"
 #ifdef KPM_WITH_CUDA
   interface
@@ -259,10 +303,22 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
   if (n < 1 .or. orders < 2 .or. probes < 1 .or. tile < 1) return
   if ((hole_orders > 0) .neqv. (electron_orders > 0)) return
   emission_mass = 0.0_c_double
+  trace_mass=0.0_c_double
+  old_mass=0.0_c_double
+  if(accumulate/=0)then
+    ! Accumulation is transactional: only the all-probe CPU batch may use it.
+    ! Status 6 requests an ordinary record without changing the target table.
+    if(gpu/=0 .or. hole_orders<=0)then
+      status=6
+      return
+    end if
+    old_mass=moments(1,1)
+  end if
   if (gpu /= 0) then
 #ifdef KPM_WITH_CUDA
     status = kpm_optical_cuda(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, tile, &
         hole_orders, hole, electron_orders, electron, history_ptr, moments, error, error_size, workspace_mb, operator_tag)
+    if(status==0)trace_mass=moments(1,1)
     if (status /= 0 .or. hole_orders>0) return
 #else
     status = 4
@@ -277,9 +333,17 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
     if(hole_orders>0 .and. n<=huge(n)/2)call batch_moments()
     if(allocation_status==0)then
       ! Batched DGEMM already normalized and validated every output column.
-      moments(1,1)=emission_mass/probes
+      trace_mass=emission_mass/probes
+      moments(1,1)=trace_mass
+      if(accumulate/=0)moments(1,1)=old_mass+factor*trace_mass
       status=batch_status
+      if(.not.ieee_is_finite(trace_mass))status=3
       if(.not.ieee_is_finite(moments(1,1)))status=3
+      call kpm_profile_add(kpm_t_opticalcpu,kpm_wall_seconds()-kpm_mark)
+      return
+    end if
+    if(accumulate/=0)then
+      status=6
       call kpm_profile_add(kpm_t_opticalcpu,kpm_wall_seconds()-kpm_mark)
       return
     end if
@@ -388,6 +452,7 @@ function kpm_optical_moments(n, hr, hc, hv, pr, pc, pv, orders, probes, seed, &
     end do
 !$omp end parallel do
   end if
+  trace_mass=moments(1,1)
   if (gpu == 0) call kpm_profile_add(kpm_t_opticalcpu, kpm_wall_seconds() - kpm_mark)
 contains
   subroutine batch_moments()
@@ -408,6 +473,7 @@ contains
     capacity=(workspace_mb*1048576.0_c_double/(16.0_c_double*n)-orders)/(2.0_c_double*orders+8)
     batch=int(min(real(probes,c_double),real(huge(n)/2/n,c_double),max(0.0_c_double,capacity)))
     if(batch<1)return
+    if(accumulate/=0 .and. batch<probes)return
     allocate(left(n,batch,orders),right(n,batch,orders),starts(n,batch),masses(batch), &
         statuses(batch),stat=allocation_status)
     if(allocation_status/=0)return
@@ -419,6 +485,7 @@ contains
     ! starting its team for narrow column slabs.
     if(outer_threads==1 .and. auto_block/=0)contract_tile=orders
     trace_scale=1.0_c_double/probes
+    if(accumulate/=0)trace_scale=factor/probes
     emission_mass=0
     invalid=0
     do first_probe=1,probes,batch
@@ -444,7 +511,7 @@ contains
         return
       end if
       emission_mass=emission_mass+sum(masses(1:width))
-      beta_factor=merge(0.0_c_double,1.0_c_double,first_probe==1)
+      beta_factor=merge(0.0_c_double,1.0_c_double,first_probe==1 .and. accumulate==0)
       mark=kpm_wall_seconds()
       ! Known single-thread BLAS: independent output columns on outer workers.
 !$omp parallel do private(columns,i,j) reduction(max:invalid) schedule(static) &

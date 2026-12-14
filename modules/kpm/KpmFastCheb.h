@@ -193,10 +193,10 @@ public:
     // own caller-owned (possibly mapped) storage. Limit FFT workers by budget.
     const double budget=o.workspace_mb*1048576.0;
     const double bins_sum=double(initial_.bins())+final_.bins();
-    const double projection_bytes=bins_sum*(sizeof(double)*double(orders_)+sizeof(Z)*double(max_rows));
-    // For moderate energy grids, a single BLAS projection is cheaper on CPU
-    // than two highly oversampled angular FFTs per orbital/probe row.
-    direct_bins_=!gpu_ && orders_>=64 && bins_sum<=4096 && projection_bytes<=0.4*budget;
+    const double projection_bytes=bins_sum*(sizeof(double)*double(orders_)+(gpu_?0.0:sizeof(Z)*double(max_rows)));
+    // Moderate grids can use analytic BLAS bin projection. GPU projected
+    // vectors are batched on device; only CPU needs a full host output here.
+    direct_bins_=orders_>=64 && bins_sum<=4096 && projection_bytes<=0.4*budget;
     const double angular_size=!gpu_ && !direct_bins_?double(transform_):0;
     const double fixed=sizeof(Z)*double(correlation_)+
         sizeof(Node)*double(initial_.edges.size()+final_.edges.size())+2.0*sizeof(double)*orders_+
@@ -229,8 +229,10 @@ public:
     if(!gpu_ && !direct_bins_)angular_plan_.reset(transform_);
     if(direct_bins_) {
       initial_basis_=bin_basis(initial_);final_basis_=bin_basis(final_);
-      projected_left_.resize(std::size_t(max_rows)*initial_.bins());
-      projected_right_.resize(std::size_t(max_rows)*final_.bins());
+      if(!gpu_) {
+        projected_left_.resize(std::size_t(max_rows)*initial_.bins());
+        projected_right_.resize(std::size_t(max_rows)*final_.bins());
+      }
     }
     total_.resize(correlation_);
     workers_.resize(threads_);
@@ -249,7 +251,8 @@ public:
   }
   double step() const {return step_;}
   int workers() const {return gpu_?0:threads_;}
-  const char* projection() const {return gpu_?"cuFFT":(direct_bins_?"BLAS bin integrals":"planned FFT");}
+  const char* projection() const {return gpu_?(direct_bins_?"cuBLAS bin integrals (cuFFT fallback)":"cuFFT"):
+      (direct_bins_?"BLAS bin integrals":"planned FFT");}
   FastChebData* gpu_data(bool reset,bool download) {
     if(!gpu_)return nullptr;
     auto& d=gpu_data_;auto& w=workers_.front();
@@ -261,6 +264,8 @@ public:
     d.initial_tail=initial_.tail;d.final_tail=final_.tail;
     d.initial_nodes=initial_.edges.data();d.final_nodes=final_.edges.data();d.jackson=jackson_.data();
     d.initial_tail_basis=initial_.tail_basis.data();d.final_tail_basis=final_.tail_basis.data();
+    d.initial_bin_basis=direct_bins_?initial_basis_.data():nullptr;
+    d.final_bin_basis=direct_bins_?final_basis_.data():nullptr;
     d.reset=reset;d.download=download;
     d.product=w.product.data();d.initial_edge=w.initial_tail.data();d.final_edge=w.final_tail.data();d.corner=&w.corner;
     return &d;

@@ -37,7 +37,7 @@ extern "C" {
 double kpm_optical_gpu_memory_mb();
 int kpm_optical_moments(int, const int*, const int*, const libMesh::Complex*,
     const int*, const int*, const libMesh::Complex*, int, int, std::int64_t,
-    int, int, int, const double*, int, const double*, void*, double*, char*, int, double, std::int64_t, int);
+    int, int, int, const double*, int, const double*, void*, double*, char*, int, double, std::int64_t, int, int, double, double*);
 int kpm_optical_vectors(int,const int*,const int*,const libMesh::Complex*,
     const int*,const int*,const libMesh::Complex*,int,int,int,int,const double*,int,const double*,
     const libMesh::Complex*,libMesh::Complex*,libMesh::Complex*,double*,char*,int,double,std::int64_t,void*);
@@ -840,6 +840,7 @@ void Kpm::solve_optics()
         }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
       });
       Tables sums;
+      bool cpu_sum=false;
       struct DeviceSums {
         bool active=false;
         ~DeviceSums(){if(active)kpm_optical_gpu_end();}
@@ -847,6 +848,10 @@ void Kpm::solve_optics()
       on_root([&]{
         for(int kind=0;kind<3;++kind)if(need[kind])
           sums[kind].assign(config.orders,0);
+        const double all_probe_bytes=16.0*dimension*(double(o.moments)*(2.0*o.probes+1)+8.0*o.probes);
+        cpu_sum=!_use_gpu && !fastcheb && !writer && sources.empty() &&
+            all_probe_bytes<=o.workspace_mb*1048576.0;
+        if(cpu_sum)Messages::info("KPM optics: accumulate CPU moments directly in weighted totals.");
         // Keep cache records byte-compatible. Device reduction is optional
         // and only used for fresh, weighted, small-H two-energy runs.
         const double fused_bytes=16.0*dimension*o.probes*(2.0*o.moments+1)+
@@ -885,7 +890,7 @@ void Kpm::solve_optics()
                   population_key(points[k].cartesian,channel,o,kind);
               const double factor=points[k].weight/(weight_sum*channels);
               if(device_sums.active)kpm_optical_gpu_select(kind,factor);
-              bool found=false;
+              bool found=false,record_reduced=false;
               for(auto& source:sources) {
                 if(!source.reader)continue;
                 const auto* old=source.reader->find(key);
@@ -910,10 +915,11 @@ void Kpm::solve_optics()
                   kpm::progress(std::string("KPM ")+weight_name(kind)+" filter orders: initial = "+
                       std::to_string(filter->initial.size())+", final = "+std::to_string(filter->final.size()));
                 }
-                moments.resize(config.orders);
+                moments.resize(cpu_sum?1:config.orders);
                 if((filter->initial.size()==1 && filter->initial.front()==0) ||
                    (filter->final.size()==1 && filter->final.front()==0)) {
                   std::fill(moments.begin(),moments.end(),0);
+                  record_reduced=cpu_sum;
                 }else {
                   // Forward and reverse estimates share the same random probes.
                   const auto random_key=optical_key(points[k].cartesian,channel);
@@ -922,16 +928,28 @@ void Kpm::solve_optics()
                   std::array<char,512> error{};
                   kpm::PhaseTimer optical_time(kpm::OpticalWall);
                   auto device_key=h_hash;device_key.add(c);device_key.add(a);
-                  const int status=fastcheb?fast_photon_record(*fast_transform,history,directory,h,p,o,*filter,
+                  double trace_mass=0;
+                  const auto two_energy_record=[&](bool reduce) {
+                    return history.run(directory,"optics",dimension,o.moments,history_budget,[&](void* data){
+                      return kpm_optical_moments(dimension,h.rows.data(),h.columns.data(),h.values.data(),
+                        p.rows.data(),p.columns.data(),p.values.data(),o.moments,o.probes,seed,tile,_use_gpu,
+                        static_cast<int>(filter->initial.size()),filter->initial.data(),
+                        static_cast<int>(filter->final.size()),filter->final.data(),
+                        data,reduce?sums[kind].data():moments.data(),error.data(),error.size(),o.workspace_mb,
+                        static_cast<std::int64_t>(device_key.value()),o.block_auto?1:0,reduce?1:0,factor,&trace_mass);
+                    });
+                  };
+                  int status=fastcheb?fast_photon_record(*fast_transform,history,directory,h,p,o,*filter,
                       seed,fast_batch,_use_gpu,history_budget,static_cast<std::int64_t>(device_key.value()),moments,error):
-                      history.run(directory,"optics",dimension,o.moments,history_budget,[&](void* data){
-                    return kpm_optical_moments(dimension,h.rows.data(),h.columns.data(),h.values.data(),
-                      p.rows.data(),p.columns.data(),p.values.data(),o.moments,o.probes,seed,tile,_use_gpu,
-                      static_cast<int>(filter->initial.size()),filter->initial.data(),
-                      static_cast<int>(filter->final.size()),filter->final.data(),
-                      data,moments.data(),error.data(),error.size(),o.workspace_mb,
-                      static_cast<std::int64_t>(device_key.value()),o.block_auto?1:0);
-                  });
+                      two_energy_record(cpu_sum);
+                  if(cpu_sum && status==6) {
+                    cpu_sum=false;moments.resize(config.orders);
+                    Messages::info("KPM optics: CPU direct accumulation unavailable; using per-record tables.");
+                    status=two_energy_record(false);
+                  }else if(cpu_sum && status==0) {
+                    moments[0]=trace_mass;record_reduced=true;
+                    kpm_profile_count(kpm::OpticalCpuReducedRecords,1);
+                  }
                   if(status)throw std::runtime_error(error[0]?error.data():
                       (status==2?"Cannot allocate KPM optical recurrence workspace.":"Non-finite or invalid KPM optical moments."));
                 }
@@ -949,8 +967,10 @@ void Kpm::solve_optics()
                 kpm::timed_cache([&] { writer->append(key,record,moments); });stored.insert(key);
               }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
               auto& target=sums[kind];
-              if(!device_sums.active || !kpm_optical_gpu_consumed())
+              if(!record_reduced && (!device_sums.active || !kpm_optical_gpu_consumed())) {
+                kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
                 kpm_optical_add(config.orders,factor,moments.data(),target.data());
+              }
               kpm::progress(std::string("KPM optics channel ")+(o.isotropic?std::string(1,"xyz"[channel]):"selected")+
                   " ("+weight_name(kind)+")"+(found?": cache hit.":(fastcheb?": photon contraction computed.":": moments computed.")));
             }

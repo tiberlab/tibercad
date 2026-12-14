@@ -23,6 +23,8 @@ struct FastChebData {
   const double* jackson=nullptr;
   const double* initial_tail_basis=nullptr;
   const double* final_tail_basis=nullptr;
+  const double* initial_bin_basis=nullptr;
+  const double* final_bin_basis=nullptr;
   bool reset=false,download=false;
   std::complex<double>* product=nullptr;
   double* initial_edge=nullptr;
