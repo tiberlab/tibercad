@@ -246,15 +246,15 @@ __device__ __forceinline__ Z group_sum(Z x) {
   }
   return x;
 }
-struct LocalH {
+template<int Entries=small_n/lanes> struct LocalH {
   int row,lane;
-  int column[small_n/lanes];
-  Z value[small_n/lanes];
+  int column[Entries];
+  Z value[Entries];
   __device__ __forceinline__ void load(int n,CsrView h) {
     row=threadIdx.x/lanes;lane=threadIdx.x%lanes;
     const int first=row<n?h.rows[row]-1:0,end=row<n?h.rows[row+1]-1:0;
 #pragma unroll
-    for(int j=0;j<small_n/lanes;++j) {
+    for(int j=0;j<Entries;++j) {
       const int p=first+lane+j*lanes;
       column[j]=p<end?h.cols[p]-1:0;
       value[j]=p<end?h.values[p]:make_cuDoubleComplex(0,0);
@@ -263,7 +263,7 @@ struct LocalH {
   __device__ __forceinline__ Z product(const Z* x) const {
     Z sum=make_cuDoubleComplex(0,0);
 #pragma unroll
-    for(int j=0;j<small_n/lanes;++j)sum=cuCadd(sum,cuCmul(value[j],x[column[j]]));
+    for(int j=0;j<Entries;++j)sum=cuCadd(sum,cuCmul(value[j],x[column[j]]));
     return group_sum(sum);
   }
   __device__ __forceinline__ Z polynomial(Z source,const double* coeff,int count,Z* scratch) const {
@@ -283,10 +283,11 @@ struct LocalH {
   }
 };
 
+template<int Entries=small_n/lanes>
 __device__ __forceinline__ void optical_local(int n,int orders,int stride,CsrView h,CsrView p,
     const Z* seeds,const double* initial,int ni,const double* final,int nf,Z* left,Z* right,double* mass,
     int probe,Z* scratch,double* weights) {
-  LocalH a;a.load(n,h);
+  LocalH<Entries> a;a.load(n,h);
   const int r=a.row,l=a.lane,base=probe*n;
   const Z zero=make_cuDoubleComplex(0,0);
   Z start=r<n?seeds[base+r]:zero;
@@ -327,13 +328,15 @@ __device__ __forceinline__ void optical_local(int n,int orders,int stride,CsrVie
   }
 }
 
+template<int Entries>
 __global__ void __launch_bounds__(512) optical_probe(int n,int orders,int stride,CsrView h,CsrView p,
     const Z* seeds,const double* initial,int ni,const double* final,int nf,Z* left,Z* right,double* mass) {
   __shared__ Z scratch[3*small_n];
   __shared__ double weights[small_n];
-  optical_local(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass,int(blockIdx.x),scratch,weights);
+  optical_local<Entries>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass,int(blockIdx.x),scratch,weights);
 }
 struct BatchView {CsrView h,p;const double *initial,*final;int ni,nf;};
+template<int Entries>
 __global__ void __launch_bounds__(512) optical_records(int n,int orders,int probes,int pitch,const BatchView* records,
     const Z* seeds,Z* left,Z* right,double* mass) {
   __shared__ Z scratch[3*small_n];
@@ -341,9 +344,78 @@ __global__ void __launch_bounds__(512) optical_records(int n,int orders,int prob
   const int job=blockIdx.x/probes,probe=blockIdx.x%probes,stride=n*probes;
   const auto& d=records[job];
   const auto offset=std::size_t(job)*stride*(pitch?1:orders);
-  optical_local(n,orders,pitch?pitch:stride,d.h,d.p,seeds+std::size_t(job)*stride,d.initial,d.ni,d.final,d.nf,
+  optical_local<Entries>(n,orders,pitch?pitch:stride,d.h,d.p,seeds+std::size_t(job)*stride,d.initial,d.ni,d.final,d.nf,
       left+offset,right+offset,mass+std::size_t(job)*probes,probe,scratch,weights);
 }
+// Cache enough entries for the longest actual CSR row. Never truncate a
+// row to fit a smaller specialization; the generic CSR path has no row cap.
+int optical_cache_entries(int maximum_row) {
+  if(maximum_row<0 || maximum_row>small_n)throw std::runtime_error("Invalid fused optical CSR row length");
+  return std::max(1,(maximum_row+lanes-1)/lanes);
+}
+int optical_maximum_row(int n,const int* rows) {
+  int maximum=0;
+  for(int row=0;row<n;++row) {
+    const int count=rows[row+1]-rows[row];
+    if(count<0 || count>n)throw std::runtime_error("Optical CSR rows must be sorted and coalesced");
+    maximum=std::max(maximum,count);
+  }
+  return maximum;
+}
+template<int Entries> int optical_record_residency(int threads,bool report) {
+  int resident=0;
+  const auto kernel=reinterpret_cast<const void*>(optical_records<Entries>);
+  cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,kernel,threads,0));
+  if(report) {
+    cudaFuncAttributes attributes{};cuda_check(cudaFuncGetAttributes(&attributes,kernel));
+    kpm_profile_max(kpm::OpticalGpuBatchResidentBlocks,resident);
+    kpm_profile_max(kpm::OpticalGpuMaxRegisters,attributes.numRegs);
+    if(Entries<small_n/lanes)kpm_profile_count(kpm::OpticalGpuNarrowCacheBatches,1);
+  }
+  return resident;
+}
+int optical_record_residency(int n,int maximum_row,bool report) {
+  const int threads=32*((n*lanes+31)/32);
+  switch(optical_cache_entries(maximum_row)) {
+    case 1:return optical_record_residency<1>(threads,report);
+    case 2:return optical_record_residency<2>(threads,report);
+    case 4:return optical_record_residency<4>(threads,report);
+    case 3:return optical_record_residency<3>(threads,report);
+    case 5:return optical_record_residency<5>(threads,report);
+    case 6:return optical_record_residency<6>(threads,report);
+    case 7:return optical_record_residency<7>(threads,report);
+    default:return optical_record_residency<8>(threads,report);
+  }
+}
+void launch_optical_records(int n,int orders,int probes,int count,int maximum_row,int pitch,
+    const BatchView* records,const Z* seeds,Z* left,Z* right,double* mass,cudaStream_t q) {
+  const int threads=32*((n*lanes+31)/32);
+  switch(optical_cache_entries(maximum_row)) {
+    case 1:optical_records<1><<<count*probes,threads,0,q>>>(n,orders,probes,pitch,records,seeds,left,right,mass);break;
+    case 2:optical_records<2><<<count*probes,threads,0,q>>>(n,orders,probes,pitch,records,seeds,left,right,mass);break;
+    case 4:optical_records<4><<<count*probes,threads,0,q>>>(n,orders,probes,pitch,records,seeds,left,right,mass);break;
+    case 3:optical_records<3><<<count*probes,threads,0,q>>>(n,orders,probes,pitch,records,seeds,left,right,mass);break;
+    case 5:optical_records<5><<<count*probes,threads,0,q>>>(n,orders,probes,pitch,records,seeds,left,right,mass);break;
+    case 6:optical_records<6><<<count*probes,threads,0,q>>>(n,orders,probes,pitch,records,seeds,left,right,mass);break;
+    case 7:optical_records<7><<<count*probes,threads,0,q>>>(n,orders,probes,pitch,records,seeds,left,right,mass);break;
+    default:optical_records<8><<<count*probes,threads,0,q>>>(n,orders,probes,pitch,records,seeds,left,right,mass);break;
+  }
+}
+void launch_optical_probe(int n,int orders,int stride,int probes,int maximum_row,CsrView h,CsrView p,
+    const Z* seeds,const double* initial,int ni,const double* final,int nf,Z* left,Z* right,double* mass,cudaStream_t q) {
+  const int threads=32*((n*lanes+31)/32);
+  switch(optical_cache_entries(maximum_row)) {
+    case 1:optical_probe<1><<<probes,threads,0,q>>>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass);break;
+    case 2:optical_probe<2><<<probes,threads,0,q>>>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass);break;
+    case 4:optical_probe<4><<<probes,threads,0,q>>>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass);break;
+    case 3:optical_probe<3><<<probes,threads,0,q>>>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass);break;
+    case 5:optical_probe<5><<<probes,threads,0,q>>>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass);break;
+    case 6:optical_probe<6><<<probes,threads,0,q>>>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass);break;
+    case 7:optical_probe<7><<<probes,threads,0,q>>>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass);break;
+    default:optical_probe<8><<<probes,threads,0,q>>>(n,orders,stride,h,p,seeds,initial,ni,final,nf,left,right,mass);break;
+  }
+}
+
 void probe_stream(std::vector<Z>& start,std::int64_t seed,int n,bool complete) {
   std::uint64_t state=static_cast<std::uint64_t>(seed);if(!state)state=1;
   const Z phases[4]={{1,0},{0,1},{-1,0},{0,-1}};
@@ -626,7 +698,7 @@ __global__ void __launch_bounds__(512) carrier_probe(int n,int steps,CsrView h,c
     const double* coeff,int orders,Z* history,double* diag,double* off,double* mass,int* counts) {
   __shared__ Z scratch[3*small_n],projection[small_n];
   __shared__ double parts[small_n],norm;
-  LocalH a;a.load(n,h);
+  LocalH<> a;a.load(n,h);
   const int r=a.row,l=a.lane,probe=blockIdx.x;
   const Z zero=make_cuDoubleComplex(0,0);
   const Z original=r<n?seeds[probe*n+r]:zero;
@@ -1152,7 +1224,7 @@ extern "C" int kpm_optical_cuda_stream(int n,int orders,int probes,const kpm::Op
   }
 }
 
-extern "C" int kpm_optical_cuda_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast) {
+extern "C" int kpm_optical_cuda_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int maximum_row) {
   try {
     if(n<1 || n>small_n || orders<2 || probes<1 || probes>std::numeric_limits<int>::max()/(2*n))return 1;
     auto& c=get_context();
@@ -1161,11 +1233,14 @@ extern "C" int kpm_optical_cuda_batch_capacity(int n,int orders,int probes,doubl
     const double reserve=sizeof(int)+6.0*kpm::optical_batch_max_filter*sizeof(double)+
         (fast?0.35*workspace_mb*1048576.0:sizeof(double)*(double(orders)*orders+67));
     const double budget=std::min(0.7*double(available),workspace_mb*1048576.0-c.sum_bytes)-reserve;
-    const int threads=32*((n*lanes+31)/32);
-    int resident=0;cuda_check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,optical_records,threads,0));
+    const int resident=optical_record_residency(n,maximum_row,false);
     if(resident<1)return 1;
-    kpm_profile_max(kpm::OpticalGpuBatchResidentBlocks,resident);
-    const int desired=int(std::min({64LL,(static_cast<long long>(resident)*property.multiProcessorCount+probes-1)/probes,
+    // optical_records is an ordinary launch, not a grid-synchronizing
+    // cooperative kernel. Occupancy limits simultaneous residency only.
+    // Queue two resident waves so rounding to whole records and differing
+    // filter lengths do not leave every launch with a mostly empty tail.
+    const auto queued_ctas=2LL*resident*property.multiProcessorCount;
+    const int desired=int(std::min({64LL,(queued_ctas+probes-1)/probes,
         std::numeric_limits<int>::max()/(2LL*n*probes)}));
     if(desired<2 || budget<2*BatchBuffers::record_bytes(n,orders,probes))return 1;
     return std::min(desired,int(std::min(double(desired),std::floor(budget/BatchBuffers::record_bytes(n,orders,probes)))));
@@ -1188,12 +1263,14 @@ extern "C" int kpm_optical_cuda_batch(int n,int orders,int probes,int capacity,i
     StreamFence fence{q,nullptr};(void)fence;
     const bool fast=plan!=nullptr;
     const auto table_count=std::size_t(orders)*orders,stride=std::size_t(n)*probes;
+    int maximum_row=0;
     for(int j=0;j<count;++j) {
       const auto& d=input[j];
       if(!d.hr || !d.hc || !d.hv || !d.pr || !d.pc || !d.pv || !d.initial || !d.final ||
           d.ni<1 || d.nf<1 || d.ni>kpm::optical_batch_max_filter || d.nf>kpm::optical_batch_max_filter ||
           d.hr[n]<1 || d.hr[n]>n*n+1 || d.pr[n]<1 || d.pr[n]>n*n+1 ||
           d.kind<0 || d.kind>=3 || !std::isfinite(d.factor))return 6;
+      maximum_row=std::max(maximum_row,optical_maximum_row(n,d.hr));
       if(!fast && (c.sum_count!=table_count || !c.sums[d.kind]))return 6;
     }
     const double required=capacity*BatchBuffers::record_bytes(n,orders,probes)+sizeof(int)+
@@ -1241,11 +1318,12 @@ extern "C" int kpm_optical_cuda_batch(int n,int orders,int probes,int capacity,i
     b.hv.put(b.host_hv.data(),std::size_t(count)*n*n,q);b.pv.put(b.host_pv.data(),std::size_t(count)*n*n,q);
     b.seeds.put(b.host_seeds.data(),std::size_t(count)*stride,q);b.records.put(b.host_records.data(),count,q);
     if(!fast)b.factors.put(b.host_factors.data(),count,q);
-    timing.end();setup.stop();
+    timing.end();
+    optical_record_residency(n,maximum_row,true);setup.stop();
     timing.begin(kpm::OpticalGpuVectors,kpm::GpuKernels);
     launched=true; // No serial retry is permitted after this point.
-    optical_records<<<count*probes,32*((n*lanes+31)/32),0,q>>>(n,orders,probes,fast?0:int(stride)*count,b.records.p,
-        b.seeds.p,b.left.p,b.right.p,b.mass.p);
+    launch_optical_records(n,orders,probes,count,maximum_row,fast?0:int(stride)*count,b.records.p,
+        b.seeds.p,b.left.p,b.right.p,b.mass.p,q);
     cuda_check(cudaGetLastError());timing.end();timing.begin(kpm::GpuDownload);
     cuda_check(cudaMemcpyAsync(b.norms.data(),b.mass.p,std::size_t(count)*probes*sizeof(double),cudaMemcpyDeviceToHost,q));
     timing.end();timing.collect(); // Recycle events before FastCheb's timeline.
@@ -1354,7 +1432,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
     const int result_columns=batch_budget>=histories_bytes+column_bytes?
         int(std::min(double(orders),std::floor((batch_budget-histories_bytes)/column_bytes))):0;
     if(probes<=std::numeric_limits<int>::max()/(2LL*n) && result_columns>0 && hole_orders>0 && electron_orders>0) {
-      const int stride=n*probes,threads=n<=small_n?32*((n*lanes+31)/32):256;
+      const int stride=n*probes;
       if(context.small && !context.small->matches(n,orders,probes,false,result_columns)) {
         delete context.small;context.small=nullptr;
       }
@@ -1379,8 +1457,9 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
       timing.end();timing.begin(kpm::OpticalGpuVectors,kpm::GpuKernels);
       cuda_check(cudaMemsetAsync(invalid.p,0,sizeof(int),q));
       long long vector_launches=1;
-      if(n<=small_n)optical_probe<<<probes,threads,0,q>>>(n,orders,stride,view(h),view(*context.small->optical),seeds.p,
-          initial,hole_orders,final,electron_orders,left.p,right.p,mass.p);
+      if(n<=small_n)launch_optical_probe(n,orders,stride,probes,optical_maximum_row(n,hr),
+          view(h),view(*context.small->optical),seeds.p,initial,hole_orders,final,electron_orders,
+          left.p,right.p,mass.p,q);
       else vector_launches=block_optical(context,n,probes,orders,view(h),view(*context.small->optical),seeds.p,
           initial,hole_orders,final,electron_orders,context.small->block_work.p,left.p,right.p,mass.p);
       cuda_check(cudaGetLastError());
@@ -1676,10 +1755,9 @@ extern "C" int kpm_optical_vectors_cuda(int n,const int* hr,const int* hc,const 
       const auto* ci=b.filter(initial,ni,q);const auto* cf=b.filter(final,nf,q);
       b.seeds.put(starts,stride,q);
       timing.end();timing.begin(kpm::OpticalGpuVectors,kpm::GpuKernels);
-      const int threads=n<=small_n?32*((n*lanes+31)/32):256;
       long long vector_launches=1;
-      if(n<=small_n)optical_probe<<<batch,threads,0,q>>>(n,orders,int(stride),view(h),view(*b.optical),b.seeds.p,
-          ci,ni,cf,nf,b.left.p,b.right.p,b.mass.p);
+      if(n<=small_n)launch_optical_probe(n,orders,int(stride),batch,optical_maximum_row(n,hr),
+          view(h),view(*b.optical),b.seeds.p,ci,ni,cf,nf,b.left.p,b.right.p,b.mass.p,q);
       else vector_launches=block_optical(context,n,batch,orders,view(h),view(*b.optical),b.seeds.p,
           ci,ni,cf,nf,b.block_work.p,b.left.p,b.right.p,b.mass.p);
       cuda_check(cudaGetLastError());

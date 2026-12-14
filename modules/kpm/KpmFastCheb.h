@@ -7,10 +7,13 @@
 #include <array>
 #include <cstddef>
 #include <iterator>
+#include <new>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
+extern "C" void kpm_fastcheb_project_ld(int rows,int leading,int orders,int bins,
+    const void* coefficients,const double* basis,void* result);
 extern "C" void kpm_fastcheb_project(int rows,int orders,int bins,
     const void* coefficients,const double* basis,void* result);
 namespace kpm {
@@ -82,6 +85,7 @@ class FastCheb {
     bool invalid=false;
   };
   int orders_,threads_=1;
+  double projection_limit_bytes_=0;
   bool gpu_=false,direct_bins_=false;
   FastChebData gpu_data_;
   double center_,half_,step_,photon_start_,photon_step_,workspace_bytes_;
@@ -218,6 +222,10 @@ public:
     for(int m=1;m<orders_;++m)
       jackson_[m]=((orders_-m+1)*std::cos(m*angle)+std::sin(m*angle)*cot)/(orders_+1);
     if(gpu_)threads_=1;
+    if(!gpu_ && direct_bins_) {
+      const double vectors=sizeof(Z)*double(max_rows)*bins_sum;
+      projection_limit_bytes_=std::max(vectors,budget-fixed+vectors-threads_*per_worker);
+    }
     for(auto* g:{&initial_,&final_})if(g->tail>0) {
       g->tail_basis.resize(orders_);
       const double lo=g->edges[g->full].theta,hi=g->edges.back().theta;
@@ -279,12 +287,48 @@ public:
       std::fill(w.final_tail.begin(),w.final_tail.end(),0);w.corner=0;w.invalid=false;
     }
   }
-  void add(int rows,const Z* left,const Z* right) {
-    if(direct_bins_) {
-      PhaseTimer projection(FastChebProjection);(void)projection;
-      kpm_fastcheb_project(rows,orders_,initial_.bins(),left,initial_basis_.data(),projected_left_.data());
-      kpm_fastcheb_project(rows,orders_,final_.bins(),right,final_basis_.data(),projected_right_.data());
+  void ensure_projection(int rows) {
+    if(sizeof(Z)*double(rows)*(double(initial_.bins())+final_.bins())>projection_limit_bytes_)
+      throw std::runtime_error("FastCheb projected vectors exceed the CPU workspace.");
+    const auto ni=std::size_t(rows)*initial_.bins(),nf=std::size_t(rows)*final_.bins();
+    if(projected_left_.size()>=ni && projected_right_.size()>=nf)return;
+    // No projected data need survive a resize between batches. Free first,
+    // avoiding a transient old+new allocation near the workspace limit.
+    std::vector<Z>().swap(projected_left_);std::vector<Z>().swap(projected_right_);
+    projected_left_.resize(ni);projected_right_.resize(nf);
+  }
+  bool project_batch(int rows,const Z* left,const Z* right) {
+    if(gpu_ || !direct_bins_ || rows<1 || rows>std::numeric_limits<int>::max()/2)return false;
+    const double need=sizeof(Z)*double(rows)*(double(initial_.bins())+final_.bins());
+    if(need>projection_limit_bytes_)return false;
+    try {ensure_projection(rows);}
+    catch(const std::bad_alloc&) {
+      std::vector<Z>().swap(projected_left_);std::vector<Z>().swap(projected_right_);return false;
     }
+    PhaseTimer projection(FastChebProjection);(void)projection;
+    kpm_fastcheb_project(rows,orders_,initial_.bins(),left,initial_basis_.data(),projected_left_.data());
+    kpm_fastcheb_project(rows,orders_,final_.bins(),right,final_basis_.data(),projected_right_.data());
+    kpm_profile_count(FastChebCpuProjectionBatches,1);
+    kpm_profile_count(FastChebCpuProjectionGemms,2);
+    return true;
+  }
+  void add(int rows,const Z* left,const Z* right,int leading=0,int projection_pitch=0,int projection_offset=0) {
+    if(!leading)leading=rows;
+    if(leading<rows || rows<1 || leading>std::numeric_limits<int>::max()/2 || projection_pitch<0 ||
+        (projection_pitch && (!direct_bins_ || projection_offset<0 || rows>projection_pitch-projection_offset)))
+      throw std::runtime_error("Invalid FastCheb history/projection layout.");
+    if(projection_pitch && (projected_left_.size()<std::size_t(projection_pitch)*initial_.bins() ||
+        projected_right_.size()<std::size_t(projection_pitch)*final_.bins()))
+      throw std::runtime_error("Incomplete FastCheb batch projection.");
+    if(direct_bins_ && !projection_pitch) {
+      PhaseTimer projection(FastChebProjection);(void)projection;
+      ensure_projection(rows);
+      kpm_fastcheb_project_ld(rows,leading,orders_,initial_.bins(),left,initial_basis_.data(),projected_left_.data());
+      kpm_fastcheb_project_ld(rows,leading,orders_,final_.bins(),right,final_basis_.data(),projected_right_.data());
+      kpm_profile_count(FastChebCpuProjectionGemms,2);
+    }
+    const int projected_leading=projection_pitch?projection_pitch:rows;
+    const int projected_first=projection_pitch?projection_offset:0;
     const int blocks=1+(rows-1)/rows_per_block;
 #pragma omp parallel for schedule(static) num_threads(threads_)
     for(int block=0;block<blocks;++block) {
@@ -297,7 +341,7 @@ public:
       // Transpose eight neighboring rows together, so a mapped history is
       // read in useful cache lines rather than one strided scalar at a time.
       for(int m=0;m<orders_;++m)for(int r=0;r<count;++r) {
-        const Z a=left[std::size_t(m)*rows+first+r],b=right[std::size_t(m)*rows+first+r];
+        const Z a=left[std::size_t(m)*leading+first+r],b=right[std::size_t(m)*leading+first+r];
         if(!direct_bins_) {
           w.left_coeff[std::size_t(r)*orders_+m]=a;
           w.right_coeff[std::size_t(r)*orders_+m]=b;
@@ -309,8 +353,8 @@ public:
         if(direct_bins_) {
           std::fill(w.left.begin(),w.left.end(),Z{});
           std::fill(w.right.begin(),w.right.end(),Z{});
-          for(int j=0;j<initial_.bins();++j)w.left[j]=projected_left_[std::size_t(j)*rows+first+r];
-          for(int j=0;j<final_.bins();++j)w.right[j]=projected_right_[std::size_t(j)*rows+first+r];
+          for(int j=0;j<initial_.bins();++j)w.left[j]=projected_left_[std::size_t(j)*projected_leading+projected_first+first+r];
+          for(int j=0;j<final_.bins();++j)w.right[j]=projected_right_[std::size_t(j)*projected_leading+projected_first+first+r];
         }else {
           bins(w.left_coeff.data()+std::size_t(r)*orders_,initial_,w,w.left);
           bins(w.right_coeff.data()+std::size_t(r)*orders_,final_,w,w.right);

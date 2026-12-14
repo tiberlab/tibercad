@@ -804,6 +804,24 @@ subroutine kpm_fastcheb_project(rows,orders,bins,coefficients,basis,result) bind
   integer(c_int),value :: rows,orders,bins
   real(c_double),intent(in) :: coefficients(2*rows,orders),basis(orders,bins)
   real(c_double),intent(out) :: result(2*rows,bins)
+  interface
+    subroutine kpm_fastcheb_project_ld(rows,leading,orders,bins,coefficients,basis,result) bind(C)
+      import c_int,c_double
+      integer(c_int),value :: rows,leading,orders,bins
+      real(c_double),intent(in) :: coefficients(2*leading,orders),basis(orders,bins)
+      real(c_double),intent(out) :: result(2*rows,bins)
+    end subroutine
+  end interface
+  call kpm_fastcheb_project_ld(rows,rows,orders,bins,coefficients,basis,result)
+end subroutine
+
+! A record view may have a larger leading dimension than its active rows.
+subroutine kpm_fastcheb_project_ld(rows,leading,orders,bins,coefficients,basis,result) bind(C)
+  use, intrinsic :: iso_c_binding
+  implicit none
+  integer(c_int),value :: rows,leading,orders,bins
+  real(c_double),intent(in) :: coefficients(2*leading,orders),basis(orders,bins)
+  real(c_double),intent(out) :: result(2*rows,bins)
   integer :: workers,tile,first,count
   interface
     function kpm_blas_outer_threads() result(threads) bind(C)
@@ -817,7 +835,7 @@ subroutine kpm_fastcheb_project(rows,orders,bins,coefficients,basis,result) bind
 !$omp parallel do private(count) schedule(static) num_threads(workers) if(workers>1)
   do first=1,bins,tile
     count=min(tile,bins-first+1)
-    call dgemm('N','N',2*rows,count,orders,1.0_c_double,coefficients,2*rows,basis(1,first),orders, &
+    call dgemm('N','N',2*rows,count,orders,1.0_c_double,coefficients,2*leading,basis(1,first),orders, &
         0.0_c_double,result(1,first),2*rows)
   end do
 !$omp end parallel do

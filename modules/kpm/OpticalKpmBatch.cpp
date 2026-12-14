@@ -76,10 +76,17 @@ struct Buffers {
 };
 thread_local std::unique_ptr<Buffers> storage;
 }
-extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace_mb,int fast) {
+extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace_mb,int fast,int weights) {
   if(n<1 || m<2 || r<1 || !std::isfinite(workspace_mb) || workspace_mb<=0)return 1;
   const int workers=cpu_threads();
-  const auto desired=std::max(2LL,2*((static_cast<long long>(workers)+r-1)/r));
+  auto desired=std::max(2LL,2*((static_cast<long long>(workers)+r-1)/r));
+  if(!fast) {
+    // A longer reduction amortizes repeatedly reading/writing a large M*M
+    // output. This is a geometry target, always bounded by actual memory.
+    const auto inner=std::min(static_cast<long long>(m),std::max(2048LL,128LL*workers));
+    const auto rows=2LL*n*r,per_weight=(inner+rows-1)/rows;
+    desired=std::max(desired,per_weight*std::max(1,std::min(3,weights)));
+  }
   const double budget=(fast?0.2:0.85)*workspace_mb*1048576.0;
   const auto max_blas=std::numeric_limits<int>::max()/2/n/r;
   if(max_blas<2 || budget<batch_bytes(n,m,r,2))return 1;
@@ -89,7 +96,7 @@ extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace
 extern "C" void kpm_optical_cpu_batch_release(){storage.reset();}
 extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
     const kpm::OpticalBatchRecord* records,double workspace_mb,int photon,double* const* totals,
-    kpm::OpticalCpuConsumer consume,void* state,char* error,int error_size) {
+    kpm::OpticalCpuPrepare prepare,void* prepare_state,kpm::OpticalCpuConsumer consume,void* state,char* error,int error_size) {
   bool started=false;
   try {
     if(n<1 || m<2 || r<1 || capacity<2 || count<1 || count>capacity ||
@@ -137,21 +144,20 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
         // Records are staged sequentially, then contracted together.
         for(int slot=0;slot<count;++slot) {
           const auto& d=records[b.order[slot]];
-          const auto offset=std::size_t(slot)*stride*(fast?m:1);
+          const auto offset=std::size_t(slot)*stride;
           const int status=kpm_optical_cpu_block(n,d.hr,d.hc,d.hv,d.pr,d.pc,d.pv,m,
-              fast?r:tasks,r,d.ni,d.initial,d.nf,d.final,
+              tasks,r,d.ni,d.initial,d.nf,d.final,
               b.starts.data()+std::size_t(slot)*stride,b.left.data()+offset,b.right.data()+offset,b.mass.data()+slot*r);
           std::fill(b.status.begin()+slot*r,b.status.begin()+(slot+1)*r,status);
         }
       }else {
 #pragma omp parallel for schedule(dynamic,1) num_threads(workers)
         for(int task=0;task<tasks;++task) {
-          const int slot=task/r,probe=task%r;
+          const int slot=task/r;
           const auto& d=records[b.order[slot]];
-          const auto offset=fast?std::size_t(slot)*stride*m:std::size_t(0);
           b.status[task]=kpm_optical_cpu_probe(n,d.hr,d.hc,d.hv,d.pr,d.pc,d.pv,m,
-              fast?r:tasks,fast?probe+1:task+1,d.ni,d.initial,d.nf,d.final,
-              b.starts.data()+std::size_t(task)*n,b.left.data()+offset,b.right.data()+offset,&b.mass[task]);
+              tasks,task+1,d.ni,d.initial,d.nf,d.final,
+              b.starts.data()+std::size_t(task)*n,b.left.data(),b.right.data(),&b.mass[task]);
         }
       }
     }
@@ -159,6 +165,7 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
       throw std::runtime_error("Cannot allocate optical CPU probe workspace");
     for(int task=0;task<tasks;++task)if(!std::isfinite(b.mass[task]))
       throw std::runtime_error("Non-finite optical CPU batch trace norm");
+    if(fast && prepare)prepare(count,int(stride),b.left.data(),b.right.data(),prepare_state);
     if(!fast) {
       kpm::PhaseTimer cpu(kpm::OpticalCpu),contract(kpm::OpticalCpuContract);
       (void)cpu;(void)contract;
@@ -203,7 +210,7 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
       const int slot=b.inverse[j];double mass=0;
       for(int probe=0;probe<r;++probe)mass+=b.mass[slot*r+probe];
       if(!std::isfinite(mass))throw std::runtime_error("Non-finite optical CPU batch mass sum");
-      const auto offset=fast?std::size_t(slot)*stride*m:std::size_t(0);
+      const auto offset=std::size_t(slot)*stride;
       consume(j,mass,fast?b.left.data()+offset:nullptr,fast?b.right.data()+offset:nullptr,state);
     }
     kpm_profile_count(kpm::OpticalCpuRecordBatches,1);

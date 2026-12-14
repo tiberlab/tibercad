@@ -931,11 +931,23 @@ void Kpm::solve_optics()
           (*static_cast<decltype(consume)*>(state))(index,mass);
         };
         std::array<char,512> error{};
+        int cpu_pitch=0;
+        bool cpu_projected=false;
+        auto cpu_prepare=[&](int count,int rows,const void* left,const void* right){
+          kpm::PhaseTimer fft(kpm::FastChebTransform);
+          cpu_pitch=count*rows;
+          cpu_projected=fast_transform->project_batch(cpu_pitch,
+              static_cast<const Complex*>(left),static_cast<const Complex*>(right));
+        };
+        const kpm::OpticalCpuPrepare cpu_prepare_callback=[](int count,int rows,const void* left,const void* right,void* state){
+          (*static_cast<decltype(cpu_prepare)*>(state))(count,rows,left,right);
+        };
         auto cpu_consume=[&](int index,double mass,const void* left,const void* right){
           if(fastcheb) {
             kpm::PhaseTimer fft(kpm::FastChebTransform);
             fast_transform->reset();fast_transform->add(dimension*o.probes,
-                static_cast<const Complex*>(left),static_cast<const Complex*>(right));
+                static_cast<const Complex*>(left),static_cast<const Complex*>(right),
+                cpu_pitch,cpu_projected?cpu_pitch:0,index*dimension*o.probes);
             kpm_profile_count(kpm::FastChebRows,static_cast<long long>(dimension)*o.probes);
           }
           consume(index,mass);
@@ -950,7 +962,8 @@ void Kpm::solve_optics()
                 records.data(),o.workspace_mb,fastcheb?fast_transform->gpu_data(true,true):nullptr,
                 callback,&consume,error.data(),int(error.size())):
             kpm_optical_cpu_batch(dimension,o.moments,o.probes,batch_capacity,int(pending.size()),
-                records.data(),o.workspace_mb,fastcheb?1:0,targets.data(),cpu_callback,&cpu_consume,
+                records.data(),o.workspace_mb,fastcheb?1:0,targets.data(),
+                fastcheb?cpu_prepare_callback:nullptr,&cpu_prepare,cpu_callback,&cpu_consume,
                 error.data(),int(error.size()));
         if(status==6) {
           // No contraction/callback has run: replay every queued record exactly
@@ -984,12 +997,13 @@ void Kpm::solve_optics()
         }else if(status)throw std::runtime_error(error[0]?error.data():"Optical record batch failed.");
         pending.clear();pending_bytes=0;
       };
-      on_root([&]{
+      const auto configure_batches=[&](int maximum_row){
         if(!writer && sources.empty() &&
             (!_use_gpu || (dimension<=64 && (fastcheb || device_sums.active)))) {
           batch_capacity=_use_gpu?
-              kpm_optical_gpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0):
-              kpm_optical_cpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0);
+              kpm_optical_gpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0,maximum_row):
+              kpm_optical_cpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0,
+                  int(std::count(need.begin(),need.end(),true)));
           // Do not reserve a full batch for a smaller requested mesh.
           const auto requested=std::min<std::size_t>(batch_capacity,points.size())*channels*
               std::count(need.begin(),need.end(),true);
@@ -1000,7 +1014,8 @@ void Kpm::solve_optics()
               " record batch capacity = "+std::to_string(batch_capacity)+
               (_use_gpu?"; recurrences share one launch.":"; record/probe tasks share one CPU team."));
         }
-      });
+      };
+      on_root([&]{if(!_use_gpu)configure_batches(0);});
       for(std::size_t k=0;k<points.size();++k) {
         OpticalMatrix h;kpm::Fingerprint h_hash;double c=0,a=0;
         if(k==0 && !refresh_first) {
@@ -1008,6 +1023,11 @@ void Kpm::solve_optics()
         }else read_h(points[k].cartesian,h,h_hash,c,a);
         on_root([&]{
           if(h.n!=dimension)throw std::runtime_error("Hamiltonian dimension changed across the optical k-grid.");
+          if(k==0 && _use_gpu && dimension<=64) {
+            int maximum_row=0;
+            for(int row=0;row<dimension;++row)maximum_row=std::max(maximum_row,h.rows[row+1]-h.rows[row]);
+            configure_batches(maximum_row);
+          }
           minimum_resolution=std::min(minimum_resolution,pi*a/o.moments);
           maximum_resolution=std::max(maximum_resolution,pi*a/o.moments);
           std::ostringstream line;line<<"KPM optics k-point ("<<points[k].scaled(0)<<", "<<points[k].scaled(1)<<", "

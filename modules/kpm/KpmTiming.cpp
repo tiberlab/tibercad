@@ -28,7 +28,7 @@ extern "C" int kpm_optical_cuda_download(int,double*);
 extern "C" void kpm_optical_cuda_end();
 extern "C" int kpm_optical_cuda_stream(int,int,int,const kpm::OpticalBatchRecord*,double,
     const kpm::FastChebData*,double*,char*,int);
-extern "C" int kpm_optical_cuda_batch_capacity(int,int,int,double,int);
+extern "C" int kpm_optical_cuda_batch_capacity(int,int,int,double,int,int);
 extern "C" int kpm_optical_cuda_batch(int,int,int,int,int,const kpm::OpticalBatchRecord*,double,
     const kpm::FastChebData*,kpm::OpticalBatchConsumer,void*,char*,int);
 extern "C" void kpm_optical_cuda_batch_release();
@@ -111,11 +111,11 @@ extern "C" int kpm_optical_gpu_stream(int n,int orders,int probes,const kpm::Opt
   (void)plan;(void)trace_mass;(void)error;(void)error_size;return 6;
 #endif
 }
-extern "C" int kpm_optical_gpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast) {
+extern "C" int kpm_optical_gpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int maximum_row) {
 #ifdef KPM_WITH_CUDA
-  return kpm_optical_cuda_batch_capacity(n,orders,probes,workspace_mb,fast);
+  return kpm_optical_cuda_batch_capacity(n,orders,probes,workspace_mb,fast,maximum_row);
 #else
-  (void)n;(void)orders;(void)probes;(void)workspace_mb;(void)fast;return 1;
+  (void)n;(void)orders;(void)probes;(void)workspace_mb;(void)fast;(void)maximum_row;return 1;
 #endif
 }
 extern "C" int kpm_optical_gpu_batch(int n,int orders,int probes,int capacity,int count,
@@ -275,7 +275,9 @@ std::vector<std::string> kpm::timing_report() {
     std::ostringstream s;s<<"KPM CUDA optical record batches: batches="<<counts[OpticalRecordBatches]
         <<", records="<<counts[OpticalBatchedRecords]<<", max records/batch="<<counts[OpticalMaxBatchRecords]
         <<", max probe CTAs/launch="<<counts[OpticalMaxBatchBlocks]
-        <<", resident CTAs/SM="<<counts[OpticalGpuBatchResidentBlocks]
+        <<", max resident CTAs/SM="<<counts[OpticalGpuBatchResidentBlocks]
+        <<", max registers/thread="<<counts[OpticalGpuMaxRegisters]
+        <<", reduced-CSR-cache batches="<<counts[OpticalGpuNarrowCacheBatches]
         <<", grouped GEMMs="<<counts[OpticalGpuGroupedGemms];result.push_back(s.str());
   }
   if(counts[OpticalBlockRecords] || counts[OpticalStreamRecords]) {
@@ -296,6 +298,10 @@ std::vector<std::string> kpm::timing_report() {
   if(times[FastChebTransform])
     line("KPM FastCheb projection/FFT/correlation (included in optical/CUDA times): ",
         {{"seconds",times[FastChebTransform]},{"orbital/probe rows",double(counts[FastChebRows])}});
+  if(counts[FastChebCpuProjectionBatches]) {
+    std::ostringstream s;s<<"KPM FastCheb CPU grouped projection: batches="<<counts[FastChebCpuProjectionBatches]
+        <<", projection GEMM groups="<<counts[FastChebCpuProjectionGemms];result.push_back(s.str());
+  }
   if(times[FastChebProjection])
     line("KPM FastCheb CPU bin projection (s, included above): ",{{"BLAS",times[FastChebProjection]}});
   if(times[OpticalGpuVectors] || times[OpticalGpuContract] || times[FastChebGpuProjection])

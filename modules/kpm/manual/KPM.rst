@@ -987,9 +987,25 @@ tables. Saving/loading cache records retains the ordinary per-record path.
 Small-H optical runs without per-record cache reading/writing can batch
 independent k/polarization/population records in one CUDA recurrence launch.
 The planner queries the recurrence kernel's resident CTAs per SM for the
-actual thread-block size, then bounds the batch by that occupancy, 64 records,
-the requested record count, BLAS index limits, free VRAM and workspace.
-This occupancy estimate is not a measured utilization or speed guarantee.
+actual thread-block size and selected CSR cache specialization, and queues two
+resident waves of independent
+probe CTAs, then bounds the batch by 64 records, the requested record count,
+BLAS index limits, free VRAM and workspace. Residency limits simultaneous
+work, not the total number of CTAs in an ordinary launch. Queuing more than
+one wave helps amortize partially filled waves and differing filter lengths.
+This is a scheduling heuristic, not a measured utilization or speed guarantee.
+The separate general CSR cooperative kernels retain their resident-grid
+limit because their synchronization requires all CTAs to be resident.
+For the shared-memory recurrence, the per-lane H cache holds exactly
+ceil(maximum CSR row length / eight sparse lanes) entries, from one to eight.
+The batch rechecks the maximum over every H row of every queued record before
+launch. No nonzero is omitted to fit a smaller cache. Single-record resident
+runs use the same structural dispatch. The initial occupancy plan uses the
+first assembled H; later batches can select a larger safe cache if k-dependent
+cancellations change the sparsity. Logs report maximum registers/thread,
+maximum resident CTAs/SM and batches using a smaller-than-eight cache.
+This specialization leaves the general multi-block CSR path unchanged.
+
 Histories and flattened CSR slots are reused; two-energy
 uses this path only when device totals are active. FastCheb keeps its
 projection/correlation plan inside the workspace remaining after histories.
@@ -1047,12 +1063,24 @@ provider/MPI work and result callbacks stay on the root thread. FFT and BLAS
 run after the recurrence team has joined, avoiding nested numerical teams.
 
 The CPU batch size follows the thread/probe ratio, workspace and BLAS index
-limits. It is not restricted to small Hamiltonian dimensions. Large row work
+limits. For two-energy runs, its geometry target also considers the number
+of requested weights and the GEMM reduction rows per record. Larger reduction
+groups amortize large M*M output updates and validation; this heuristic does
+not remove the quadratic moment cost or guarantee a speedup for every BLAS.
+The CPU batch is not restricted to small Hamiltonian dimensions. Large row work
 retains a full row-parallel CSR probe-block team for each staged record;
 smaller rows use the cross-record probe team. History pages are initialized
 by the CPU team and reused across batches. Two-energy groups records by weight and
-contracts directly into host totals; FastCheb keeps per-record projection and
-correlation. A partial batch uses its actual record count and leading dimension.
+contracts directly into host totals. FastCheb CPU histories also interleave
+record rows within order columns. When analytic bin bases and projected-vector
+memory permit, two projection GEMM groups process the entire batch. Each
+record then uses its own row slice for FFT/correlation, partial-bin overlaps
+and positive trace normalization; no correlation mixes different records.
+If batch projection cannot fit or allocate its buffers, record views use
+strided projection or the angular FFT path instead. The extra bin vectors
+share the existing FFT/projection budget; transient old+new vector allocations
+are avoided. A partial batch uses its actual record count and leading dimension.
+The log counts grouped CPU projection batches and projection GEMM groups.
 
 Queued CSR copies are bounded separately within a fraction of workspace.
 CPU FastCheb history storage leaves room for its existing FFT/projection plan.

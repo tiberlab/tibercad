@@ -16,18 +16,19 @@ struct OpticalBatchRecord {
   double factor=1;
 };
 using OpticalBatchConsumer=void(*)(int,double,void*); // sum of probe masses
+using OpticalCpuPrepare=void(*)(int,int,const void*,const void*,void*);
 using OpticalCpuConsumer=void(*)(int,double,const void*,const void*,void*);
 }
 extern "C" {
 // Status 6 requests the history-backed path before any record is accumulated.
-int kpm_optical_cpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast);
+int kpm_optical_cpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int weights);
 int kpm_optical_cpu_batch(int n,int orders,int probes,int capacity,int count,
     const kpm::OpticalBatchRecord*,double workspace_mb,int fast,double* const* totals,
-    kpm::OpticalCpuConsumer,void*,char* error,int error_size);
+    kpm::OpticalCpuPrepare,void*,kpm::OpticalCpuConsumer,void*,char* error,int error_size);
 void kpm_optical_cpu_batch_release();
 int kpm_optical_gpu_stream(int n,int orders,int probes,const kpm::OpticalBatchRecord*,
     double workspace_mb,const kpm::FastChebData*,double* trace_mass,char* error,int error_size);
-int kpm_optical_gpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast);
+int kpm_optical_gpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int maximum_row);
 int kpm_optical_gpu_batch(int n,int orders,int probes,int capacity,int count,
     const kpm::OpticalBatchRecord*,double workspace_mb,const kpm::FastChebData*,
     kpm::OpticalBatchConsumer,void*,char* error,int error_size);
