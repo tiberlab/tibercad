@@ -81,12 +81,6 @@ class TC_DLLOCAL SRHRecombination : public RecombinationModelInterface
     //! Constructor
     SRHRecombination(const ModelOptions& options);
 
-    //! \copydoc RecombinationModelInterface::read_database()
-    virtual void read_database(void) override;
-
-    //! \copydoc RecombinationModelInterface::read_interface_database()
-    virtual void read_interface_database(void) override;
-
     //! \copydoc RecombinationModelInterface::prepare_submodels()
     virtual void prepare_submodels(void) override;
 
@@ -103,6 +97,10 @@ class TC_DLLOCAL SRHRecombination : public RecombinationModelInterface
 
 
   private:
+
+    void read_bulk_parameters(const Database& db);
+    void read_trap_energy(const Database& db);
+
 
     struct TrapAssisted
     {

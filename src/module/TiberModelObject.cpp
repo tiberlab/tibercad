@@ -79,6 +79,110 @@ TiberModelObject::has_parameter(const std::string& name,
 }
 
 
+bool
+TiberModelObject::find_input_value(const string& name, string& text,
+    bool allow_variable_syntax, bool allow_empty) const
+{
+  const bool local = _options.find_option(name);
+  if (local)
+    text = _options.get_raw_option_string(name);
+  const bool overridden = override_parameter_string(name, text);
+  if (!allow_variable_syntax && VariableValue::check_string(text))
+    throw ModelErrorException("Option '" + name + "' cannot be used as variable (" + text + ")");
+  return (local || overridden) && (allow_empty || !text.empty());
+}
+
+
+void
+TiberModelObject::read_option(const string& name, double& value, const Database& database,
+    size_t carrier, bool required, std::initializer_list<std::string> input_aliases)
+{
+  read_carrier_coefficient(name, value, database, carrier, required, true, input_aliases);
+}
+
+
+void
+TiberModelObject::read_const_option(const string& name, double& value,
+    const Database& database, size_t carrier, bool required)
+{
+  read_carrier_coefficient(name, value, database, carrier, required, false, {});
+}
+
+
+void
+TiberModelObject::read_carrier_coefficient(const string& name, double& value,
+    const Database& database, size_t carrier, bool required, bool allow_binding,
+    std::initializer_list<string> input_aliases)
+{
+  assert(carrier < 2);
+  string text;
+  bool supplied = find_input_value(name, text, true, false);
+  for (const string& alias : input_aliases)
+  {
+    string alternate;
+    if (find_input_value(alias, alternate, true, false) && !supplied)
+    {
+      text = alternate;
+      supplied = true;
+    }
+  }
+
+  const bool bound = VariableValue::check_string(text);
+  if (bound && !allow_binding)
+    throw ModelErrorException("Option '" + name + "' cannot be used as a runtime variable");
+
+  if ((!supplied && required) || ((!supplied || bound) && database.has_value(name)))
+  {
+    vector<double> pair(2, value);
+    database.read_option(name, pair, required && !supplied);
+    value = pair[carrier];
+  }
+  record_parameter_set(database);
+
+  if (bound)
+    VariableValue::check_and_register(text, value, this);
+  else if (supplied)
+  {
+    vector<double> values;
+    Utils::extract_vector(text, values);
+    if (values.empty() || values.size() > 2)
+      throw ModelErrorException("Option '" + name + "' requires one value or an electron/hole pair");
+    value = values.size() == 1 ? values.front() : values[carrier];
+  }
+
+  _effective_options.set_option(name, value);
+  record_binding(name, bound ? text : string());
+}
+
+
+void
+TiberModelObject::record_parameter_set(const Database& database) const
+{
+  const auto set = database.get_parameter_set();
+  if (!set.empty())
+    _effective_options.set_option("parameter_set", set);
+}
+
+
+void
+TiberModelObject::record_binding(const string& name, const string& expression) const
+{
+  auto entry = _effective_options.submodels_begin("RuntimeBindings");
+  if (expression.empty())
+  {
+    if (entry != _effective_options.submodels_end("RuntimeBindings"))
+      entry->second.delete_option(name);
+    return;
+  }
+  if (entry == _effective_options.submodels_end("RuntimeBindings"))
+  {
+    _effective_options.add_submodel("RuntimeBindings", ModelOptions());
+    entry = _effective_options.submodels_begin("RuntimeBindings");
+  }
+  entry->second.set_option(name, expression);
+}
+
+
 template <typename T>
 void
 TiberModelObject::get_parameter(const std::string& name,

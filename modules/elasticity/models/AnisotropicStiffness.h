@@ -58,32 +58,7 @@ class TC_DLLOCAL AnisotropicStiffness : public StiffnessModel
     //! Initialize
     virtual void do_init(void) override;
 
-    /* In some cases it might be useful to reimplement this: */
-    // virtual void do_init_interface(const PhysicalModel* comp_A,
-    //         const PhysicalModel* comp_B);
-
-
-    /* This is not used here: */
-    virtual void read_database(void) override;
-
     virtual void do_print_info(void) override;
-
-
-    /* We do not use this here: */
-    // virtual void read_interface_database(void);
-
-
-
-
-  private:
-  
-  double _c11;
-  double _c12;
-  double _c13;
-  double _c33;
-  double _c44;
-  
-  
 };
 
 

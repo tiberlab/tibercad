@@ -36,14 +36,6 @@ using namespace std;
 
 
 /*
-void
-EPQuenching::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("recombination/direct");
-
-  C_ = db.get("C", C_);
-}
 */
 
 
@@ -57,9 +49,10 @@ EPQuenching::do_init(void)
     throw InitFailedException("Triplet-Polaron quenching model "
         "needs specification of exactly one carrier (triplet)");
 
-  get_parameter("C", C_);
+  const auto db = get_bulk_database("recombination/direct");
+  read_option("C", C_, db);
   string quencher;
-  get_parameter("quencher", quencher);
+  read_const_option("quencher", quencher);
 
   _quencher = get_driftdiffusionproperties().get_carrier_id(quencher);
   if (_quencher < 0)

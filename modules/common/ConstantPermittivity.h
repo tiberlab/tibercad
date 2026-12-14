@@ -53,8 +53,6 @@ class  TC_DLLOCAL ConstantPermittivity: public PermittivityModel
 
     virtual void calculate(const libMesh::Elem* elem, const libMesh::Point& point){};
 
-    virtual void read_database(void);
-
   private:
 
     libMesh::RealVectorValue _permittivity_diag;

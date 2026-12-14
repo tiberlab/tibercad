@@ -410,6 +410,10 @@ Device::setup_regions(void)
 
     material = data.get_option("material", material);
     data["material"] = material;
+    string structure = _options.get_option("structure", "");
+    data.read_option("structure", structure);
+    if (!structure.empty())
+      data.set_option("structure", structure);
     x_frac = data.get_option("x", x_frac);
 
     xdir = data.get_option("x-growth-direction", xdir);
@@ -553,17 +557,24 @@ Device::setup_atomistic_structures(void)
   {
     ModelOptions data(it->second);
     // use device global material as reference  
-    string material = _options.get_option("material", "none");  
+    const string device_material = _options.get_option("material", "none");
     string x_frac = _options.get_option("x", "0.0");
     string xdir = _options.get_option("x-growth-direction", "");
     string ydir = _options.get_option("y-growth-direction", "");
     string zdir = _options.get_option("z-growth-direction", "");
-    material = data.get_option("reference_material", material);
+    const string material = data.get_option("reference_material", device_material);
 
     if (material != "")
     {
       ModelOptions refopts;
       refopts.set_name(material);
+      if (material == device_material)
+      {
+        string structure;
+        _options.read_option("structure", structure);
+        if (!structure.empty())
+          refopts.set_option("structure", structure);
+      }
       refopts["x"] = x_frac;
       refopts.set_option("dimension", get_mesh().mesh_dimension());
  

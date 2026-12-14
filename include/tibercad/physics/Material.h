@@ -206,6 +206,12 @@ class Material : public PhysicalObject
         bool alloy = false);
 
 
+    //! Create a material from a database whose structure is already selected
+    static Material* create_with_database(const std::string& name,
+        const ModelOptions& options, const Database& database);
+
+    void preinit(const Database& database);
+
     //! The real preinit function
     virtual void do_preinit(void) {};
 

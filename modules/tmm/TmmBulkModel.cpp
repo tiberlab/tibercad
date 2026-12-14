@@ -32,6 +32,8 @@
 
 #include <boost/filesystem/operations.hpp>
 
+#include <algorithm>
+
 using std::string;
 using namespace libMesh;
 
@@ -87,10 +89,14 @@ TmmBulkModel::create(const Material* mat, const ModelOptions& options)
 std::pair<double, double>
 TmmBulkModel::interpolate(double wavelength) const
 {
-  // calculate index for adressing array
-  double dx = (_wavelengths.back() - _wavelengths.front()) / _addressing.size();
-  int index = std::max(0, static_cast<int>(floor((wavelength - _wavelengths.front()) / dx)));
-  index = std::min(index, static_cast<int>(_addressing.size() - 1));
+  if (wavelength <= _wavelengths.front())
+    return {_n_data.front(), _k_data.front()};
+  if (wavelength >= _wavelengths.back())
+    return {_n_data.back(), _k_data.back()};
+
+  const double dx = (_wavelengths.back() - _wavelengths.front()) / _addressing.size();
+  const auto index = std::min(static_cast<size_t>((wavelength - _wavelengths.front()) / dx),
+      _addressing.size() - 1);
 
   unsigned int ctr = _addressing[index];
 
@@ -165,77 +171,63 @@ TmmBulkModel::get_emission_power(void) const
 
 
 void
-TmmBulkModel::read_database(void)
+TmmBulkModel::do_init(void)
 {
-  const Database& db = get_database();
-  db.set_section("permittivity");
+  const auto db = get_database_section("permittivity");
 
-  string source = db.get("optical_data", "");
+  const bool from_input = has_option("optical_data");
+  string source;
+  read_const_option("optical_data", source, db);
+  if (source.empty())
+    throw InitFailedException("No optical_data specified for " + db.get_material());
 
-  // open the given file
-  // for this we assume that optical_data is a relative path, relative to the database file
-  string dbfile = db.get_data_file();
-  boost::filesystem::path p(dbfile);
-  p = p.parent_path() / boost::filesystem::path(source);
-
-  if (!boost::filesystem::exists(p) || !boost::filesystem::is_regular_file(p))
+  namespace fs = boost::filesystem;
+  fs::path file(source);
+  if (!from_input && (file.is_relative() || !fs::is_regular_file(file)))
   {
-    std::ostringstream os;
-    os << "Material database for " << db.get_material() << " does not provide optical data";
-    throw InitFailedException(os.str());
+    // Database strings fall back to the first alloy component.
+    const Database* provider = &db;
+    while (provider->is_alloy() && provider->get_alloy_mixing() != Database::NONE
+        && !provider->has_variable("optical_data"))
+      provider = &provider->get_component_database(0);
+    // Legacy databases can spell a material-relative path with a leading slash.
+    file = fs::path(provider->get_data_file()).parent_path() / file.relative_path();
   }
 
-  _datafile = p.string();
+  load_optical_data(file.string());
+  read_option("Incoherency", _incoherent_index);
+}
 
 
-  // now read the file
-  // structure is:
-  // # comments
-  // # comments
-  // wavelength n k
+void
+TmmBulkModel::load_optical_data(const string& file)
+{
+  if (!boost::filesystem::is_regular_file(file))
+    throw InitFailedException("Cannot read optical data from " + file);
 
-  // a line buffer
-  const size_t buf_len = 256;
-  char buf[buf_len];
-
-  std::ifstream is(_datafile);
-  if (is.fail() || !is.good())
-    throw InitFailedException("Cannot read data from \"" + _datafile + "\"");
-
-  size_t i = 0;
-  while (is.good())
+  std::ifstream input(file);
+  std::vector<double> wavelengths, n_data, k_data;
+  for (string line; std::getline(input, line);)
   {
-    if (i == _wavelengths.size())
+    std::istringstream row(line);
+    double wavelength, n, k;
+    if (row >> wavelength >> n >> k)
     {
-      size_t n_new = _wavelengths.size() + 100;
-      _wavelengths.reserve(n_new);
-      _n_data.reserve(n_new);
-      _k_data.reserve(n_new);
-    }
-
-    is.getline(buf, buf_len);
-    if ((buf[0] != '#') && (buf[0] != '%') && (buf[0] != '/'))
-    {
-      std::istringstream in(buf);
-
-      double w, n, k;
-      if (in >> w)
-      {
-        if ((in >> n) && (in >> k))
-        {
-          _wavelengths.push_back(w);
-          _n_data.push_back(n);
-          _k_data.push_back(k);
-          i++;
-        }
-      }
+      wavelengths.push_back(wavelength);
+      n_data.push_back(n);
+      k_data.push_back(k);
     }
   }
-  is.close();
 
-  _wavelengths.resize(_wavelengths.size());
-  _n_data.resize(_n_data.size());
-  _k_data.resize(_k_data.size());
+  if (input.bad() || wavelengths.empty())
+    throw InitFailedException("No readable optical data in " + file);
+  if (!std::is_sorted(wavelengths.begin(), wavelengths.end()))
+    throw InitFailedException("Optical wavelengths are out of order in " + file);
+
+  _datafile = file;
+  _wavelengths = std::move(wavelengths);
+  _n_data = std::move(n_data);
+  _k_data = std::move(k_data);
 
   // _addressing is used for faster access during interpolation
   double min = _wavelengths.front();
@@ -249,27 +241,11 @@ TmmBulkModel::read_database(void)
   {
     double x = min + i * dx;
 
-    while ((_wavelengths[ctr] < x) && (ctr < _wavelengths.size()))
+    while ((ctr < _wavelengths.size()) && (_wavelengths[ctr] < x))
       ++ctr;
 
     _addressing[i] = ctr;
   }
-}
-
-
-void
-TmmBulkModel::do_init(void)
-{
-
-  //SubmodelIterator it = submodels_begin("InCoherent");
-  //InCoherentModel* pm =  dynamic_cast<InCoherentModel*>(it->second);
-  //_incoherent_index = pm->get_InCoherent_Index();
-  get_parameter("Incoherency", _incoherent_index);
-  // string gen_str(get_option("generation", "0"));
-  // istringstream is(gen_str);
-  // std::cout<<"gen_str is :"<<gen_str<<std::endl;
-  // std::cout<<"is is :"<<is<<std::endl;
-
 }
 
 

@@ -41,14 +41,6 @@
 using namespace std;
 
 void
-ExcitonGeneration::read_database(void)
-{
-  const Database& db = get_database();
-}
-
-
-
-void
 ExcitonGeneration::do_init(void)
 {
   RecombinationModelInterface::do_init();
@@ -61,11 +53,11 @@ ExcitonGeneration::do_init(void)
   //vector<string> carriers;
   //get_option("carriers", carriers);
   //reorder_ids(carriers);
-  _gamma = get_option("gamma", _gamma);
-  _gamma = get_option("C", _gamma);
+  read_const_option("gamma", _gamma);
+  read_const_option("C", _gamma);
 
 
-  _stat_fac = get_option("stat_fac", _stat_fac);
+  read_const_option("stat_fac", _stat_fac);
 
 }
 

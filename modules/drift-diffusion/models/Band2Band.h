@@ -62,9 +62,6 @@ class TC_DLLOCAL Band2Band : public RecombinationModelInterface
     //! Constructor
     Band2Band(const ModelOptions& options);
 
-    //! \copydoc RecombinationModelInterface::read_database()
-    virtual void read_database(void);
-
     //! \copydoc RecombinationModelInterface::do_init()
     virtual void do_init(void);
 

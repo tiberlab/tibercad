@@ -50,7 +50,7 @@ class StiffnessModel : public PhysicalModel
   //! Creator function
   static StiffnessModel* create(const ModelOptions& options);
 
-  Tensor4DSym get_stiffness(void) const;
+  const Tensor4DSym& get_stiffness(void) const;
 
   virtual void calculate(const libMesh::Elem* elem, const libMesh::Point& point){};
 
@@ -71,7 +71,7 @@ class StiffnessModel : public PhysicalModel
 };
 
 inline
-Tensor4DSym
+const Tensor4DSym&
 StiffnessModel::get_stiffness(void) const
 {
   return _stiffness;

@@ -30,7 +30,10 @@
 #include <iostream>
 #include <fstream>
 
+#include <map>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "tibercad/base/TypeDefs.h"
 #include "tibercad/base/ModelOptions.h"
@@ -71,14 +74,13 @@ class InputParser
 
 
   //! Define a macro
-  static void add_defined(const std::string& name,
-      const std::string& value = "", bool warn_on_redefine = true);
+  void add_defined(const std::string& name, const std::string& value = "");
 
   //! Check if a macro is defined
-  static bool defined(const std::string& name);
+  bool defined(const std::string& name) const;
 
   //! Get the value of a defined macro
-  static std::string get_defined(const std::string& name);
+  std::string get_defined(const std::string& name) const;
 
   //! In-place expansion of macro
   void expand_macro(std::string& in);
@@ -90,17 +92,27 @@ class InputParser
   //! A line counter
   unsigned int line_counter;
 
-  //! A block_counter
-  int block_counter;
-
   //! The current input file
   std::string _file;
 
-  //! Map of all defined macros
-  static std::map<std::string, std::string> _defined;
+  //! Definitions supplied by the caller and definitions for the current parse
+  std::map<std::string, std::string> _initial_definitions;
+  std::map<std::string, std::string> _defined;
+
+  //! Source contents are reused when evaluating the input with new definitions
+  std::map<std::string, std::string> _sources;
+  std::set<std::string> _active_files;
+  std::vector<bool> _conditionals;
+
+  void read_file(const std::string& file, ModelOptions& data);
+
+  void fail(const std::string& message) const;
 
 
-  void  read_block(std::istream& in_stream, ModelOptions& options);
+  void read_block(std::istream& in_stream, ModelOptions& options, bool nested = false);
+
+  void read_directive(const std::string& directive, std::istream& input,
+      ModelOptions& options);
 
   std::string get_token(std::istream& in_stream, bool expand = true);
 
@@ -108,13 +120,13 @@ class InputParser
 
   std::string get_until_closing_brace(std::istream& in_stream);
 
-  std::string get_until_closing_quotes(std::istream& in_stream);
+  std::string get_until_closing_quotes(std::istream& input,
+      bool preserve_escapes = false);
 
   std::string get_until_eol(std::istream& in_stream);
 
   std::string skip_until_else_or_endif(std::istream& in_stream);
 
-  bool check_validity(std::string& token);
 
 };
 

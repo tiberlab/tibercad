@@ -66,12 +66,7 @@ class TC_DLLOCAL ConstantHeatSource : public HeatSourceModel
     //         const PhysicalModel* comp_B);
 
 
-    /* This is not used here: */
-    // virtual void read_database(void);
-
-
-    /* We do not use this here: */
-    // virtual void read_interface_database(void);
+/* We do not use this here: */
 
 
 

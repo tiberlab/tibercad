@@ -47,8 +47,6 @@ class TC_DLEXPORT ConstantDOS : public DensityOfStates
     //! Constructor
     ConstantDOS(const ModelOptions& options);
 
-    virtual void read_database(void);
-
     //! Get occupied states and the derivative with respect to phi
     virtual void
     calculate_density_and_derivative(std::vector<double>& result, double E, double Epot,

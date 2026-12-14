@@ -41,73 +41,57 @@ using namespace std;
 
 ExcitonGaussDOS::ExcitonGaussDOS(const ModelOptions& options) :
   DensityOfStates(options),
-  _order(64),
-  _R(0.2),
   _J(0.0),
-  _sigma(0.2)
+  _R(0.2),
+  _sigma(0.2),
+  _energy(1.0),
+  _order(64)
 {
 }
 
-
-
-void
-ExcitonGaussDOS::read_database(void)
-{
-  const Database& db = get_database();
-
-  db.set_section("valenceband");
-
-  double mp = db.get("m_dos", 1.0);
-
-  db.set_section("conductionband");
-
-  double mn = db.get("m_dos", 1.0);
-
-  effective_mass()[0] = mn+mp;
-
-  db.set_section("bandgap");
-  _energy = db.get("Eg_G", 1);
-  _R = db.get("exciton_binding_energy", _R);
-}
 
 
 void
 ExcitonGaussDOS::do_init(void)
 {
+  const bool bulk = get_owner()->get_type() != PhysicalObject::BOUNDARY;
+  const auto gap = bulk ? get_database().for_section("bandgap") : Database();
+  if (bulk)
+  {
+    double mp = 1.0, mn = 1.0;
+    get_database().for_section("valenceband").read_option("m_dos", mp);
+    get_database().for_section("conductionband").read_option("m_dos", mn);
+    effective_mass()[0] = mn + mp;
 
-  _R = get_option("R", _R);
+    _energy = 1.0;
+    read_const_option("Eg_G", _energy, gap);
+    gap.read_option("exciton_binding_energy", _R);
+  }
+
+  const auto db = bulk ? get_database_section("density_of_states/exciton_gauss") : Database();
+  // Preserve the input aliases for binding energy and the unbound level.
+  db.read_option("exciton_binding_energy", _R);
+  read_const_option("R", _R);
+  read_const_option("exciton_binding_energy", _R);
 
   if (_R < 0)
-    throw InitFailedException("Exciton binding energy R cannot be negative");
+    throw InitFailedException("Exciton binding energy cannot be negative");
 
-  _sigma = get_option("sigma", _sigma);
+  read_const_option("sigma", _sigma, db);
   _J = get_spin();
-  _J = get_option("spin", _J);
-  effective_dos() = get_option("N0", effective_dos()); // get the effective DOS if not specified from carriers
-
-  if (has_option("N0"))
+  read_const_option("spin", _J, db);
+  read_const_option("N0", effective_dos(), db);
+  if (has_option("N0") || db.has_value("N0"))
     fixed_dos() = true;
 
-  _energy = get_option("level", _energy);
-  _energy = get_option("exciton_energy", _energy);
+  db.read_option("exciton_energy", _energy);
+  read_const_option("level", _energy);
+  read_const_option("exciton_energy", _energy);
 
   if (_R > _energy)
-    throw InitFailedException("Exciton binding energy R cannot be greater than band gap");
+    throw InitFailedException("Exciton binding energy cannot be greater than band gap");
 
   reference_energy()[0] = _energy - _R;
-
-  
-  /*
-  std::ofstream of("exciton_density.dat");
-  of << "# E0 = " << reference_energy()[0] << ",  sigma = " << _sigma << "\n";
-  for (double E = reference_energy()[0] - 10*_sigma; E < reference_energy()[0] - 4*_sigma; E += _sigma / 100)
-  {
-    std::pair<double, double> res = calculate_density_and_derivative(E, 0, 0.0258, 0.0258);
-    of << E << " " << res.first << " " << res.second << "\n";
-  }
-  */
-  
-
 }
 
 void

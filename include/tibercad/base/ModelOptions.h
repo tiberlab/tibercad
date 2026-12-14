@@ -113,6 +113,9 @@ class ModelOptions
     //! Get an option as string as given in input file
     std::string get_raw_option_string(const std::string& name) const;
 
+    //! Look up a stored value without marking it used
+    const std::string* find_raw_option(const std::string& name) const;
+
 
     //! Get the value of an option
     /*!
@@ -124,6 +127,45 @@ class ModelOptions
     template <typename T>
     T get_option(const std::string& name, T default_value) const;
 
+
+    //! Assign an option to value, leaving its default in place if absent
+    template <typename T>
+    void read_option(const std::string& name, T& value) const;
+
+    //! Convert a stored option to the type of the destination
+    template <typename T>
+    static void assign_value(const std::string& text, T& value)
+    {
+      value = Utils::convert<T>(text);
+    }
+
+    template <typename T>
+    static void assign_value(const std::string& text, std::vector<T>& value)
+    {
+      Utils::extract_vector(text, value);
+    }
+
+    template <typename T>
+    static void assign_value(const std::string& text, std::set<T>& value)
+    {
+      std::vector<T> entries;
+      Utils::extract_vector(text, entries);
+      value.insert(entries.begin(), entries.end());
+    }
+
+    template <typename T>
+    static void assign_value(const std::string& text, std::vector<std::vector<T>>& value)
+    {
+      std::vector<std::string> rows;
+      Utils::extract_vector(text, rows);
+      value.resize(rows.size());
+      for (size_t i = 0; i < rows.size(); ++i)
+        Utils::extract_vector(rows[i], value[i]);
+    }
+
+    static void assign_value(const std::string& text, libMesh::RealVectorValue& value);
+    static void assign_value(const std::string& text, libMesh::Point& value);
+    static void assign_value(const std::string& text, libMesh::RealTensor& value);
 
     //! Get an option which is a vector of values (of the same type)
     /*!
@@ -190,6 +232,10 @@ class ModelOptions
     void set_option(const std::string& name, const T& value);
 
 
+    void set_option(const std::string& name, const libMesh::RealVectorValue& value);
+    void set_option(const std::string& name, const libMesh::Point& value);
+    void set_option(const std::string& name, const libMesh::RealTensor& value);
+
     //! Set an option providing a const char*
     void set_option(const std::string& name, const char* value);
 
@@ -201,6 +247,13 @@ class ModelOptions
      */
     template <typename T>
     void set_option(const std::string& name, const std::vector<T>& value);
+
+
+    template <typename T>
+    void set_option(const std::string& name, const std::set<T>& value)
+    {
+      set_option(name, std::vector<T>(value.begin(), value.end()));
+    }
 
 
     //! Set or get an option in string representation
@@ -469,6 +522,16 @@ ModelOptions::get_option(const std::string& name, T default_value) const
 }
 
 
+
+
+template <typename T>
+inline void
+ModelOptions::read_option(const std::string& name, T& value) const
+{
+  const auto it = _find(name);
+  if (it != _options.end())
+    assign_value(it->second, value);
+}
 
 
 inline

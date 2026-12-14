@@ -78,7 +78,7 @@ Module dd_generic
       conductivity_model = COND
       mobility constant
       {
-        mu = MU0
+        mu_max = MU0
       }
     }
 

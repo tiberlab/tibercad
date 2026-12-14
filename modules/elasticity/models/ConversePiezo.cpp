@@ -94,13 +94,14 @@ ConversePiezo::calculate(const libMesh::Elem* elem, const libMesh::Point& point)
 void
 ConversePiezo::do_init(void)
 {
+  const auto db = get_database_section("piezoelectricity");
 
-  _e33 = get_option("e33", _e33);
-  _e31 = get_option("e31", _e31);
-  _e15 = get_option("e15", _e15);
+  read_option("e33", _e33, db, true);
+  read_option("e31", _e31, db, true);
+  read_option("e15", _e15, db, true);
 
   std::string _sim_name = "driftdiffusion";
-  get_parameter("transport_simulation", _sim_name);
+  read_const_option("transport_simulation", _sim_name);
   _simul = SimulationInterface::find_simulation(_sim_name);
 
 
@@ -111,21 +112,5 @@ ConversePiezo::do_init(void)
 
 
 }
-
-
-void
-ConversePiezo::read_database(void)
-{
-
-  const Database& db = get_database();
-  db.set_section("piezoelectricity");
-
-  _e33 = db.get("e33", 0.0, true);
-  _e31 = db.get("e31", 0.0, true);
-  _e15 = db.get("e15", 0.0, true);
-
-//---------------------------------------------------------//
-}
-
 
 

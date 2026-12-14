@@ -54,8 +54,6 @@ class TC_DLEXPORT BulkDOS : public DensityOfStates
      * This will only read from the database if the \c particle option
      * is provided as \c electron or \c hole
      */
-    virtual void read_database(void);
-
     virtual void do_init(void);
 
     virtual void do_print_info(void);

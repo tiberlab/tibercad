@@ -40,7 +40,7 @@ make_windows_package () {
   #find ${files}/examples -type d -name "reference" -exec rm -rf {} \;
   find ${files}/examples -name "test.conf" -exec rm -f {} \;
   cp ${topdir}/materials/*.txt ${files}/materials
-  cp ${topdir}/materials/*.dat ${files}/materials
+  cp ${topdir}/materials/*.dat ${topdir}/materials/*.tim ${files}/materials
   cp -r -L ${topdir}/materials/ETB ${files}/materials
   cp -r -L ${topdir}/materials/optics ${files}/materials
 
@@ -354,7 +354,7 @@ prepare_darwin_package () {
   #find ${files}/examples -type d -name "reference" -exec rm -rf {} \;
   find ${files}/examples -name "test.conf" -exec rm -f {} \;
   cp ${topdir}/materials/*.txt ${files}/materials
-  cp ${topdir}/materials/*.dat ${files}/materials
+  cp ${topdir}/materials/*.dat ${topdir}/materials/*.tim ${files}/materials
 
   #if [ ! -d ${topdir}/external/gmsh-${GMSHVER}-Linux ]
   #then

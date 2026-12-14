@@ -89,13 +89,13 @@ Module dd_generic
     mobility constant
     {
       carriers = (electron, hole)
-      mu = 1000
+      mu_max = 1000
     }
 
     mobility constant
     {
       carriers = (exciton)
-      mu = 10
+      mu_max = 10
     }
 
 

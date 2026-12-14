@@ -43,39 +43,27 @@ ConstantDOS::ConstantDOS(const ModelOptions& options) :
 }
 
 void
-ConstantDOS::read_database(void)
-{
-  // when reading from the database, we use the same data
-  // as for kp
-  const Database& db = get_database();
-
-  if (get_particle() == 'e')
-  {
-    // TODO: should bowing be applied to Eg(T) or Eg(0) ?
-
-    db.set_section("valenceband");
-    reference_energy()[0] = db.get("E_v", 0.0);
-
-    db.set_section("bandgap");
-    double bandgap = db.get("Eg_G", 1e3);
-
-    reference_energy()[0] += bandgap;
-  }
-  else if (get_particle() == 'h')
-  {
-    db.set_section("valenceband");
-    reference_energy()[0] = db.get("E_v", 0.0);
-  }
-}
-
-void
 ConstantDOS::do_init(void)
 {
-  if (has_parameter("level"))
-    get_parameter("level", reference_energy());
+  const bool bulk = get_owner()->get_type() != PhysicalObject::BOUNDARY;
+  if (bulk && (get_particle() == 'e' || get_particle() == 'h'))
+  {
+    const auto& db = get_database();
+    double edge = 0.0;
+    read_const_option("E_v", edge, db.for_section("valenceband"));
+    if (get_particle() == 'e')
+    {
+      double gap = 1e3;
+      read_const_option("Eg_G", gap, db.for_section("bandgap"));
+      edge += gap;
+    }
+    reference_energy()[0] = edge;
+  }
 
-  get_parameter("Ewidth", _Ewidth);
-  get_parameter("N0", _N0);
+  const auto db = bulk ? get_database_section("density_of_states/constant") : Database();
+  read_const_option("level", reference_energy(), db);
+  read_option("Ewidth", _Ewidth, db);
+  read_option("N0", _N0, db);
 
   effective_mass()[0] = 1.0;
 

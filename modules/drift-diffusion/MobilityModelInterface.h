@@ -30,6 +30,8 @@
 
 
 
+#include <optional>
+
 #include "DriftDiffusionModelInterface.h"
 
 #include "vector_value.h"
@@ -82,6 +84,9 @@ class TC_DLEXPORT MobilityModelInterface : public DriftDiffusionModelInterface
 
 
   protected:
+
+    //! Select the bulk mobility data for this model
+    std::optional<Database> material_options(const std::string& section);
 
     //! Create a mobility model
     MobilityModelInterface(const ModelOptions& options);

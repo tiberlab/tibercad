@@ -107,14 +107,6 @@ C13 =   41
 C33 =  149
 C44 =   40
 
-[stiffness]
-C11 =  141 #141
-C12 =   49
-C13 =   41
-C33 =  149
-C44 =   40
-
-
 # piezoelectricity data
 [piezoelectricity]
 e33 = 1.50

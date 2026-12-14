@@ -56,16 +56,6 @@ Alloy::do_preinit(void)
   double xa = -1.0;
   double xb = -1.0;
 
-  if (get_options().find_option("comp_A"))
-  {
-    names.resize(2);
-    names[0] = get_options()["comp_A"];
-    names[1] = get_options()["comp_B"];
-  }
-
-  // for now, alloys can have only two components!
-  assert(names.size() == 2);
-
   _molar_fraction = get_options().get_option("x", 0.0);
 
   std::vector<double> fracs(2);
@@ -96,47 +86,33 @@ Alloy::do_preinit(void)
   }
 
 
+  auto& database = get_database();
+  const auto& component_A = database.get_component_database(0);
+  const auto& component_B = database.get_component_database(1);
+  if (component_A.get_structure() != get_structure() ||
+      component_B.get_structure() != get_structure())
+    throw InitFailedException("The crystal structures of alloy " + get_name() +
+        " and its components " + names[0] + " and " + names[1] + " are inconsistent.");
+
   ModelOptions opts(get_options());
-  opts.delete_option("comp_A");
-  opts.delete_option("comp_B");
-  opts.delete_option("x_A");
-  opts.delete_option("x_B");
+  for (const char* key : {"alloy", "comp_A", "comp_B", "x_A", "x_B", "datafile"})
+    opts.delete_option(key);
+
+  opts.set_option("structure", component_A.get_structure_name());
   if (xa >= 0)
     opts.set_option("x", xa);
-  _mat_A = Material::create(names[0], opts);
+  _mat_A = create_with_database(names[0], opts, component_A);
 
+  opts.set_option("structure", component_B.get_structure_name());
   opts.delete_option("x");
   if (xb >= 0)
     opts.set_option("x", xb);
-  _mat_B = Material::create(names[1], opts);
+  _mat_B = create_with_database(names[1], opts, component_B);
 
-  // if components are alloys, we have to set correctly their alloy fractions
-  if (xa >= 0)
-  {
-    fracs[0] = xa;
-    fracs[1] = 1.0 - xa;
-    get_database().get_component_database(0).set_alloy_composition(fracs);
-  }
-  if (xb >= 0)
-  {
-    fracs[0] = xb;
-    fracs[1] = 1.0 - xb;
-    get_database().get_component_database(1).set_alloy_composition(fracs);
-  }
-
-  _mat_A->set_database(get_database().get_component_database(0));
-  _mat_B->set_database(get_database().get_component_database(1));
-
-  // a sanity check on the crystal structure
-  if ((_mat_A->get_structure() != get_structure()) ||
-      (_mat_B->get_structure() != get_structure()))
-  {
-    std::ostringstream os;
-    os << "The crystal structures of the Alloy " << get_name()
-       << " and its components are inconsistent.";
-    throw InitFailedException(os.str());
-  }
-
+  // The constituent databases now also contain any sub-alloy fractions.
+  database.get_component_database(0) = _mat_A->get_database();
+  database.get_component_database(1) = _mat_B->get_database();
+  database.set_section("");
 }
 
 

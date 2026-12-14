@@ -35,3 +35,13 @@ MobilityModelInterface::create(const std::string& name, const Material* mat,
 {
   return PhysicalModel::create<MobilityModelInterface>("mobility_" + name, mat, options);
 }
+
+
+std::optional<Database>
+MobilityModelInterface::material_options(const std::string& section)
+{
+  if (get_owner()->get_type() == PhysicalObject::BOUNDARY)
+    return std::nullopt;
+
+  return get_database_section(section);
+}

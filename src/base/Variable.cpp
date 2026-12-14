@@ -142,6 +142,7 @@ string
 VariableValue::check_and_register(const string& s, T& variable,
     const TiberModelObject* ct, InitializerBase<T>* initfunc)
 {
+  std::unique_ptr<InitializerBase<T>> callback(initfunc);
   string name("");
   if (s.size() >= 1)
   {
@@ -199,7 +200,7 @@ VariableValue::check_and_register(const string& s, T& variable,
             throw InitFailedException("Could not create variable \'"
                 + name +"\'");
 
-          var->register_variable(variable, ct, initfunc);
+          var->register_variable(variable, ct, std::move(callback));
 
         }
       }

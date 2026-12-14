@@ -60,8 +60,6 @@ class TC_DLLOCAL ConversePiezo : public BodyForceModel
     virtual void do_init(void) override;
 
 
-    /* This is not used here: */
-     virtual void read_database(void) override;
 
 
 

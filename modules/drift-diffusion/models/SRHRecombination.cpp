@@ -129,82 +129,74 @@ SRHRecombination::prepare_submodels(void)
 
 
 void
-SRHRecombination::read_database(void)
+SRHRecombination::read_trap_energy(const Database& db)
 {
-  const Database& db = get_database();
-
-  if (get_option("trap", false))
-    db.set_section("recombination/trap");
+  if (has_parameter("Et") && !has_parameter("Etrap"))
+  {
+    db.read_option("Etrap", _E_t);
+    read_option("Et", _E_t);
+  }
   else
-    db.set_section("recombination/SRH");
-
-  _E_t = db.get("Etrap", _E_t);
-
-  std::vector<double> data(2, 0);
-
-  db.get("Talpha", data);
-  _Talpha_e = data[0];
-  _Talpha_h = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("Tcoeff", data);
-  _Tcoeff_e = data[0];
-  _Tcoeff_h = data[1];
-
-  data[0] = data[1] = 1e-12;
-  db.get("taumin", data);
-  double taumin_e = data[0];
-  double taumin_h = data[1];
-  data[0] = data[1] = 1e-9;
-  db.get("taumax", data);
-  double taumax_e = data[0];
-  double taumax_h = data[1];
-  data[0] = data[1] = 1e16;
-  db.get("Nref", data);
-  double Nref_e = data[0];
-  double Nref_h = data[1];
-  data[0] = data[1] = 2;
-  db.get("gamma", data);
-  double g_e = data[0];
-  double g_h = data[1];
-
-  double N = get_material()->get_total_doping_density();
-
-  // electrons
-  double denom = 1.0 + std::pow(N / Nref_e, g_e);
-  _tau_n = taumin_e + (taumax_e - taumin_e) / denom;
-
-  // holes
-  denom = 1.0 + std::pow(N / Nref_h, g_h);
-  _tau_p = taumin_h + (taumax_h - taumin_h) / denom;
+    read_option("Etrap", _E_t, db);
 }
-
-
 
 
 void
-SRHRecombination::read_interface_database(void)
+SRHRecombination::read_bulk_parameters(const Database& db)
 {
-  const Database& db = get_database();
+  read_trap_energy(db);
 
-  db.set_section("recombination/surface_rec");
+  const auto read_pair = [&](const char* name, double fallback)
+  {
+    std::vector<double> pair(2, fallback);
+    read_const_option(name, pair, db);
+    if (pair.size() != 2)
+      throw InitFailedException(std::string("SRH coefficient '") + name +
+          "' requires an electron/hole pair");
+    return pair;
+  };
 
-  _E_t = db.get("Etrap", _E_t);
+  const auto alpha = read_pair("Talpha", 0.0);
+  _Talpha_e = alpha[0];
+  _Talpha_h = alpha[1];
+  const auto coeff = read_pair("Tcoeff", 0.0);
+  _Tcoeff_e = coeff[0];
+  _Tcoeff_h = coeff[1];
 
-  std::vector<double> data(2, 1e7);
-  db.get("rec_velocity", data);
+  // Alloy lifetimes have already been mixed from the initialized constituents.
+  if (!get_material()->is_alloy())
+  {
+    const auto minimum = read_pair("taumin", 1e-12);
+    const auto maximum = read_pair("taumax", 1e-9);
+    const auto reference = read_pair("Nref", 1e16);
+    const auto gamma = read_pair("gamma", 2.0);
+    const double doping = get_material()->get_total_doping_density();
+    _tau_n = minimum[0] + (maximum[0] - minimum[0]) /
+        (1.0 + std::pow(doping / reference[0], gamma[0]));
+    _tau_p = minimum[1] + (maximum[1] - minimum[1]) /
+        (1.0 + std::pow(doping / reference[1], gamma[1]));
+  }
 
-  _tau_n = 1.0 / data[0];
-  _tau_p = 1.0 / data[1];
-
+  db.read_option("tau_n", _tau_n);
+  db.read_option("tau_p", _tau_p);
 }
+
+
 
 
 void
 SRHRecombination::do_init(void)
 {
 
-  if (get_option("trap", false))
+  bool trap = false;
+  read_const_option("trap", trap);
+  if (get_owner()->get_type() != PhysicalObject::BOUNDARY)
+  {
+    const auto db = get_bulk_database(trap ? "recombination/trap" : "recombination/SRH");
+    read_bulk_parameters(db);
+  }
+
+  if (trap)
   {
     if (get_options().has_submodel("profile"))
     {
@@ -213,21 +205,19 @@ SRHRecombination::do_init(void)
       _density = 1.0;
     }
 
-    get_parameter("sigma_n", _sigma_n);
-    get_parameter("sigma_p", _sigma_p);
-    get_parameter("Nt", _density);
+    read_option("sigma_n", _sigma_n);
+    read_option("sigma_p", _sigma_p);
+    read_option("Nt", _density);
 
-    get_parameter("trap_to_cb_rate", _gen_TC);
-    get_parameter("vb_to_trap_rate", _gen_VT);
+    read_option("trap_to_cb_rate", _gen_TC);
+    read_option("vb_to_trap_rate", _gen_VT);
 
     _trap = true;
   }
 
 
-  get_parameter("tau_n", _tau_n);
-  get_parameter("tau_p", _tau_p);
-
-  get_parameter("Et", _E_t);
+  read_option("tau_n", _tau_n);
+  read_option("tau_p", _tau_p);
 
   std::string tmp("m");
   tmp[0] = _energy_reference;
@@ -251,6 +241,18 @@ void
 SRHRecombination::do_init_interface(const Material* comp_A,
     const Material* comp_B)
 {
+  const auto db = get_database_section("recombination/surface_rec");
+  read_trap_energy(db);
+
+  std::vector<double> velocity(2, 1e7);
+  read_const_option("rec_velocity", velocity, db);
+  if (velocity.size() == 1)
+    velocity.push_back(velocity.front());
+  if (velocity.size() != 2)
+    throw InitFailedException("rec_velocity requires one value or an electron/hole pair");
+  _tau_n = 1.0 / velocity[0];
+  _tau_p = 1.0 / velocity[1];
+
   get_parameter("rec_velocity_n", _tau_n, true, new Invert());
   get_parameter("rec_velocity_p", _tau_p, true, new Invert());
 

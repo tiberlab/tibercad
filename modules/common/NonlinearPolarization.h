@@ -56,7 +56,6 @@ class TC_DLLOCAL NonlinearPolarization: public PolarizationModel
 
     virtual void do_init(void);
 
-    virtual void read_database(void);
 
     virtual void do_calculate(const Elem* elem, const Point& point);
 

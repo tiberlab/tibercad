@@ -380,20 +380,40 @@ Example::
 anisotropic
 .................
 
-The  ``anisotropic`` constant is  set by default, with the values taken from the  material  file; however, it  is  possible to override them in the input file.
+The anisotropic model reads elastic constants in GPa from the material's
+``elasticity`` section. A ``stiffness anisotropic`` block in the simulation
+input can override them using the same ``Cij`` keys. ``parameter_set`` selects
+a named material parameter set.
 
-Example::
+The selected crystal structure determines the independent coefficients. The
+Voigt order is ``xx, yy, zz, yz, xz, xy``.
 
-   stiffness  anisotropic 
-    {
-        C11 =55
-        C22 = 123
-        C44 = 103
-         
-    }
+* Cubic (primitive, body-centred, or face-centred) requires ``C11``, ``C12``,
+  and ``C44``. The anisotropic model uses the same convention for materials
+  without a crystal structure.
+* Hexagonal (including wurtzite) also requires ``C13`` and ``C33``.
+* Trigonal (including rhombohedral) uses the hexagonal set plus ``C14``.
+  ``C15`` is optional and defaults to zero.
+* Tetragonal uses the hexagonal set plus ``C66``. ``C16`` is optional and
+  defaults to zero.
+* Orthorhombic uses the tetragonal required set plus ``C22``, ``C23``, and
+  ``C55``.
+* Monoclinic uses the orthorhombic set plus ``C15``, ``C25``, ``C35``, and
+  ``C46`` in the conventional setting with the unique axis along y.
+* Triclinic requires all 21 coefficients from the upper triangle of the
+  symmetric Voigt matrix, including explicit zeros where applicable.
 
+For hexagonal and trigonal materials, ``C66`` is derived as ``(C11 - C12)/2``.
+The model builds the tensor in Cartesian crystal coordinates and then rotates
+it into the simulation coordinates. For the trigonal convention, the
+threefold axis is z.
 
+For example, the following input overrides one cubic coefficient::
 
+  stiffness anisotropic
+  {
+    C11 = 125.0
+  }
 
 
 Boundary conditions

@@ -71,20 +71,12 @@ protected:
   TmmBulkModel(const ModelOptions& options);
 
   /*!
-   * \brief Reads complex refractive index from database
-   *
-   * Optical refractive index is provided in an extra ASCII file, and in the
-   * \c permittivity block of the database this file is indicated by
-   * \c optical_data, which has to be a relative path (relative to the directory where
-   * the main database file resides)
-   */
-  virtual void read_database(void) override;
-
-  /*!
    * \brief Setup the optical constants
    *
    * The data file is read, and the internal data structure containing complex
    * refractive index (n, k) is set up.
+   * Relative database paths are based on the material file directory.
+   * Relative input overrides are based on the simulation working directory.
    */
   virtual void do_init(void) override;
 
@@ -107,6 +99,9 @@ private:
 
   //! The destructor method
   static void _destroy(TiberModelObject* p);
+
+  //! Load the wavelength, refractive index and extinction coefficient table
+  void load_optical_data(const std::string& file);
 
   //! The file where we read optical data from
   std::string _datafile;

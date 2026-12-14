@@ -48,8 +48,6 @@ class  TC_DLLOCAL Pyropolarization: public PolarizationModel
 
    virtual void do_init(void);
 
-   virtual void read_database(void);
-
    virtual void do_calculate(const libMesh::Elem*, const libMesh::Point&) {};
 
   private:

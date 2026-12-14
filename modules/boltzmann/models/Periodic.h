@@ -70,7 +70,6 @@ class TC_DLLOCAL Periodic : public BoltzmannBoundaryModel
 
 
     /* We do not use this here: */
-    // virtual void read_interface_database(void);
 
 
     //! Create a new object of the same type

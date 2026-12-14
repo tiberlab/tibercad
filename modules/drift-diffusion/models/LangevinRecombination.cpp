@@ -53,19 +53,12 @@ LangevinRecombination::LangevinRecombination(const ModelOptions& options)
 
 
 void
-LangevinRecombination::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("permittivity");
-
-  _er = db.get("permittivity", _er);
-}
-
-void
 LangevinRecombination::do_init(void)
 {
 
-  get_parameter("gamma", _gamma);
+  const auto db = get_bulk_database("permittivity");
+  read_const_option("permittivity", _er, db);
+  read_option("gamma", _gamma);
 }
 
 void

@@ -207,7 +207,7 @@ CrystalDefs::_spacegroup_to_bravais =
   // 25–46 orthorhombic (mm2)
   3,3,3,3,3,3,3,
   3,3,3,4,4,4,4,
-  4,4,4,4,6,6,5,5,5,
+  4,4,4,6,6,5,5,5,
 
   // 47–74 orthorhombic (mmm)
   3,3,3,3,3,3,3,3,
@@ -380,7 +380,7 @@ CrystalDefs::get_bravais_lattice(const std::string& name)
   if ((name == "rhombohedral") || (name == "hR"))
       return "hR";
 
-  if ((name == "hexagonal") || (name == "wz") ||
+  if ((name == "hexagonal") || (name == "trigonal") || (name == "wz") ||
       (name == "wurtzite") || (name == "hP"))
       return "hP";
 
@@ -413,7 +413,10 @@ CrystalDefs::get_bravais_lattice(const std::string& name)
     id++;
   }
 
-  unsigned int bravais_id = _spacegroup_to_bravais[id];
+  if (id == 0 || id > _spacegroup_to_bravais.size())
+    return "";
+
+  unsigned int bravais_id = _spacegroup_to_bravais[id - 1];
 
   std::string bravais = "";
   if (bravais_id < 14)

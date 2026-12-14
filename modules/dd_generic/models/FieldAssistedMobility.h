@@ -61,9 +61,6 @@ class TC_DLLOCAL FieldAssistedMobility : public MobilityModelInterface
     //! constructor
     FieldAssistedMobility(const ModelOptions& options);
 
-    //! \copydoc MobilityModelInterface::read_database()
-    virtual void read_database(void) override;
-
     //! \copydoc MobilityModelInterface::do_init()
     virtual void do_init(void) override;
 

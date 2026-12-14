@@ -56,71 +56,68 @@ BulkDOS::BulkDOS(const ModelOptions& options) :
 
 
 void
-BulkDOS::read_database(void)
+BulkDOS::do_init(void)
 {
   // when reading from the database, we use the same data
   // as for kp
-  const Database& db = get_database();
+  const bool bulk = get_owner()->get_type() != PhysicalObject::BOUNDARY;
+  const auto& db = get_database();
+  const auto valence = bulk ? db.for_section("valenceband") : Database();
+  const auto bandgap_db = bulk ? db.for_section("bandgap") : Database();
+  const auto conduction = bulk ? db.for_section("conductionband") : Database();
+  const auto read = [this](const Database& section, const char* name, double value)
+  {
+    read_const_option(name, value, section);
+    return value;
+  };
 
-  if (get_particle() == 'e')
+  if (bulk && get_particle() == 'e')
   {
     // TODO: should bowing be applied to Eg(T) or Eg(0) ?
 
-    db.set_section("valenceband");
-    double Ev = db.get("E_v", 0.0);
+    double Ev = read(valence, "E_v", 0.0);
 
-    db.set_section("bandgap");
-    double bandgap = db.get("Eg_G", 1e3);
-    double varshni_a = db.get("varshni_alpha_G", 0.0);
-    double varshni_b = db.get("varshni_beta_G", 0.0);
+    double bandgap = read(bandgap_db, "Eg_G", 1e3);
+    double varshni_a = read(bandgap_db, "varshni_alpha_G", 0.0);
+    double varshni_b = read(bandgap_db, "varshni_beta_G", 0.0);
 
-    double Eg_L = db.get("Eg_L", 1e3);
-    double Eg_X = db.get("Eg_X", 1e3);
+    double Eg_L = read(bandgap_db, "Eg_L", 1e3);
+    double Eg_X = read(bandgap_db, "Eg_X", 1e3);
 
-    db.set_section("conductionband");
-    double mass = db.get("m_G", 1.0);
-    // spin degeneracy
-    unsigned short int deg = 2;
+    double mass = read(conduction, "m_G", 1.0);
+    unsigned short deg = 2;
+    std::string valley = "G";
+    read_const_option("valley", valley);
 
-    //effective_mass() = mass;
-
-    if ((Eg_L < bandgap) || (get_option("valley", "G") == "L"))
+    if (Eg_L < bandgap || valley == "L")
     {
       bandgap = Eg_L;
 
-      db.set_section("bandgap");
-      varshni_a = db.get("varshni_alpha_L", 0.0);
-      varshni_b = db.get("varshni_beta_L", 0.0);
+      varshni_a = read(bandgap_db, "varshni_alpha_L", 0.0);
+      varshni_b = read(bandgap_db, "varshni_beta_L", 0.0);
 
-      db.set_section("conductionband");
-      double m_L_t = db.get("m_L_t", 1.0);
-      double m_L_l = db.get("m_L_l", 1.0);
+      double m_L_t = read(conduction, "m_L_t", 1.0);
+      double m_L_l = read(conduction, "m_L_l", 1.0);
       // 2 = spin degeneracy, 8 = valley degeneracy
       deg = 2 * 8;
-      mass = std::pow(m_L_t * m_L_t * m_L_l, 1.0/3.0 );
-
-      //effective_mass() = mass * std::pow(64.0, 1.0/3.0);
+      mass = std::pow(m_L_t * m_L_t * m_L_l, 1.0/3.0);
     }
-    if ((Eg_X < bandgap) || (get_option("valley", "G") == "X"))
+    if (Eg_X < bandgap || valley == "X")
     {
       bandgap = Eg_X;
 
-      db.set_section("bandgap");
-      varshni_a = db.get("varshni_alpha_X", 0.0);
-      varshni_b = db.get("varshni_beta_X", 0.0);
+      varshni_a = read(bandgap_db, "varshni_alpha_X", 0.0);
+      varshni_b = read(bandgap_db, "varshni_beta_X", 0.0);
 
-      db.set_section("conductionband");
-      double m_X_t = db.get("m_X_t", 1.0);
-      double m_X_l = db.get("m_X_l", 1.0);
+      double m_X_t = read(conduction, "m_X_t", 1.0);
+      double m_X_l = read(conduction, "m_X_l", 1.0);
       // 2 = spin degeneracy, 6 = valley degeneracy
       deg = 2 * 6;
-      mass = std::pow(m_X_t * m_X_t * m_X_l, 1.0/3.0 );
-
-      //effective_mass() = mass * std::pow(36.0, 1.0/3.0);
+      mass = std::pow(m_X_t * m_X_t * m_X_l, 1.0/3.0);
     }
 
-    varshni_a = get_option("varshni_a", varshni_a);
-    varshni_b = get_option("varshni_b", varshni_b);
+    read_const_option("varshni_a", varshni_a);
+    read_const_option("varshni_b", varshni_b);
 
     _dos_mass.resize(1, mass);
     _degeneracy.resize(1, deg);
@@ -133,32 +130,25 @@ BulkDOS::read_database(void)
 
     effective_mass()[0] = mass;
   }
-  else if (get_particle() == 'h')
+  else if (bulk && get_particle() == 'h')
   {
-    db.set_section("valenceband");
-    reference_energy()[0] = db.get("E_v", 0.0);
+    reference_energy()[0] = read(valence, "E_v", 0.0);
 
     // we put the degeneracy to two, since the DOS mass contains the band degeneracy
-    unsigned short int deg = db.get("degeneracy", 2);
-    double mass = db.get("m_dos", 1.0);
+    const auto deg = valence.get("degeneracy", 2);
+    double mass = read(valence, "m_dos", 1.0);
 
     _dos_mass.resize(1, mass);
     _degeneracy.resize(1, deg);
 
     effective_mass()[0] = mass;
   }
-}
-
-
-void
-BulkDOS::do_init(void)
-{
 
   _ref_energies.resize(0);
-  get_parameter("level", reference_energy()[0]);
+  read_option("level", reference_energy()[0]);
   _ref_energies.push_back(reference_energy()[0]);
 
-  get_option("levels", _ref_energies);
+  read_const_option("levels", _ref_energies);
   if (_ref_energies.size() > 1)
     throw InitFailedException("bulk DOS model can not yet handle multiple bands");
 
@@ -180,10 +170,11 @@ BulkDOS::do_init(void)
     reference_energy()[0] = _ref_energies[0];
 
 
-  get_option("dos_mass", _dos_mass);
-
-
-  get_option("degeneracy", _degeneracy);
+  if (get_particle() == 'e' && !_dos_mass.empty())
+    read_const_option("m_dos", _dos_mass[0]);
+  if (!has_option("m_dos"))
+    read_const_option("dos_mass", _dos_mass);
+  read_const_option("degeneracy", _degeneracy);
 
 
   if (_dos_mass.size() != _ref_energies.size())

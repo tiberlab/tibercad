@@ -38,24 +38,10 @@ using namespace std;
 void
 Pyropolarization::do_init(void)
 {
- 
-  // read the Pz componenents in the crystal system
-  get_parameter("Pz", _Pz, true, initializer(&Pyropolarization::_initP));
-  _initP();
-  
+  const auto db = get_database_section("pyroelectricity");
+  read_option("Pz", _Pz, db, false, initializer(&Pyropolarization::_initP));
 }
 
-
-void
-Pyropolarization::read_database(void)
-{
-
-  // Read the Pz componenents in the crystal system
-  const Database& db = get_database();
-  db.set_section("pyroelectricity");
-  _Pz = db.get("Pz", _Pz);
-
-}
 
 
 void

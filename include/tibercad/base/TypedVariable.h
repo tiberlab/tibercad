@@ -32,7 +32,7 @@
 #include "tibercad/base/tiber_dll.h"
 
 #include <sstream>
-#include <set>
+#include <memory>
 
 
 //! The real variable class which is aware of the variable type
@@ -65,7 +65,7 @@ class TC_DLLOCAL TypedVariable : public VariableValue
 
     //! Register a variable
     void register_variable(T& variable, const TiberModelObject* ct,
-        InitializerBase<T>* initfun);
+        std::unique_ptr<InitializerBase<T>> initfun);
 
     //! Get the value in string representation
     virtual std::string get_value_string(void) const;
@@ -80,7 +80,7 @@ class TC_DLLOCAL TypedVariable : public VariableValue
 
   private:
 
-    typedef std::pair<const TiberModelObject*, InitializerBase<T>*> MapElem;
+    typedef std::pair<const TiberModelObject*, std::unique_ptr<InitializerBase<T>>> MapElem;
     typedef std::map<T*, MapElem> VarMap;
 
     //! The map containing all variables
@@ -99,14 +99,14 @@ class TC_DLLOCAL TypedVariable : public VariableValue
 template <typename T>
 void
 TypedVariable<T>::register_variable(T& variable, const TiberModelObject* ct,
-    InitializerBase<T>* initfunc)
+    std::unique_ptr<InitializerBase<T>> initfunc)
 {
-  if (_variables.find(&variable) == _variables.end())
+  auto [entry, inserted] = _variables.try_emplace(&variable, ct, std::move(initfunc));
+  if (inserted)
   {
-    _variables[&variable] = MapElem(ct, initfunc);
     _value = variable;
-    if (initfunc != NULL)
-      (*initfunc)(variable);
+    if (entry->second.second)
+      (*entry->second.second)(variable);
   }
 }
 
@@ -133,17 +133,12 @@ template <typename T>
 void
 TypedVariable<T>::do_unregister(const TiberModelObject* ct)
 {
-  typename VarMap::iterator iter(_variables.begin());
-  std::set<T*> to_be_removed;
-  for ( ; iter != _variables.end(); ++iter)
-    if ((iter->second).first == ct)
-      to_be_removed.insert(iter->first);
-
-  typename std::set<T*>::iterator it(to_be_removed.begin());
-  for ( ; it != to_be_removed.end(); ++it)
+  for (auto it = _variables.begin(); it != _variables.end();)
   {
-    delete _variables[*it].second;
-    _variables.erase(*it);
+    if (it->second.first == ct)
+      it = _variables.erase(it);
+    else
+      ++it;
   }
 }
 

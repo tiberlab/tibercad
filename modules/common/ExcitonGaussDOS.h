@@ -54,8 +54,6 @@ class TC_DLEXPORT ExcitonGaussDOS : public DensityOfStates
     ExcitonGaussDOS(const ModelOptions& options);
 
     //! Read parameters from database
-    virtual void read_database(void);
-
     virtual void do_init(void);
 
     virtual void do_reinit(void);

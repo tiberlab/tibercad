@@ -765,13 +765,14 @@ void
 BulkCrystal::read_database(void)
 {
 
+  _lattice_type = _mat->get_structure();
+
   if ( !(_mat->is_alloy()) )
   {
     //lattice constant are expressed in Angstrom
 
     Database db = _mat->get_database();
-    
-    _lattice_type = db.get("structure", "none");
+
 
     // TODO need to check somewhere if lattice constants are valid
     db.set_section("lattice");
@@ -783,8 +784,6 @@ BulkCrystal::read_database(void)
     _angles[0] = db.get("alpha", 90.0);
     _angles[1] = db.get("beta", 90.0);
     _angles[2] = db.get("gamma", 90.0);
-
-    db.set_section("atomistic_structure");
 
     unsigned int n_basis_specie = db.get("n_basis_specie", 0);
 
@@ -905,9 +904,7 @@ BulkCrystal::read_database(void)
       
 
     db = &tmp_db;
-    db->set_section("");
-
-    db->set_section("atomistic_structure");
+    db->set_section("lattice");
 
     unsigned int n_basis_specie = db->get("n_basis_specie", 0);
 
@@ -915,11 +912,8 @@ BulkCrystal::read_database(void)
     Database* dbB = &(mat_alloy->get_component_B()->get_database());
     Database* dbA = &(mat_alloy->get_component_A()->get_database());
 
-    dbA->set_section("");
-    _lattice_type = dbA->get("structure", "none");
-
-    dbB->set_section("atomistic_structure");
-    dbA->set_section("atomistic_structure");
+    dbB->set_section("lattice");
+    dbA->set_section("lattice");
 
     // the unique label for atoms in the primitive cell
     Atom::label_t label = 0;
@@ -995,7 +989,8 @@ BulkCrystal::set_cell_vectors(void)
   if (_bravais_lattice.empty())
   {
     // no lattice at all, we should not arrive here
-    throw InitFailedException("BulkCrystal created but no Bravais lattice given.");
+    throw InitFailedException("Unknown crystal type '" + _lattice_type +
+        "' for material " + _mat->get_name());
   }
 
   else if (_bravais_lattice.at(0) == 'a')

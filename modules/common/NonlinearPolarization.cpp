@@ -40,55 +40,41 @@ using namespace std;
 void
 NonlinearPolarization::do_init(void)
 {
-  PolarizationModel::do_init();
-
-  std::string sim_name = "";
-  get_parameter("strain_simulation", sim_name);
-  _strain.set_simulation(sim_name);
-
-}
-
-
-void
-NonlinearPolarization::read_database(void)
-{
-  // get piezoelectric_coefficients
-  const Database& db = get_database();
-      
-  if (get_material()->get_structure() == "wz")
+  const auto& structure = get_material()->get_structure();
+  if (structure == "wz" || structure == "zb")
   {
-    db.set_section("polarization/PRB88");
-    _e33 = db.get("e33", 0.0);
-    _e31 = db.get("e31", 0.0);
-    _e15 = db.get("e15", 0.0);
+    const auto db = get_database_section(
+        structure == "wz" ? "polarization/PRB88" : "piezoelectricity");
 
-    _2nd_order_coeff.resize(8, 0.0);
-    db.get("2nd_order_coefficients", _2nd_order_coeff);
+    if (structure == "wz")
+    {
+      read_const_option("e33", _e33, db);
+      read_const_option("e31", _e31, db);
+      read_const_option("e15", _e15, db);
+      read_const_option("Pz", _Psp, db);
+    }
+    else
+      read_const_option("e14", _e14, db);
 
-    _2nd_order_coeff[0] = db.get("B115", _2nd_order_coeff[0]);
-    _2nd_order_coeff[1] = db.get("B125", _2nd_order_coeff[1]);
-    _2nd_order_coeff[2] = db.get("B135", _2nd_order_coeff[2]);
-    _2nd_order_coeff[3] = db.get("B311", _2nd_order_coeff[3]);
-    _2nd_order_coeff[4] = db.get("B312", _2nd_order_coeff[4]);
-    _2nd_order_coeff[5] = db.get("B313", _2nd_order_coeff[5]);
-    _2nd_order_coeff[6] = db.get("B333", _2nd_order_coeff[6]);
-    _2nd_order_coeff[7] = db.get("B344", _2nd_order_coeff[7]);
+    const std::vector<std::string> coefficients = structure == "wz" ?
+        std::vector<std::string>{"B115", "B125", "B135", "B311", "B312", "B313", "B333", "B344"} :
+        std::vector<std::string>{"B114", "B124", "B156"};
+    _2nd_order_coeff.assign(coefficients.size(), 0.0);
+    db.read_option("2nd_order_coefficients", _2nd_order_coeff);
+    for (size_t i = 0; i < coefficients.size(); ++i)
+      db.read_option(coefficients[i], _2nd_order_coeff[i]);
 
-    _Psp = db.get("Pz", _Psp);
-  } 
-  else if (get_material()->get_structure() == "zb")
-  {
-    db.set_section("piezoelectricity");
-    _e14 = db.get("e14", 0.0);
-
-    _2nd_order_coeff.resize(3, 0.0);
-    db.get("2nd_order_coefficients", _2nd_order_coeff);
-
-    _2nd_order_coeff[0] = db.get("B114", _2nd_order_coeff[0]);
-    _2nd_order_coeff[1] = db.get("B124", _2nd_order_coeff[1]);
-    _2nd_order_coeff[2] = db.get("B156", _2nd_order_coeff[2]);
+    read_const_option("2nd_order_coefficients", _2nd_order_coeff);
+    if (_2nd_order_coeff.size() != coefficients.size())
+      throw InitFailedException("Incorrect number of second-order polarization coefficients");
+    for (size_t i = 0; i < coefficients.size(); ++i)
+      read_const_option(coefficients[i], _2nd_order_coeff[i]);
   }
 
+  PolarizationModel::do_init();
+  std::string sim_name;
+  read_const_option("strain_simulation", sim_name);
+  _strain.set_simulation(sim_name);
 }
 
 

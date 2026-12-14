@@ -49,7 +49,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 0.1
+        mu_max = 0.1
       }
     }
 

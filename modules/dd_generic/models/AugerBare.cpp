@@ -34,43 +34,6 @@
 
 
 void
-AugerBare::read_database(void)
-{
-  /*
-  const Database& db = get_database();
-  db.set_section("recombination/auger");
-
-  std::vector<double> data(2, 0);
-  db.get("A", data, true);
-  _An = data[0];
-  _Ap = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("B", data);
-  _Bn = data[0];
-  _Bp = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("C", data);
-  _Cn = data[0];
-  _Cp = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("H", data);
-  _Hn = data[0];
-  _Hp = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("N0", data);
-  _N0n = data[0];
-  _N0p = data[1];
-
-  */
-}
-
-
-
-void
 AugerBare::do_init(void)
 {
   RecombinationModelInterface::do_init();
@@ -79,7 +42,7 @@ AugerBare::do_init(void)
     throw InitFailedException("Bare Auger model needs exactly "
         "three recombining carriers");
 
-  get_parameter("rate_constant", _rate_constant);
+  read_option("rate_constant", _rate_constant);
 }
 
 

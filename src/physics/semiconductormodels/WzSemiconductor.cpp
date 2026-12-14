@@ -110,14 +110,15 @@ void WzSemiconductor::do_init()
 
 
 //--------------------------------------------------//
-void  WzSemiconductor::read_database_alloy(void)
+void
+WzSemiconductor::do_init_alloy(const PhysicalModel* comp_A, const PhysicalModel* comp_B, double xa)
 {
+  Semiconductor::do_init_alloy(comp_A, comp_B, xa);
 
-  const Database& db = get_database();
-
-  db.set_section("bandgap");
-  bow.EgGamma = db.get("bow_Eg_G", 0.0);
-
+  const auto db = get_database().for_section("bandgap");
+  db.set_alloy_mixing(Database::NONE);
+  bow.EgGamma = 0.0;
+  read_const_option("bow_Eg_G", bow.EgGamma, db);
 }
 
 

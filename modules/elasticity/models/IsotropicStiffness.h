@@ -58,15 +58,16 @@ class TC_DLLOCAL IsotropicStiffness : public StiffnessModel
     //! Initialize
     virtual void do_init(void) override;
 
-    virtual void read_database(void) override;
 
    
 
 
   private:
-  
-  double _young;
-  double _poisson;
+
+    void update_stiffness();
+
+    double _young;
+    double _poisson;
   
   
 };

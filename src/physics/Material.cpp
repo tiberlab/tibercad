@@ -30,6 +30,8 @@
 #include "tibercad/io/Messages.h"
 #include "tibercad/atomistic/CrystalDefs.h"
 
+#include <memory>
+
 
 
 Material::Material(const std::string& name,
@@ -125,87 +127,70 @@ Material::add_dopant(Dopant* dopant)
 Material*
 Material::create(const std::string& name, const ModelOptions& options)
 {
-  Material* mat = NULL;
+  ModelOptions resolved(options);
+  std::string material_name(name);
 
-  // first check if an alloy is specified
   if (options.has_submodel("alloy"))
   {
     ModelOptions alloy_opts(options.submodels_begin("alloy")->second);
+    auto component = alloy_opts.submodels_begin("component");
+    const auto end = alloy_opts.submodels_end("component");
+    if (std::distance(component, end) != 2)
+      throw InitFailedException("Currently alloys require exactly two components.");
 
-    ModelOptions::submodel_iterator comp_it(alloy_opts.submodels_begin("component"));
-    const ModelOptions::submodel_iterator comp_end(alloy_opts.submodels_end("component"));
+    alloy_opts.set_option("comp_A", component->second.get_name());
+    alloy_opts.set_option("x_A", component->second.get_option("x", 0.5));
+    ++component;
+    alloy_opts.set_option("comp_B", component->second.get_name());
+    alloy_opts.set_option("x_B", component->second.get_option("x", 0.5));
+    alloy_opts.set_option("datafile", alloy_opts.get_option("datafile", ""));
+    alloy_opts.set_option("alloy", true);
 
-    if (std::distance(comp_it, comp_end) != 2)
-      throw InitFailedException("Currently alloys with more than two components "
-          "cannot be defined.");
-
-    //for ( ; comp_it != comp_end; ++comp_it)
-    //{
-    //
-    //}
-
-    std::string comp_A(comp_it->second.get_name());
-    double x_A = comp_it->second.get_option("x", 0.5);
-    ++comp_it;
-    std::string comp_B(comp_it->second.get_name());
-    double x_B = comp_it->second.get_option("x", 0.5);
-
-    alloy_opts.set_option("comp_A", comp_A);
-    alloy_opts.set_option("comp_B", comp_B);
-
-    // we use this to disable database files
-    alloy_opts["datafile"] = alloy_opts.get_option("datafile", "");
-    alloy_opts.set_option("x_A", x_A);
-    alloy_opts.set_option("x_B", x_B);
-
-    ModelOptions new_options(options);
-    new_options.delete_submodels("alloy");
-    new_options += alloy_opts;
-    new_options["material"] = alloy_opts.get_name();
-    mat = Alloy::create(alloy_opts.get_name(), new_options);
-
-  }
-  else
-  {
-    Database db(name, options.get_option("datafile", ""));
-    db.set_section("");
-
-    if (db.is_alloy())
-      mat = Alloy::create(name, options);
-    else
-      mat = new Material(name, options);
-
+    material_name = alloy_opts.get_name();
+    resolved.delete_submodels("alloy");
+    resolved += alloy_opts;
+    resolved.set_option("material", material_name);
   }
 
-  if (mat != NULL)
-  {
-    mat->preinit();
-  }
-
-  return mat;
+  const Database db(material_name, resolved.get_option("datafile", ""), resolved);
+  return create_with_database(material_name, resolved, db);
 }
 
+
+Material*
+Material::create_with_database(const std::string& name,
+    const ModelOptions& options, const Database& database)
+{
+  std::unique_ptr<Material> material(database.is_alloy()
+      ? Alloy::create(name, options) : new Material(name, options));
+  material->preinit(database);
+  return material.release();
+}
 
 
 void
 Material::preinit(void)
 {
-  // set the database
-  ModelOptions opts;
+  ModelOptions options(get_options());
   if (is_alloy())
-    opts.set_option("alloy", "1");
+    options.set_option("alloy", true);
+  const Database db(get_name(), options.get_option("datafile", ""), options);
+  preinit(db);
+}
 
-  Database db(get_name(), get_options().get_option("datafile", ""), opts);
-  set_database(db);
 
-  // set the crystal structure at this point
-  _structure = get_database().get("structure", "none");
+void
+Material::preinit(const Database& database)
+{
+  set_database(database);
+  _structure = database.get_structure();
 
   bool hasx = get_options().find_option("x-growth-direction");
   bool hasy = get_options().find_option("y-growth-direction");
   bool hasz = get_options().find_option("z-growth-direction");
 
   bool use_defaults = !(hasx || hasy || hasz);
+  const auto lattice = CrystalDefs::get_bravais_lattice(_structure);
 
   unsigned int dim = get_option("dimension", 4);
   
@@ -213,14 +198,20 @@ Material::preinit(void)
       Messages::warning("Material " + get_name() + " has no mesh dimension "
           "associated. Cannot guess crystal directions.");
 
-  if (use_defaults)
+  if (use_defaults && (lattice == "aP" || lattice == "hR"))
+  {
+    // The usual pair of Miller planes is not orthogonal for these cells.
+    if (!get_options().find_option("euler_angles"))
+      get_options()["euler_angles"] = "(0,0,0)";
+  }
+  else if (use_defaults)
   {
     get_options()["x-growth-direction"] = "(1,0,0)";
     get_options()["y-growth-direction"] = "(0,1,0)";
   }
 
-  // read or set default growth directions for wurtzite
-  if (_structure == "wz")
+  // Read or set default growth directions for primitive hexagonal cells.
+  if (lattice == "hP")
   {
     if (use_defaults)
     {
@@ -279,7 +270,7 @@ Material::preinit(void)
   // the bulk crystal
   // if there is no structure assigned (e.g. air, vacuum,
   // effective media, etc), a nullptr will be returned
-  _bulk_crystal = BulkCrystal::create(this, opts);
+  _bulk_crystal = BulkCrystal::create(this, ModelOptions());
   if (_bulk_crystal != nullptr)
   {
     _bulk_crystal->init();
@@ -291,8 +282,6 @@ Material::preinit(void)
   }
 
   fill_species();
-
-  get_database().close();
 }
 
 

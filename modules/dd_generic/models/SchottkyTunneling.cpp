@@ -62,24 +62,13 @@ SchottkyTunneling::SchottkyTunneling(const ModelOptions& options)
 
 
 void
-SchottkyTunneling::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("schottky_tunneling");
-
-
-}
-
-
-
-void
 SchottkyTunneling::do_init(void)
 {
   RecombinationModelInterface::do_init();
 
-  _max_tunnel_length = get_option("maximum_tunnel_length", _max_tunnel_length);
-  _contact_name = get_option("contact", _contact_name);
-  get_parameter("effective_mass", _mass);
+  read_const_option("maximum_tunnel_length", _max_tunnel_length);
+  read_const_option("contact", _contact_name);
+  read_option("effective_mass", _mass);
 
   if (_contact_name.empty())
     throw ModelErrorException("Need a contact name for Schottky "

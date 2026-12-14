@@ -66,14 +66,9 @@ protected:
   
   virtual void do_init_alloy (const PhysicalModel *comp_A,
 			      const PhysicalModel *comp_B, double xa){};
-  
-  virtual void  read_database_alloy(void){};
-  /* This is not used here: */
-  virtual void read_database(void);
-  
-  
-  /* We do not use this here: */
-  //  virtual void read_interface_database(void);
+
+
+/* We do not use this here: */
   
   
   //! Create a new object of the same type

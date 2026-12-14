@@ -51,51 +51,20 @@ ThermalStress::~ThermalStress(void)
 void
 ThermalStress::do_init(void)
 {
+  const auto db = get_database().for_section("lattice");
 
-  libMesh::RealGradient body_force(0);
-  
- //Get reference lattice
-  _ref_temp = get_option("reference_temperature", SimulationOptions::temperature);
- 
-  get_parameter("thermal_expansion_coefficient", _alpha);
+  _ref_temp = SimulationOptions::temperature;
+  read_option("reference_temperature", _ref_temp, db);
 
- 
-  std::string temp_sim = get_option("thermal_simulation", "");
+  read_const_option("thermal_expansion_coefficient", _alpha, db);
+  read_const_option("thermal_coefficient", _alpha, db);
 
+  std::string temp_sim;
+  read_const_option("thermal_simulation", temp_sim);
   _temp.set_simulation(temp_sim);
 }
 
 
-
-void
-ThermalStress::read_database(void)
-{
-
-  const Database& db = get_database();
-  db.set_section("lattice");
-
-  vector<double> alpha;
-  db.get("thermal_coefficient", alpha);
-
-  switch (alpha.size())
-  {
-    case 1:
-      _alpha(0) = _alpha(1) = _alpha(2) = alpha[0];
-      break;
-    case 2:
-      _alpha(0) = _alpha(1) = alpha[0];
-      _alpha(2) = alpha[1];
-      break;
-    case 3:
-      _alpha(0) = alpha[0];
-      _alpha(1) = alpha[1];
-      _alpha(2) = alpha[2];
-      break;
-    default:
-      break;
-  }
-
-}
 
  
 

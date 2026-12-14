@@ -46,32 +46,16 @@ ConstantThermalConductivity::ConstantThermalConductivity(const ModelOptions& opt
 }
 
 void
-ConstantThermalConductivity::read_database(void)
-{
-
-  const Database& db = get_database();
-  db.set_section("thermal_conductivity/constant");
-
-  db.get("ThermCond", _kappa, false);
-  db.get("TempCoeff", _temp_coeff, false);
-  db.get("RefTemp", _ref_temp, false);
-
-}
-
-void
 ConstantThermalConductivity::do_init(void)
 {
+  const auto db = get_database_section("thermal_conductivity/constant");
 
-  get_parameter("ThermCond", _kappa, true);
-
-  get_parameter("TempCoeff", _temp_coeff);
+  read_const_option("ThermCond", _kappa, db);
+  read_const_option("TempCoeff", _temp_coeff, db);
+  read_const_option("RefTemp", _ref_temp, db);
 
   set_thermal_conductivity(_kappa);
-
   rotate();
-
-
-
 }
 
 

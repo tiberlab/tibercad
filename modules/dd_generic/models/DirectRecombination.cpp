@@ -47,17 +47,6 @@ DirectRecombination::QRecMap
 DirectRecombination::_qrec_vals;
 
 void
-DirectRecombination::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("recombination/direct");
-
-  C_ = db.get("C", C_);
-}
-
-
-
-void
 DirectRecombination::do_init(void)
 {
   RecombinationModelInterface::do_init();
@@ -66,9 +55,11 @@ DirectRecombination::do_init(void)
     throw InitFailedException("Direct recombination model needs exactly "
         "two recombining carriers");
 
-  get_parameter("C", C_);
+  const auto db = get_bulk_database("recombination/direct");
+  read_option("C", C_, db);
 
-  string quantumsim = get_option("optics_simulation", "");
+  string quantumsim;
+  read_const_option("optics_simulation", quantumsim);
   if (!quantumsim.empty())
   {
     _quantum_optics = SimulationInterface::find_simulation(quantumsim);
@@ -83,7 +74,7 @@ DirectRecombination::do_init(void)
     // TODO should check for consistency of regions
   }
 
-  get_parameter("extraction_barrier", _extraction_barrier);
+  read_option("extraction_barrier", _extraction_barrier, db);
 
 }
 

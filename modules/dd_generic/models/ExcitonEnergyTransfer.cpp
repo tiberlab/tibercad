@@ -39,26 +39,17 @@ using namespace std;
 
 
 void
-ExcitonEnergyTransfer::read_database(void)
-{
-  const Database& db = get_database();
-
-  db.set_section("permittivity");
-  _er = db.get("permittivity", 1.0);
-}
-
-
-
-void
 ExcitonEnergyTransfer::do_init(void)
 {
   RecombinationModelInterface::do_init();
 
-  _tau = get_option("tau", _tau);
-  _tau_rad = get_option("tau", _tau_rad);
-  _Rf   = get_option("forster_radius", _Rf);
-  _Rd   = get_option("dexter_radius", _Rd);
-  _R_da = get_option("average_distance", _R_da);
+  const auto db = get_bulk_database("permittivity");
+  read_const_option("permittivity", _er, db);
+  read_const_option("tau", _tau);
+  read_const_option("tau_rad", _tau_rad);
+  read_const_option("forster_radius", _Rf);
+  read_const_option("dexter_radius", _Rd);
+  read_const_option("average_distance", _R_da);
 
   if (get_carrier_names().size() != 2)
     throw InitFailedException("Exciton EnergyTransfer model needs exactly two recombining carriers");

@@ -44,10 +44,8 @@ ElasticityModel::create(const Material* mat, const ModelOptions& options)
 void
 ElasticityModel::do_init(void)
 {
-  PhysicalModel::SubmodelIterator  it;
-  it = submodels_begin("stiffness");
-  StiffnessModel* _sm = dynamic_cast<StiffnessModel*> ((*it).second);
-  _stiffness =  _sm->get_stiffness();
+  const auto it = submodels_begin("stiffness");
+  _stiffness_model = dynamic_cast<const StiffnessModel*>(it->second);
 
 
 }

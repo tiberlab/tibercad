@@ -53,26 +53,12 @@ LinearThermalConductivity::LinearThermalConductivity(const ModelOptions& options
 void
 LinearThermalConductivity::do_init(void)
 {
-
-  const ModelOptions& options = get_options();
-
-
-   kx0 = 0.0;
-   kz0 = 0.0;
-   mx  = 0.0;
-   mz  = 0.0;
-   z0  = 0.0;
-
- 
-   get_parameter("kx0",kx0);
-   get_parameter("mx",mx);
-   get_parameter("kz0",kz0);
-   get_parameter("mz",mz);
-   get_parameter("z0",z0);
-
-
-
-  
+  kx0 = kz0 = mx = mz = z0 = 0.0;
+  read_option("kx0", kx0);
+  read_option("mx", mx);
+  read_option("kz0", kz0);
+  read_option("mz", mz);
+  read_option("z0", z0);
 }
 
 

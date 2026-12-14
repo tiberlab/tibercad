@@ -55,25 +55,14 @@ DirectRecombination::DirectRecombination(const ModelOptions& options)
 
 
 void
-DirectRecombination::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("recombination/direct");
-
-  C_ = db.get("C", C_);
-  _gamma = db.get("gamma", _gamma);
-
-}
-
-
-
-void
 DirectRecombination::do_init(void)
 {
-  get_parameter("C", C_);
-  get_parameter("gamma", _gamma);
+  const auto db = get_bulk_database("recombination/direct");
+  read_option("C", C_, db);
+  read_option("gamma", _gamma, db);
 
-  string quantumsim = get_option("optics_simulation", "");
+  string quantumsim;
+  read_const_option("optics_simulation", quantumsim);
   if (!quantumsim.empty())
   {
     _quantum_optics = SimulationInterface::find_simulation(quantumsim);

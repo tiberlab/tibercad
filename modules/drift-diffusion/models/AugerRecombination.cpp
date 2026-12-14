@@ -28,6 +28,7 @@
 #include "AugerRecombination.h"
 #include "DriftDiffusionProperties.h"
 #include "tibercad/io/Database.h"
+#include "tibercad/physics/PhysicalObject.h"
 
 #include "tibercad/module/TiberModule.h"
 
@@ -52,53 +53,34 @@ AugerRecombination::AugerRecombination(const ModelOptions& options)
 
 
 void
-AugerRecombination::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("recombination/auger");
-
-  std::vector<double> data(2, 0);
-  db.get("A", data, true);
-  _An = data[0];
-  _Ap = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("B", data);
-  _Bn = data[0];
-  _Bp = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("C", data);
-  _Cn = data[0];
-  _Cp = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("H", data);
-  _Hn = data[0];
-  _Hp = data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("N0", data);
-  _N0n = data[0];
-  _N0p = data[1];
-
-}
-
-
-
-void
 AugerRecombination::do_init(void)
 {
-  if (has_parameter("Cn"))
+  const auto db = get_bulk_database("recombination/auger");
+  const bool bulk = get_owner()->get_type() != PhysicalObject::BOUNDARY;
+  _fixed_Cn = has_parameter("Cn") || db.has_value("Cn");
+  _fixed_Cp = has_parameter("Cp") || db.has_value("Cp");
+
+  const auto read_pair = [&](const char* name, double& electron, double& hole,
+      bool required = false)
   {
-    get_parameter("Cn", _Cn);
-    _fixed_Cn = true;
-  }
-  if (has_parameter("Cp"))
-  {
-    get_parameter("Cp", _Cp);
-    _fixed_Cp = true;
-  }
+    std::vector<double> pair{bulk ? 0.0 : electron, bulk ? 0.0 : hole};
+    read_const_option(name, pair, db, required);
+    if (pair.size() != 2)
+      throw InitFailedException(std::string("Auger coefficient '") + name +
+          "' requires an electron/hole pair");
+    electron = pair[0];
+    hole = pair[1];
+  };
+
+  read_pair("A", _An, _Ap, bulk && !(_fixed_Cn && _fixed_Cp));
+  read_pair("B", _Bn, _Bp);
+  read_pair("C", _Cn, _Cp);
+  read_pair("H", _Hn, _Hp);
+  read_pair("N0", _N0n, _N0p);
+  if (_fixed_Cn)
+    read_option("Cn", _Cn, db);
+  if (_fixed_Cp)
+    read_option("Cp", _Cp, db);
 }
 
 

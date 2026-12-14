@@ -38,99 +38,18 @@
 
 
 void
-DopingDependentMobility::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("mobility/doping_dependent");
-
-  formula_ = db.get("mobility_formula", formula_, true);
-
-  std::vector<double> empty(2, 0);
-
-  if (formula_ == 1)
-  {
-    // Model of Masetti et al.
-
-    std::vector<double> data(empty);
-    db.get("mumin1", data);
-    mumin_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("mumin2", data);
-    am_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("mu1", data);
-    mud_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = std::vector<double>(2, 1);
-    db.get("Cr", data);
-    ad_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("Cs", data);
-    N0_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("alpha", data);
-    an_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("beta", data);
-    a_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("Pc", data);
-    aa_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-  }
-  else
-  {
-    // Model of Arora et al.
-
-    std::vector<double> data(empty);
-    db.get("mumin", data, true);
-    mumin_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("am", data);
-    am_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("mud", data);
-    mud_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("ad", data);
-    ad_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = std::vector<double>(2, 1);
-    db.get("N0", data);
-    N0_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("aN", data);
-    an_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("A", data);
-    a_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("aA", data);
-    aa_ =  get_carrier_type() == 'e' ? data[0] : data[1];
-  }
-
-}
-
-
-void
 DopingDependentMobility::prepare_submodels(void)
 {
+  const auto db = get_database_section("mobility/doping_dependent");
+  read_const_option("mobility_formula", formula_, db, true);
+
   if (formula_ == 1)
   {
     ModelOptions opts;
     opts.set_option("type", "constant");
-    opts.set_option("particle", get_option("particle", "electron"));
+    std::string particle = "electron";
+    read_const_option("particle", particle);
+    opts.set_option("particle", particle);
 
     const_mob_ = MobilityModelInterface::create("constant", get_material(), opts);
     if (const_mob_ == NULL)
@@ -149,6 +68,38 @@ DopingDependentMobility::prepare_submodels(void)
 void
 DopingDependentMobility::do_init(void)
 {
+  const auto db = get_database_section("mobility/doping_dependent");
+  const auto carrier = get_carrier_type() == 'e' ? 0 : 1;
+  const auto coefficient = [&](const char* name, double fallback = 0.0, bool required = false)
+  {
+    read_const_option(name, fallback, db, carrier, required);
+    return fallback;
+  };
+
+  if (formula_ == 1)
+  {
+    // Masetti
+    mumin_ = coefficient("mumin1");
+    am_ = coefficient("mumin2");
+    mud_ = coefficient("mu1");
+    ad_ = coefficient("Cr", 1.0);
+    N0_ = coefficient("Cs");
+    an_ = coefficient("alpha");
+    a_ = coefficient("beta");
+    aa_ = coefficient("Pc");
+  }
+  else
+  {
+    // Arora
+    mumin_ = coefficient("mumin", 0.0, true);
+    am_ = coefficient("am");
+    mud_ = coefficient("mud");
+    ad_ = coefficient("ad");
+    N0_ = coefficient("N0", 1.0);
+    an_ = coefficient("aN");
+    a_ = coefficient("A");
+    aa_ = coefficient("aA");
+  }
 }
 
 

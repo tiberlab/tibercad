@@ -27,8 +27,13 @@
 
 #include "vector_value.h"
 #include "point.h"
+#include "tensor_value.h"
 
 #include <sstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <type_traits>
 #include <iostream>
 #include <list>
 #include <algorithm>
@@ -45,15 +50,7 @@ ModelOptions::ModelOptions(map<const string, string> options)
 }
 
 
-ModelOptions::ModelOptions(const ModelOptions& other)
-{
-  operator=(other);
-
-  _key = other._key;
-  _name = other._name;
-  _used = other._used;
-  _index = other._index;
-}
+ModelOptions::ModelOptions(const ModelOptions& other) = default;
 
 
 
@@ -65,45 +62,100 @@ ModelOptions::set_name(const std::string& name)
 }
 
 
+namespace
+{
+  ostringstream option_stream()
+  {
+    ostringstream stream;
+    stream.imbue(locale::classic());
+    stream << setprecision(numeric_limits<double>::max_digits10);
+    return stream;
+  }
+}
+
 template <typename T>
 void
 ModelOptions::set_option(const string& name, const T& value)
 {
-  ostringstream s;
-  s << value;
-
-  _options[name] = s.str();
+  auto stream = option_stream();
+  stream << value;
+  _options[name] = stream.str();
 }
 
 
-template <>
 void
-ModelOptions::set_option<libMesh::RealVectorValue>(const string& name,
-    const libMesh::RealVectorValue& value)
+ModelOptions::set_option(const string& name, const libMesh::RealVectorValue& value)
 {
-  ostringstream s;
-  s << "(" << value(0) << "," << value(1) << "," << value(2) << ")";
-
-  _options[name] = s.str();
+  set_option(name, vector<double>{value(0), value(1), value(2)});
 }
 
+
+void
+ModelOptions::set_option(const string& name, const libMesh::Point& value)
+{
+  set_option(name, vector<double>{value(0), value(1), value(2)});
+}
+
+
+void
+ModelOptions::set_option(const string& name, const libMesh::RealTensor& value)
+{
+  auto stream = option_stream();
+  stream << '(';
+  for (unsigned int row = 0; row < 3; ++row)
+  {
+    if (row > 0)
+      stream << ';';
+    stream << value(row, 0) << ',' << value(row, 1) << ',' << value(row, 2);
+  }
+  stream << ')';
+  _options[name] = stream.str();
+}
 
 
 template <typename T>
 void
 ModelOptions::set_option(const string& name, const vector<T>& value)
 {
-  ostringstream s;
-  unsigned int n = value.size();
-  if (n > 0)
+  if (value.empty())
   {
-    s << "(" << value[0];
-    for (unsigned int i = 1; i < n; i++)
-      s << "," << value[i];
-    s << ")";
+    _options[name].clear();
+    return;
   }
+  auto stream = option_stream();
+  stream << '(';
+  for (size_t i = 0; i < value.size(); ++i)
+  {
+    if (i > 0)
+      stream << ',';
+    if constexpr (std::is_same_v<T, string>)
+      stream << quoted(value[i]);
+    else
+      stream << value[i];
+  }
+  stream << ')';
+  _options[name] = stream.str();
+}
 
-  _options[name] = s.str();
+
+void
+ModelOptions::assign_value(const string& text, libMesh::RealVectorValue& value)
+{
+  Utils::extract_vector(text, value);
+}
+
+
+void
+ModelOptions::assign_value(const string& text, libMesh::Point& value)
+{
+  Utils::extract_vector(text, value);
+}
+
+
+void
+ModelOptions::assign_value(const string& text, libMesh::RealTensor& value)
+{
+  Utils::extract_tensor(text, value);
 }
 
 
@@ -143,12 +195,17 @@ ModelOptions::_find(const std::string& name) const
 string
 ModelOptions::get_raw_option_string(const string& name) const
 {
-  OptionsMap::const_iterator it(_options.find(name));
-  if (it != _options.end())
-    return(it->second);
-
-  return(string(""));
+  const string* value = find_raw_option(name);
+  return value == nullptr ? string() : *value;
 }
+
+const string*
+ModelOptions::find_raw_option(const string& name) const
+{
+  const auto it = _options.find(name);
+  return it == _options.end() ? nullptr : &it->second;
+}
+
 
 
 
@@ -238,19 +295,8 @@ ModelOptions::add_submodel(const string& name,
 
 
 ModelOptions&
-ModelOptions::operator=(const ModelOptions& rhs)
-{
-  _key = "";
-  _name = "";
-  _index = 0;
-  _options.clear();
-  _submodels.clear();
-  _used.clear();
+ModelOptions::operator=(const ModelOptions& rhs) = default;
 
-  *this += rhs;
-
-  return *this;
-}
 
 
 ModelOptions&
@@ -310,6 +356,7 @@ ModelOptions::clear(void)
 {
   _options.clear();
   _submodels.clear();
+  _used.clear();
 }
 
 
@@ -448,6 +495,22 @@ void ModelOptions::set_option<bool>(const string&, const bool&);
 template
 void ModelOptions::set_option<string>(const string&, const string&);
 
+
+template
+void ModelOptions::set_option<char>(const string&, const char&);
+template
+void ModelOptions::set_option<short>(const string&, const short&);
+template
+void ModelOptions::set_option<unsigned short>(const string&, const unsigned short&);
+template
+void ModelOptions::set_option<uint64_t>(const string&, const uint64_t&);
+
+template
+void ModelOptions::set_option<char>(const string&, const vector<char>&);
+template
+void ModelOptions::set_option<short>(const string&, const vector<short>&);
+template
+void ModelOptions::set_option<unsigned short>(const string&, const vector<unsigned short>&);
 
 template
 void ModelOptions::set_option<double>(const string&, const vector<double>&);

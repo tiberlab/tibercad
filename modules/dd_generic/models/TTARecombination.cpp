@@ -36,14 +36,6 @@ using namespace std;
 
 
 /*
-void
-TTARecombination::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("recombination/direct");
-
-  C_ = db.get("C", C_);
-}
 */
 
 
@@ -53,7 +45,8 @@ TTARecombination::do_init(void)
 {
   RecombinationModelInterface::do_init();
 
-  get_parameter("C", C_);
+  const auto db = get_bulk_database("recombination/direct");
+  read_option("C", C_, db);
 
   if (get_carrier_names().size() != 1)
     throw InitFailedException("Triplet-Triplet annihilation model "

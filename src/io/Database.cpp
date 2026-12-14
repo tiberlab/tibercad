@@ -25,6 +25,7 @@
 #include "tibercad/utils/Utils.h"
 #include "tibercad/io/Messages.h"
 #include "DatabaseException.h"
+#include "InputParser.h"
 
 #include "getpot.h"
 #include "dense_vector.h"
@@ -36,6 +37,8 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <iterator>
+#include <set>
 
 
 using namespace std;
@@ -50,177 +53,424 @@ Database::_path = "";
 
 
 
+namespace
+{
+  std::string crystal_type(const std::string& type)
+  {
+    if (type == "am" || type == "amorphous")
+      return "none";
+    if (type == "zincblende")
+      return "zb";
+    if (type == "wurtzite")
+      return "wz";
+    return type;
+  }
+}
+
 Database::Database(const string& material,
-    const string& datafile,
-    const ModelOptions& options)
-  : _section(""),
-    _file(NULL),
-    _options(options),
+    const string& datafile, const ModelOptions& options)
+  : Database(material, datafile, options, "")
+{
+}
+
+Database::Database(const string& material, const string& datafile,
+    const ModelOptions& options, const string& inherited_structure)
+  : _inherited_structure(inherited_structure),
     _is_alloy(false),
     _is_interface(false),
-   _mixing_type(VCA)
+    _mixing_type(VCA)
 {
+  for (const char* key : {"structure", "alloy", "comp_A", "comp_B"})
+    if (const auto* value = options.find_raw_option(key))
+      _options.set_option(key, *value);
   set_material(material, datafile);
-
-  // check if it is an alloy and create sub-databases
-  if (is_alloy() || is_interface())
-  {
-    vector<string> comp;
-    get_components(comp);
-
-    for (size_t i = 0; i < comp.size(); i++)
-      _comp_db.push_back(Database(comp[i]));
-  }
 }
 
+Database::Database(const Database& other) = default;
 
-Database::Database(const Database& other)
-  : _file(NULL)
-{
-  Database::operator=(other);
-}
-
-
-Database::~Database(void)
-{
-  close();
-}
-
+Database::~Database(void) = default;
 
 Database&
-Database::operator=(const Database& rhs)
-{
-  if (&rhs != this)
-  {
-    _material = rhs._material;
-    _datafile = rhs._datafile;
-    _options = rhs._options;
-    _is_alloy = rhs._is_alloy;
-    _is_interface = rhs._is_interface;
-    _mixing_type = rhs._mixing_type;
-    _comp_db = rhs._comp_db;
-    _comp_fractions = rhs._comp_fractions;
-    //set_material(_material, _datafile); // Does not work
-  }
+Database::operator=(const Database& rhs) = default;
 
-  return *this;
+
+
+void
+Database::load_material(const string& material, const string& datafile)
+{
+  close();
+  _section.clear();
+  _parameter_set.clear();
+  _comp_db.clear();
+  _comp_fractions.clear();
+  _material = material;
+  _is_interface = material.find('%') != string::npos;
+
+  const auto find_material_file = [&](const string& name)
+  {
+    for (const string* directory : {&_path, &_default_path})
+    {
+      if (directory->empty())
+        continue;
+      const auto base = boost::filesystem::path(*directory) / name;
+      for (const char* extension : {".tim", ".dat"})
+      {
+        const string candidate = base.string() + extension;
+        if (check_data_file(candidate))
+          return candidate;
+      }
+    }
+    return string();
+  };
+
+  string df;
+  if (datafile.empty())
+  {
+    df = find_material_file(material);
+
+    // Try the alternate spelling when the first two species are reversed.
+    if (df.empty() && !is_interface())
+    {
+      vector<string> species;
+      Utils::camel_tokenize(material, species);
+      if (species.size() >= 2)
+      {
+        std::swap(species[0], species[1]);
+        string alternate;
+        for (const string& element : species)
+          alternate += element;
+        df = find_material_file(alternate);
+      }
+    }
+  }
+  else
+    df = find_file(datafile);
+
+  const bool input_alloy = datafile.empty() &&
+      _options.find_raw_option("comp_A") != nullptr &&
+      _options.find_raw_option("comp_B") != nullptr;
+  if (df.empty() && !is_interface() && !input_alloy)
+    Messages::warning("Cannot open material data file for " + material);
+
+  _datafile = df;
+  _is_alloy = _options.find_option("alloy") || has_variable("alloy");
 }
 
 
 void
-Database::set_material(const string& material,
-    const string& datafile)
+Database::set_material(const string& material, const string& datafile)
 {
+  load_material(material, datafile);
+  if (!is_alloy() && !is_interface())
+    return;
 
-  _material = material;
-
-  if (_material.find("%", 0) != string::npos)
-    _is_interface = true;
-  
-  if (_options.find_option("alloy"))
-    _is_alloy = true;
-
-
-  string df(datafile);
-  if (df.size() == 0)
+  vector<string> components;
+  get_components(components);
+  const string local_type = is_alloy() ? local_structure() : string();
+  const string& type = local_type.empty() ? _inherited_structure : local_type;
+  for (const string& component : components)
   {
-    
-    df = find_file(material + ".dat");
-
-    // we would like to check different filenames 
-    // e.g. for alloys InGaP = GaInP
-    // So we try to invert the first two atom species
-    if (!check_data_file(df) && !is_interface())
-    {
-      std::vector<std::string> elems;
-      Utils::camel_tokenize(material, elems);
-      if (elems.size() >= 2)
-      {
-        ostringstream mat;
-        mat << elems[1] << elems[0];
-
-        for (unsigned int k = 2; k < elems.size(); k++)  
-          mat << elems[k];
-        
-        df = find_file(mat.str() + ".dat");
-
-        // if it is found, we need to invert the alloy fractions accordingly
-        if (check_data_file(df) && !is_interface())
-        {
-          std::swap(_comp_fractions[0], _comp_fractions[1]);
-        }
-      }
-
-    }
-      
+    if (component.empty())
+      throw DatabaseException("Missing component for material " + material);
+    _comp_db.push_back(Database(component, "", ModelOptions(), type));
   }
-  else
-    df = find_file(df);
-
-  if (!check_data_file(df) && !is_interface() )
-  {
-    string msg("Cannot open material data file for ");
-    msg += material;
-    Messages::warning(msg);
-    //throw DatabaseException(msg);
-  }
-  
-  _datafile = df;
-  
-  // it might be an alloy
-  open();
-  if (_file->have_variable("alloy")) _is_alloy = true;
-  
-  close();
-  
 }
 
 
+void
+Database::select_structure(ModelOptions& data) const
+{
+  const auto* requested = _options.find_raw_option("structure");
+  const auto begin = data.submodels_begin("Structure");
+  const auto end = data.submodels_end("Structure");
+  if (begin == end)
+  {
+    const string type = crystal_type(data.get_raw_option_string("structure"));
+    if (_datafile.empty() && _options.find_raw_option("alloy") != nullptr &&
+        requested != nullptr && !requested->empty())
+    {
+      data.set_option("structure", *requested);
+      return;
+    }
+    if (requested != nullptr && !requested->empty() &&
+        crystal_type(*requested) != (type.empty() ? "none" : type))
+      throw DatabaseException("Unknown structure '" + *requested +
+          "' for material " + _material + " in " + _datafile);
+    return;
+  }
+
+  const string default_name = data.get_raw_option_string("default_structure");
+  const ModelOptions* default_block = nullptr;
+  const ModelOptions* explicit_block = nullptr;
+  const ModelOptions* compatible_block = nullptr;
+  size_t compatible_count = 0;
+  string names;
+  std::set<string> seen;
+  for (auto it = begin; it != end; ++it)
+  {
+    const auto& block = it->second;
+    const auto& name = block.get_name();
+    if (name.empty() || !seen.insert(name).second)
+      throw DatabaseException("Missing or duplicate Structure name in " + _datafile);
+    if (!names.empty())
+      names += ", ";
+    names += name;
+    if (name == default_name)
+      default_block = &block;
+    if (requested != nullptr && name == *requested)
+      explicit_block = &block;
+    const string type = crystal_type(block.get_option("structure", name));
+    if (!_inherited_structure.empty() && type == _inherited_structure)
+    {
+      compatible_block = &block;
+      ++compatible_count;
+    }
+  }
+
+  const string context = " for material " + _material + " in " + _datafile +
+      ". Available structures: " + names;
+  if (!default_name.empty() && default_block == nullptr)
+    throw DatabaseException("Unknown default structure '" + default_name + "'" + context);
+
+  const ModelOptions* selected = nullptr;
+  if (requested != nullptr && !requested->empty())
+  {
+    if (explicit_block == nullptr)
+      throw DatabaseException("Unknown structure '" + *requested + "'" + context);
+    selected = explicit_block;
+  }
+  else if (!_inherited_structure.empty())
+  {
+    if (compatible_count == 1)
+      selected = compatible_block;
+    else if (default_block != nullptr && crystal_type(default_block->get_option(
+        "structure", default_name)) == _inherited_structure)
+      selected = default_block;
+    else
+      throw DatabaseException("Cannot choose a structure of type '" +
+          _inherited_structure + "' for an alloy component" + context);
+  }
+  else if (default_block != nullptr)
+    selected = default_block;
+  else if (seen.size() == 1)
+    selected = &begin->second;
+  else
+    throw DatabaseException("Specify a structure" + context);
+
+  ModelOptions resolved(*selected);
+  resolved.set_option("structure", resolved.get_option("structure", resolved.get_name()));
+  data = resolved;
+}
 
 
 void
 Database::do_open(void) const
 {
-  assert(_file == NULL);
-
-  if (!_datafile.empty() && (!check_data_file(_datafile) && !is_interface()))
+  if (boost::filesystem::path(_datafile).extension() == ".tim" || _datafile.empty())
   {
-    string msg("Cannot open material data file '");
-    msg += _datafile + "'";
-    Messages::warning(msg);
-    //throw DatabaseException(msg);
+    auto data = std::make_shared<ModelOptions>();
+    if (!_datafile.empty())
+      InputParser().parse_file(_datafile, *data);
+    select_structure(*data);
+    _data = data;
   }
-
-  if (_datafile.empty())
-    _file = new GetPot();
   else
-    _file = new GetPot(_datafile);
+  {
+    auto data = std::make_shared<GetPot>(_datafile);
+    const auto* requested = _options.find_raw_option("structure");
+    if (requested != nullptr && !requested->empty() &&
+        crystal_type(*requested) != crystal_type((*data)("structure", "none")))
+      throw DatabaseException("Unknown structure '" + *requested +
+          "' for material " + _material + " in " + _datafile);
+    _legacy_data = data;
+  }
+}
+
+
+string
+Database::local_structure() const
+{
+  open();
+  if (_legacy_data)
+    return crystal_type((*_legacy_data)("structure", ""));
+  return crystal_type(_data->get_raw_option_string("structure"));
+}
+
+
+string
+Database::get_structure() const
+{
+  const string type = local_structure();
+  if (!type.empty())
+    return type;
+  if (is_alloy() && !_comp_db.empty())
+    return _comp_db.front().get_structure();
+  return "none";
+}
+
+
+string
+Database::get_structure_name() const
+{
+  open();
+  if (_data && !_data->get_name().empty())
+    return _data->get_name();
+  return get_structure();
+}
+
+
+void
+Database::set_interface(const string& datafile, const Database& first, const Database& second)
+{
+  load_material(first.get_material() + "%" + second.get_material(), datafile);
+  _comp_db = {first, second};
 }
 
 
 void
 Database::close()
 {
-  delete _file;
-  _file = NULL;
+  _data.reset();
+  _legacy_data.reset();
 }
 
 
 void
 Database::set_section(const string& section) const
 {
-  open();
-
   _section = section;
-  if (_section.size() != 0)
-    _file->set_prefix(_section + "/");
-  else
-    _file->set_prefix("");
+  _parameter_set.clear();
 
-  for (size_t i = 0; i < _comp_db.size(); i++)
-    _comp_db[i].set_section(section);
+  for (const Database& component : _comp_db)
+    component.set_section(section);
 }
 
+
+Database
+Database::for_section(const string& section, const string& parameter_set) const
+{
+  open();
+  Database selected(*this);
+  selected.set_section(section);
+  selected._parameter_set = parameter_set;
+  selected.material_section();
+  return selected;
+}
+
+
+string
+Database::get_parameter_set() const
+{
+  open();
+  const ModelOptions* section = material_section();
+  return section == nullptr ? string() : section->get_name();
+}
+
+
+const ModelOptions*
+Database::find_section(const string& section) const
+{
+  const ModelOptions* block = _data.get();
+  istringstream path(section);
+  string key;
+  while (block != nullptr && getline(path, key, '/'))
+  {
+    // A native lattice block can also provide the legacy atomic-basis section.
+    if (key == "atomistic_structure" && !block->has_submodel(key))
+      key = "lattice";
+    const auto first = block->submodels_begin(key);
+    const auto end = block->submodels_end(key);
+    if (first == end)
+      return nullptr;
+    if (std::next(first) != end)
+      throw DatabaseException("Ambiguous material section '" + section + "' in " + _datafile);
+    block = &first->second;
+  }
+  return block;
+}
+
+
+const ModelOptions*
+Database::material_section() const
+{
+  const ModelOptions* block = find_section(_section);
+  if (block == nullptr || !block->has_submodel("ParameterSet"))
+  {
+    if (!_parameter_set.empty())
+      throw DatabaseException("Unknown parameter set '" + _parameter_set +
+          "' for section '" + _section + "' in " + _datafile);
+    return block;
+  }
+
+  const string context = " for section '" + _section + "' in " + _datafile;
+  const string default_set = block->get_raw_option_string("default");
+  const ModelOptions* fallback = nullptr;
+  const ModelOptions* selected = nullptr;
+  std::set<string> names;
+  for (auto it = block->submodels_begin("ParameterSet");
+      it != block->submodels_end("ParameterSet"); ++it)
+  {
+    const string& name = it->second.get_name();
+    if (name.empty() || !names.insert(name).second)
+      throw DatabaseException("Missing or duplicate parameter set name" + context);
+    if (name == default_set)
+      fallback = &it->second;
+    if (name == _parameter_set)
+      selected = &it->second;
+  }
+
+  if (fallback == nullptr)
+    throw DatabaseException("A valid default parameter set is required" + context);
+  if (_parameter_set.empty())
+    return fallback;
+  if (selected == nullptr)
+    throw DatabaseException("Unknown parameter set '" + _parameter_set + "'" + context);
+  return selected;
+}
+
+
+const string*
+Database::find_local_option(const string& variable) const
+{
+  const auto* block = material_section();
+  const auto* value = block == nullptr ? nullptr : block->find_raw_option(variable);
+  if (value == nullptr && _section == "lattice" && _parameter_set.empty())
+  {
+    // Older native files stored the basis separately from the cell geometry.
+    const auto* basis = find_section("atomistic_structure");
+    if (basis != nullptr && basis != block)
+      value = basis->find_raw_option(variable);
+  }
+  return value;
+}
+
+
+string
+Database::legacy_key(const string& variable) const
+{
+  const string key = _section.empty() ? variable : _section + "/" + variable;
+  if (_section == "lattice" && !_legacy_data->have_variable(key.c_str()))
+    return "atomistic_structure/" + variable;
+  return key;
+}
+
+
+template <typename T>
+T
+Database::get_local(const string& variable, T default_value) const
+{
+  open();
+  if (_legacy_data)
+  {
+    if (!_parameter_set.empty())
+      material_section();
+    const string key = legacy_key(variable);
+    return (*_legacy_data)(key.c_str(), default_value);
+  }
+
+  const auto* value = find_local_option(variable);
+  return value == nullptr ? default_value : Utils::convert<T>(*value);
+}
 
 
 
@@ -229,11 +479,10 @@ Database::get_components(vector<string>& comp) const
 {
   if (is_alloy())
   {
-    open();
-    // TODO extend to any type of alloy
+    const Database root = for_section("");
     comp.resize(2);
-    comp[0] = (*_file)("comp_A", "");
-    comp[1] = (*_file)("comp_B", "");
+    comp[0] = _options.get_option("comp_A", root.get_local("comp_A", string()));
+    comp[1] = _options.get_option("comp_B", root.get_local("comp_B", string()));
   }
   else if (is_interface())
   {
@@ -321,8 +570,9 @@ Database::find_file(const string& file) const
 
   // Needs boost >1.41
   boost::filesystem::path p(file);
-  if (p.is_relative())
-    p = _path / p;
+  if (!p.is_relative())
+    return check_data_file(file) ? file : string();
+  p = _path / p;
 
   if ((_path.size() == 0) || !check_data_file(p.string()))
   {
@@ -380,7 +630,7 @@ Database::get(const string& variable, T default_value,
   else
   {
     if (required) require_variable(variable);
-    result = (*_file)(variable.c_str(), default_value);
+    result = get_local(variable, default_value);
   }
 
   return result;
@@ -445,7 +695,28 @@ Database::has_variable(const string& variable) const
 {
   open();
 
-  return _file->have_variable(variable.c_str());
+  if (_legacy_data)
+  {
+    const string key = legacy_key(variable);
+    return _legacy_data->have_variable(key.c_str());
+  }
+
+  return find_local_option(variable) != nullptr;
+}
+
+
+bool
+Database::has_value(const string& variable) const
+{
+  if (has_variable(variable))
+    return true;
+
+  if (is_alloy() && _mixing_type != NONE)
+    for (const Database& component : _comp_db)
+      if (component.has_value(variable))
+        return true;
+
+  return false;
 }
 
 
@@ -493,12 +764,12 @@ Database::get(const string& variable, const string& default_value, bool required
      result = _comp_db[0].get(variable, default_value, required);
 
     // override from alloy DB
-    result = (*_file)(variable.c_str(), result);
+    result = get_local(variable, result);
    }
    else
    {
      if (required) require_variable(variable);
-     result = (*_file)(variable.c_str(), default_value);
+     result = get_local(variable, default_value);
    }
 
    return result;
@@ -541,18 +812,18 @@ Database::get(const string& variable, double default_value,
 
     if (n == 2)
     {
-      double bow = (*_file)(string("bow_" + variable).c_str(), 0.0);
+      double bow = get_local("bow_" + variable, 0.0);
       result -= bow * _comp_fractions[0] * _comp_fractions[1];
     }
 
     // override from alloy DB
-    result = (*_file)(variable.c_str(), result);
+    result = get_local(variable, result);
 
   }
   else
   {
     if (required) require_variable(variable);
-    result = (*_file)(variable.c_str(), default_value);
+    result = get_local(variable, default_value);
   }
 
   return result;
@@ -594,7 +865,7 @@ Database::get(const string& variable, vector<double>& data, bool required) const
     {
       size_t nr = result.size();
       libMesh::DenseVector<double> bow(nr);
-      string s((*_file)(string("bow_" + variable).c_str(),""));
+      string s(get_local("bow_" + variable, string()));
       Utils::extract_vector(s, bow.get_values());
       if (bow.size() == 1)
         bow.get_values() = vector<double>(nr, bow(0));
@@ -678,7 +949,7 @@ Database::get(const string& variable,
     {
       size_t nr = result.size();
       DenseVector<double> bow(nr);
-      string s((*_file)(string("bow_" + variable).c_str(),""));
+      string s(get_local("bow_" + variable, string()));
       Utils::extract_vector(s, bow.get_values());
       if (bow.size() == 1)
         bow.get_values() = vector<double>(nr, bow(0));
@@ -783,7 +1054,7 @@ Database::get(const string& variable, libMesh::RealTensor& tensor,
     if (n == 2)
     {
       libMesh::RealTensor bow;
-      string s((*_file)(string("bow_" + variable).c_str(),"0.0"));
+      string s(get_local("bow_" + variable, string("0.0")));
 
       Utils::extract_tensor(s, bow);
 
@@ -811,6 +1082,12 @@ Database::get(const string& variable, libMesh::RealTensor& tensor,
 
 template
 int Database::get(const string&, int, bool) const;
+
+template
+unsigned int Database::get(const string&, unsigned int, bool) const;
+
+template
+char Database::get(const string&, char, bool) const;
 
 template
 bool Database::get(const string&, bool, bool) const;

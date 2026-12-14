@@ -535,8 +535,9 @@ specified in an array, e.g. :math:`\tau_{min} = (1e-5, 3e-6)`.
      \end{table}
     
 
-The recombination times and trap level can be overridden from the input file by using
-the keywords of Table :ref:`SRH input file parameters<srh_par>`.
+Use the same material keywords in the simulation input to override their values.
+The keywords ``tau_n`` and ``tau_p`` set the recombination times directly.
+Use ``Etrap`` for the trap level. Existing input files can still use ``Et``.
 
 ..  _srh_par :
    
@@ -552,7 +553,7 @@ the keywords of Table :ref:`SRH input file parameters<srh_par>`.
      \hline
      $tau_n$ & \texttt{tau\_n} \\
      $tau_p$ & \texttt{tau\_p} \\
-     $E^*$ & \texttt{E\_t}
+     $E^*$ & \texttt{Etrap}
      \end{tabular}
      \caption{SRH input file parameters}
      \label{table:srh_params_input}
@@ -615,10 +616,10 @@ with temperature dependent parameters
 
     C_{\{n,p\}} = \left(A + B\frac{T}{T_0} + C\left(\frac{T}{T_0}\right)^2\right)\left(1 + H e^{-\{n,p\}/N_0}\right)
  
-The parameters A;B;C;H and :math:`N_0` are taken exclusively from the database. They are
-different for :math:`C_n` and :math:`C_p` and have to be specified as arrays with keywords ``A``, ``B``, ``C``, ``H``, ``N0``,
-e.g. ``A = (1e-31, 1e-32)``. The calculated values for :math:`C_n` and :math:`C_p` can be overridden from
-the input file by specifying values for the keywords ``Cn`` and ``Cp`` .
+Use ``A``, ``B``, ``C``, ``H``, and ``N0`` in either the material database or
+the simulation input. Each takes an electron/hole pair, for example
+``A = (1e-31, 1e-32)``. Use ``Cn`` or ``Cp`` to specify a fixed coefficient
+for the corresponding carrier in either source.
 
 
 Optical generation
@@ -728,10 +729,10 @@ only on temperature by means of the following formula:
 
     \mu_{const} = \mu_0 (T/T_0)^{-\gamma}
 
-In the material data file :math:`\mu_0` and :math:`\gamma`  
-have to be specified with the keywords ``mu_max`` and ``exponent``. 
-:math:`\mu_0` can be overridden from the ``physical_model`` section using the keyword
-``mu`` or from the Region sections using the keywords ``mu_e`` and ``mu_h`` .
+Use ``mu_max`` for :math:`\mu_0` and ``exponent`` for :math:`\gamma` in both the
+material database and the simulation input. The database stores electron and hole pairs.
+An input override can give a scalar for the selected carrier or a pair in electron,
+hole order. The legacy input aliases ``mu``, ``mu_e``, and ``mu_h`` are still accepted.
 
 
 Doping dependent mobility model

@@ -28,6 +28,7 @@
 
 #include "tibercad/base/TypeDefs.h"
 #include "tibercad/base/IDSet.h"
+#include "tibercad/base/ModelOptions.h"
 #include "tibercad/base/tiber_dll.h"
 
 #include <map>
@@ -39,7 +40,6 @@
 
 class Device;
 class Database;
-class ModelOptions;
 class SimulationInterface;
 
 //! The control module of TiberCAD
@@ -131,6 +131,9 @@ class TC_DLLOCAL Control
     //! The inputfile
     std::string _inputfile;
 
+    //! The fully evaluated input, including active includes
+    ModelOptions _input;
+
 
     //! The device we control
     Device* _device = nullptr;
@@ -153,7 +156,7 @@ class TC_DLLOCAL Control
 
 
     //! Setup global simulation options
-    void setup_globals(const ModelOptions& opts);
+    void setup_globals(const ModelOptions& opts, const std::string& device_key);
 
 
     //! Setup a model

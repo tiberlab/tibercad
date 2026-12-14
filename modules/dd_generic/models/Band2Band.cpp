@@ -38,20 +38,6 @@ using namespace std;
 
 
 void
-Band2Band::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("recombination/bbt");
-
-  _B_param = db.get("B", _B_param);
-  _sigma = db.get("sigma", _sigma);
-  _E0 = db.get("E0", _E0);
-
-}
-
-
-
-void
 Band2Band::do_init(void)
 {
   RecombinationModelInterface::do_init();
@@ -72,9 +58,10 @@ Band2Band::do_init(void)
         "does not make sense for uncharged particles.");
   }
 
-  get_parameter("B", _B_param);
-  get_parameter("sigma", _sigma);
-  get_parameter("E0", _E0); // V/cm
+  const auto db = get_bulk_database("recombination/bbt");
+  read_option("B", _B_param, db);
+  read_option("sigma", _sigma, db);
+  read_option("E0", _E0, db); // V/cm
 }
 
 

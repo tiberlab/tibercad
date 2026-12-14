@@ -53,17 +53,10 @@ class TC_DLLOCAL SiStrainedMobility : public MobilityModelInterface
     //! \copydoc MobilityModelInterface::get_mobility()
     virtual double get_mobility(void) override;
 
-    //! \copydoc MobilityModelInterface::get_mobility_derivatives()
-    virtual void get_mobility_derivatives(std::vector<double>& dm) override;
-
-
   protected:
 
     //! constructor
     SiStrainedMobility(const ModelOptions& options);
-
-    //! \copydoc MobilityModelInterface::read_database()
-    virtual void read_database(void) override;
 
     //! \copydoc MobilityModelInterface::do_init()
     virtual void do_init(void) override;

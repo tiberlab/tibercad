@@ -33,6 +33,7 @@
 #include "libmesh/vector_value.h"
 #include "libmesh/tensor_value.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,16 @@ class Database
     const std::string& get_material(void) const;
 
 
+    //! Crystal type used by the material's physics models
+    std::string get_structure() const;
+
+    //! Selected structure name, which may differ from the crystal type
+    std::string get_structure_name() const;
+
+    //! Load an interface using the already selected constituent databases
+    void set_interface(const std::string& datafile,
+        const Database& first, const Database& second);
+
     //! Set the data file
     void set_data_file(const std::string& file);
 
@@ -131,6 +142,13 @@ class Database
      * Call this method always before reading data.
      */
     void set_section(const std::string& section) const;
+
+    //! Select a section and optional named set without changing this database
+    Database for_section(const std::string& section,
+        const std::string& parameter_set = "") const;
+
+    //! Get the effective parameter set name, if the selected section has named sets
+    std::string get_parameter_set() const;
 
     //! Get the name of the model
     const std::string& get_section(void) const;
@@ -174,6 +192,36 @@ class Database
 
     //! Checks if a given variable is present in the database
     bool has_variable(const std::string& variable) const;
+
+    //! Check the selected section and, when mixing, its constituents
+    bool has_value(const std::string& variable) const;
+
+
+    //! Assign a material value to the destination
+    template <typename T>
+    void read_option(const std::string& name, T& value, bool required = false) const
+    {
+      value = get(name, value, required);
+    }
+
+    template <typename T>
+    void read_option(const std::string& name, std::vector<T>& value,
+        bool required = false) const
+    {
+      get(name, value, required);
+    }
+
+    void read_option(const std::string& name, libMesh::RealVectorValue& value,
+        bool required = false) const
+    {
+      get(name, value, required);
+    }
+
+    void read_option(const std::string& name, libMesh::RealTensor& value,
+        bool required = false) const
+    {
+      get(name, value, required);
+    }
 
 
     //! Get data of some type
@@ -236,19 +284,24 @@ class Database
     //! The currently used data file
     std::string _datafile;
 
-    //! The file parser
-    /*!
-     * The actual file pointer does not make part of the
-     * internal state of the database, and we want to assign it
-     * on the fly when accessing the database.
-     */
-    mutable GetPot* _file;
+    //! A named set selected by for_section()
+    mutable std::string _parameter_set;
 
+    //! Parsed data is shared by database copies
+    mutable std::shared_ptr<const GetPot> _legacy_data;
+    mutable std::shared_ptr<const ModelOptions> _data;
+
+    //! Crystal type requested by the containing alloy
+    std::string _inherited_structure;
+
+    Database(const std::string& material, const std::string& datafile,
+        const ModelOptions& options, const std::string& inherited_structure);
+
+    void load_material(const std::string& material, const std::string& datafile);
+    void select_structure(ModelOptions& data) const;
+    std::string local_structure() const;
 
     //! The options to control database access
-    /*!
-     * In future this will contain the data read from the database
-     */
     ModelOptions _options;
 
 
@@ -289,6 +342,15 @@ class Database
     //! Does the real opening of the database
     void do_open(void) const TC_DLLOCAL;
 
+    //! Look up an unmixed scalar in the selected material section
+    template <typename T>
+    T get_local(const std::string& variable, T default_value) const;
+
+    const ModelOptions* material_section() const;
+    const ModelOptions* find_section(const std::string& section) const;
+    const std::string* find_local_option(const std::string& variable) const;
+    std::string legacy_key(const std::string& variable) const;
+
     //! Check for a variable and throw exception if it is not found
     void require_variable(const std::string& variable) const TC_DLLOCAL;
 
@@ -304,7 +366,6 @@ Database::Database(void)
   : _material(""),
     _section(""),
     _datafile(""),
-    _file(NULL),
     _is_alloy(false),
     _is_interface(false),
     _mixing_type(VCA)
@@ -340,6 +401,7 @@ inline
 void
 Database::set_data_file(const std::string& file)
 {
+  close();
   _datafile = file;
 }
 
@@ -356,7 +418,7 @@ inline
 void
 Database::open(void) const
 {
-  if (_file == NULL)
+  if (!_data && !_legacy_data)
     do_open();
 }
 

@@ -38,14 +38,6 @@ using namespace std;
 
 
 void
-ExcitonISC::read_database(void)
-{
-  const Database& db = get_database();
-}
-
-
-
-void
 ExcitonISC::do_init(void)
 {
   RecombinationModelInterface::do_init();
@@ -55,7 +47,7 @@ ExcitonISC::do_init(void)
     throw InitFailedException("Exciton ISC model needs exactly "
         "two recombining carriers");
 
-  get_parameter("C", _C);
+  read_option("C", _C);
 
   const DriftDiffusionProperties& dd = get_bulk_driftdiffusionproperties();
   vector<double> spin;

@@ -36,31 +36,16 @@
 
 
 void
-ConstantMobility::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("mobility/constant");
-
-  std::vector<double> data(2, 0);
-  db.get("mu_max", data, true);
-  mu0_ = get_carrier_type() == 'e' ? data[0] : data[1];
-
-  data = std::vector<double>(2, 0);
-  db.get("exponent", data);
-  exp_ = get_carrier_type() == 'e' ? data[0] : data[1];
-
-}
-
-
-
-void
 ConstantMobility::do_init(void)
 {
-  get_parameter("mu", mu0_);
-  get_parameter("mu0", mu0_);
-  get_parameter("exponent", exp_);
-  // we allow also mu_e and mu_h
-  get_parameter(std::string("mu_") + get_carrier_type(), mu0_);
+  const auto database = material_options("mobility/constant");
+  const auto db = database.value_or(Database());
+  const auto carrier = get_carrier_type() == 'e' ? 0u : 1u;
+  read_option("mu_max", mu0_, db, carrier, database.has_value(),
+      {std::string("mu_") + get_carrier_type(), "mu0", "mu"});
+  if (database)
+    exp_ = 0.0;
+  read_option("exponent", exp_, db, carrier, false);
 }
 
 

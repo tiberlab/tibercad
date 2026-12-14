@@ -68,8 +68,6 @@ class TC_DLEXPORT GaussDOS : public DensityOfStates
     //! Constructor
     GaussDOS(const ModelOptions& options);
 
-    virtual void read_database(void);
-
     virtual void do_print_info(void);
 
     //! Get occupied states and the derivative with respect to phi

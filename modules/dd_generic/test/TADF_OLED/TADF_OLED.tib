@@ -148,7 +148,7 @@ Module dd_generic
 
       mobility constant  #hopping_mobility
       {
-        mu = 4e-4 # 1e-5  #4e-4
+        mu_max = 4e-4 # 1e-5  #4e-4
       }
     }
 
@@ -169,7 +169,7 @@ Module dd_generic
 
       mobility constant  #hopping_mobility
       {
-        mu =  3e-3 # 1e-4  #3e-3
+        mu_max =  3e-3 # 1e-4  #3e-3
       }
     }
 
@@ -190,7 +190,7 @@ Module dd_generic
 
       mobility constant  #hopping_mobility
       {
-        mu = 4e-4  #1e-5 #4e-4
+        mu_max = 4e-4  #1e-5 #4e-4
       }
     }
 

@@ -62,14 +62,6 @@ namespace {
 }
 
 /*
-void
-GenericRecombination::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("recombination/direct");
-
-  C_ = db.get("C", C_);
-}
 */
 
 
@@ -79,7 +71,8 @@ GenericRecombination::do_init(void)
 {
   RecombinationModelInterface::do_init();
 
-  get_parameter("C", C_);
+  const auto db = get_bulk_database("recombination/direct");
+  read_option("C", C_, db);
 
 
 }

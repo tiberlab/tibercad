@@ -112,7 +112,8 @@ class ZbSemiconductor  : public Semiconductor
 
   virtual void read_database(void);
 
-  virtual void read_database_alloy(void);
+  virtual void do_init_alloy(const PhysicalModel* comp_A,
+      const PhysicalModel* comp_B, double xa) override;
  
   virtual void do_calculate_kp_params (KPparams& par);
  

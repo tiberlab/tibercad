@@ -41,75 +41,41 @@ using namespace std;
 
 GaussDOS::GaussDOS(const ModelOptions& options) :
   DensityOfStates(options),
-  _E0(0), _sigma(0.1)
+  _E0(0), _sigma(0.1), _N0(1e18)
 {
 
-}
-
-void
-GaussDOS::read_database(void)
-{
-  // when reading from the database, we use the same data
-  // as for kp
-  const Database& db = get_database();
-
-  if (get_particle() == 'e')
-  {
-    // TODO: should bowing be applied to Eg(T) or Eg(0) ?
-
-    db.set_section("valenceband");
-    reference_energy()[0] = db.get("E_v", 0.0);
-
-    db.set_section("bandgap");
-
-    vector<double> bg(3,0);
-    bg[0] = db.get("Eg_G", 1e3);
-    bg[1] = db.get("Eg_X", 1e3);
-    bg[2] = db.get("Eg_L", 1e3);
-
-    double bandgap = *min_element(begin(bg), end(bg));
-
-    /*cout << "The bandgap in G is equal to:   " << bg[0] << endl;
-    cout << "The bandgap in X is equal to:   " << bg[1] << endl;
-    cout << "The bandgap in L is equal to:   " << bg[2] << endl;
-
-    cout << "The min bandgap is equal to:   " << bandgap << endl;*/
-
-    reference_energy()[0] += bandgap;
-
-    db.set_section("conductionband");
-    _N0 = db.get("N0", 1e18);
-  }
-  else if (get_particle() == 'h')
-  {
-    db.set_section("valenceband");
-    reference_energy()[0] = db.get("E_v", 0.0);
-
-    _N0 = db.get("N0", 1e18);
-  }
 }
 
 void
 GaussDOS::do_init(void)
 {
-  if (get_particle() == 'e')
+  const bool electron = get_particle() == 'e';
+  const bool bulk = get_owner()->get_type() != PhysicalObject::BOUNDARY;
+  const auto band = bulk ? get_database().for_section(electron ? "conductionband" : "valenceband")
+                         : Database();
+  const auto db = bulk ? get_database_section("density_of_states/gauss") : Database();
+  if (bulk && (electron || get_particle() == 'h'))
   {
-    if (has_parameter("level"))
+    double edge = 0.0;
+    read_const_option("E_v", edge, get_database().for_section("valenceband"));
+    if (electron)
     {
-      get_parameter("level", reference_energy()[0]);
+      const auto gap = get_database().for_section("bandgap");
+      double gamma = 1e3, x = 1e3, l = 1e3;
+      read_const_option("Eg_G", gamma, gap);
+      read_const_option("Eg_X", x, gap);
+      read_const_option("Eg_L", l, gap);
+      edge += std::min({gamma, x, l});
     }
-    get_parameter("sigma", _sigma);
-    get_parameter("N0", _N0);
+    reference_energy()[0] = edge;
+    _N0 = 1e18;
+    band.read_option("N0", _N0);
   }
-  else
-  {
-    if (has_parameter("level"))
-    {
-      get_parameter("level", reference_energy()[0]);
-    }
-    get_parameter("sigma", _sigma);
-    get_parameter("N0", _N0);
-  }
+
+  read_option("level", reference_energy()[0], db);
+  read_option("sigma", _sigma, db);
+  read_option("N0", _N0, db);
+
   effective_mass()[0] = 1.0;
 
   effective_dos() = _N0;

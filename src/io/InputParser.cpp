@@ -24,7 +24,6 @@
 
 
 #include "InputParser.h"
-#include "tibercad/io/Messages.h"
 #include "tibercad/utils/Utils.h"
 #include "tibercad/base/InitFailedException.h"
 
@@ -36,6 +35,9 @@
 #include <vector>
 #include <string>
 #include <regex>
+#include <limits>
+#include <cctype>
+#include <boost/filesystem/operations.hpp>
 
 
 
@@ -43,282 +45,239 @@ using namespace std;
 
 
 
-map<string, string>
-InputParser::_defined;
+InputParser::InputParser(void) = default;
 
-
-
-InputParser::InputParser(void)
-{
-}
-
-
+InputParser::~InputParser(void) = default;
 
 void
 InputParser::parse_file(const string file, ModelOptions& data)
 {
-  _file = file;
-  ifstream in_stream(file.c_str());
-  if (in_stream.fail() || !in_stream.good())
-    throw InitFailedException("Cannot open input file for reading: " + file);
-
-  // reset block and line counters
+  _defined = _initial_definitions;
+  _active_files.clear();
+  _conditionals.clear();
+  _file.clear();
   line_counter = 1;
-  block_counter = 0;
 
-  read_block(in_stream, data);
-
-}
-
-
-
-InputParser::~InputParser(void)
-{
+  ModelOptions parsed;
+  read_file(file, parsed);
+  data += parsed;
 }
 
 
 void
-InputParser::add_defined(const string& name, const string& value,
-    bool warn_on_redefine)
+InputParser::read_file(const string& file, ModelOptions& data)
 {
-  // 2024-06-04 M. Auf der Maur: I think, this check does not make too
-  // much sense, as long as we read the input two times anyway
-  // Also, why are defines static??
-  //if (warn_on_redefine && (_defined.find(name) != _defined.end()))
-  //  Messages::warning("Redefining input file macro '" + name + "'");
-  _defined[name] = value;
+  namespace fs = boost::filesystem;
+  fs::path path(file);
+  if (path.is_relative() && !_file.empty())
+  {
+    const fs::path relative = fs::path(_file).parent_path() / path;
+    // Older input files may give paths relative to the working directory.
+    if (fs::exists(relative))
+      path = relative;
+  }
+
+  boost::system::error_code error;
+  const fs::path resolved = fs::canonical(path, error);
+  if (error)
+    fail("Cannot open input file for reading: " + path.string());
+
+  const string source_path = resolved.string();
+  if (!_active_files.insert(source_path).second)
+    fail("Include cycle involving " + source_path);
+
+  auto source = _sources.find(source_path);
+  if (source == _sources.end())
+  {
+    ifstream input(source_path.c_str());
+    if (!input)
+      fail("Cannot open input file for reading: " + source_path);
+    ostringstream contents;
+    contents << input.rdbuf();
+    if (input.bad())
+      fail("Error reading " + source_path);
+    source = _sources.emplace(source_path, contents.str()).first;
+  }
+
+  const string previous_file = _file;
+  const unsigned int previous_line = line_counter;
+  vector<bool> previous_conditionals;
+  previous_conditionals.swap(_conditionals);
+
+  _file = source_path;
+  line_counter = 1;
+  istringstream input(source->second);
+  read_block(input, data);
+  if (!_conditionals.empty())
+    fail("Missing @endif");
+
+  _conditionals.swap(previous_conditionals);
+  _file = previous_file;
+  line_counter = previous_line;
+  _active_files.erase(source_path);
 }
+
+
+void
+InputParser::fail(const string& message) const
+{
+  if (_file.empty())
+    throw InitFailedException(message);
+  throw InitFailedException(_file + ":" + to_string(line_counter) + ": " + message);
+}
+
+
+void
+InputParser::add_defined(const string& name, const string& value)
+{
+  _initial_definitions[name] = value;
+}
+
 
 bool
-InputParser::defined(const string& name)
+InputParser::defined(const string& name) const
 {
-  return (_defined.find(name) != _defined.end());
+  return _defined.count(name) != 0;
 }
 
-string
-InputParser::get_defined(const string& name)
-{
-  string val("");
-  if (_defined.find(name) != _defined.end())
-    val = _defined[name];
 
-  return val;
+string
+InputParser::get_defined(const string& name) const
+{
+  const auto definition = _defined.find(name);
+  return definition == _defined.end() ? string() : definition->second;
 }
 
 
 void
 InputParser::expand_macro(string& in)
 {
-  //map<string, string>::iterator it(_defined.find(in));
-  //if (it != _defined.end())
-  //  in = it->second;
-  for (auto& def : _defined)
+  // Keep the identifier of a runtime binding while expanding its initial value.
+  string binding;
+  if (!in.empty() && in.front() == '$')
   {
-    std::regex re(def.first);
-    in = std::regex_replace(in, re, def.second);
+    const size_t initial_value = in.find('[');
+    if (initial_value == string::npos)
+      return;
+    binding = in.substr(0, initial_value);
+    in.erase(0, initial_value);
+  }
+
+  for (const auto& definition : _defined)
+    in = std::regex_replace(in, std::regex(definition.first), definition.second);
+  in.insert(0, binding);
+}
+
+
+void
+InputParser::read_block(istream& input, ModelOptions& options, bool nested)
+{
+  while (true)
+  {
+    const string key = get_token(input);
+    if (key == "}")
+    {
+      if (!nested)
+        fail("Unexpected closing brace");
+      return;
+    }
+    if (key.empty() && input.eof())
+    {
+      if (nested)
+        fail("Missing closing brace");
+      return;
+    }
+    if (key.empty() || key == "{" || key == "=")
+      fail("Expected a keyword");
+
+    if (key.front() == '@')
+    {
+      read_directive(key, input, options);
+      continue;
+    }
+
+    const string next = get_token(input);
+    if (next == "=")
+    {
+      skip_whitespaces(input);
+      const int first = input.peek();
+      if (first == EOF || first == '{' || first == '}' || first == '=')
+        fail("Missing value for " + key);
+      options.set_option(key, get_token(input));
+      continue;
+    }
+
+    if (next != "{" && (next.empty() || get_token(input) != "{"))
+      fail("Expected '=' or a block after " + key);
+
+    ModelOptions block;
+    read_block(input, block, true);
+    if (next == "{")
+      options.add_submodel(key, block);
+    else
+    {
+      vector<string> names;
+      Utils::extract_vector(next, names);
+      for (const string& name : names)
+      {
+        ModelOptions named(block);
+        named.set_name(name);
+        options.add_submodel(key, named);
+      }
+    }
   }
 }
 
 
-void InputParser::read_block(istream& in_stream, ModelOptions& options)
+void
+InputParser::read_directive(const string& directive, istream& input,
+    ModelOptions& options)
 {
-
-  string token_1 =  "";
-  string token_2 =  "";
-  string token_3 =  "";
-  string model_name;
-
-  token_1 = get_token(in_stream);
-
-  if ( token_1 == "}")
+  if (directive == "@include")
   {
-    block_counter--;
+    const string file = get_token(input);
+    if (file.empty())
+      fail("Missing include filename");
+    read_file(file, options);
   }
-
-
-  while ((token_1 != "}") && (!in_stream.eof()))
+  else if (directive == "@define")
   {
-
-    if (token_1 == "{")
-    {
-      ostringstream stm;
-      stm << "in " << _file << " on line " <<  line_counter
-          << " : missing keyword before \'{\'" <<  endl;
-      throw InitFailedException(stm.str());
-    }
-
-
-    if (token_1.at(0) == '@')
-    {
-
-      if (token_1 == "@include")
-      {
-        ModelOptions tmp;
-        InputParser().parse_file(get_token(in_stream), tmp);
-        options += tmp;
-      }
-      else if (token_1 == "@define")
-      {
-        // the next token is a new status variable
-        string tok1(get_token(in_stream, false));
-
-        istringstream is(get_until_eol(in_stream));
-        string value(get_token(is));
-        while (is.good())
-          value += " " + get_token(is);
-        add_defined(tok1, value);
-      }
-      else if (token_1 == "@ifdef")
-      {
-        // if it is defined we go on, otherwise we skip
-        if (!defined(get_token(in_stream, false)))
-          skip_until_else_or_endif(in_stream);
-      }
-      else if (token_1 == "@ifndef")
-      {
-        // if it is not defined we go on, otherwise we skip
-        if (defined(get_token(in_stream, false)))
-          skip_until_else_or_endif(in_stream);
-      }
-      else if (token_1 == "@else")
-      {
-        // we can skip until @endif
-        skip_until_else_or_endif(in_stream);
-      }
-      else if (token_1 == "@endif")
-      {
-      }
-
-      token_1 = get_token(in_stream);
-
-      if (token_1 == "}") block_counter--;
-      continue;
-    }
-
-    token_2 = get_token(in_stream);
-
-    if (token_2 == "=" )
-    {
-      token_3 =  get_token(in_stream);
-
-      if  (( token_3 == "{" ) || ( token_3 == "=" ) || ( token_3 == "}") )
-      {
-        ostringstream stm;
-        stm << "in " << _file << " on line " <<  line_counter <<   endl;
-        throw InitFailedException(stm.str());
-      }
-
-      options.set_option(token_1,token_3);
-    }
-    else if  (token_2 == "{" )
-    {
-      //  1 keyword  header -  block
-
-      model_name = token_1;
-
-      //  create a  ModelOptions object  to  contain the  next subblock
-      ModelOptions submodel;
-      submodel.set_key(model_name);
-
-      block_counter++;
-
-      // recursively  call  to  read  the  subblock and  put the  data in  'submodel' ModelOptions
-      read_block(in_stream, submodel);
-
-      // add  the  subblock ModelOptions to  the current-level  options, as  a  submodel
-      options.add_submodel(model_name,submodel);
-
-    }
-    /*
-    else if  (token_2 == "}" )
-    {
-      options.set_option(token_1, true);
-      token_1 = token_2;
-      in_stream.putback('}');
-      //for (int i = 0; i < token_2.size(); i++)
-      //  in_stream.unget();
-    }
-    */
-    else
-    {
-      // 2  keyword-block
-
-      token_3 =  get_token(in_stream);
-
-      if  (token_3 != "{")
-      {
-        /*
-        options.set_option(token_1, true);
-        token_1 = token_2;
-        in_stream.putback(' ');
-        for (int i = 0; i < token_3.size(); i++)
-          in_stream.unget();
-
-        continue;
-        */
-        ostringstream stm;
-        stm << "in " << _file << " on line " <<  line_counter <<   endl;
-        throw InitFailedException(stm.str());
-
-      }
-
-      //  else   we  read  2 names header !
-
-      model_name = token_1;
-
-      //  create a  ModelOptions object  to  contain the  next subblock
-      ModelOptions submodel;
-      submodel.set_key(model_name);
-
-      block_counter++;
-
-      // recursively  call  to  read  the  subblock and  put the  data in  'submodel' ModelOptions
-      read_block(in_stream, submodel);
-
-      // we allow several modifiers as vector
-      vector<string> tok2;
-      Utils::extract_vector(token_2, tok2);
-      for (size_t i = 0; i < tok2.size(); ++i)
-      {
-        ModelOptions opts(submodel);
-        opts.set_name(tok2[i]);
-        // add  the  subblock ModelOptions to  the current-level  options, as  a  submodel
-        options.add_submodel(model_name, opts);
-      }
-
-    }
-
-    //  else  error  ???
-
-    token_1 = get_token(in_stream);
-
-    if (token_1 == "}") block_counter--;
-
-  } //  end while
-
-  if (block_counter < 0)
-  {
-    ostringstream stm;
-    stm << "in " << _file << " on line " << line_counter
-        << " : unexpected \'}\'" <<   endl;
-    throw InitFailedException(stm.str());
+    const string name = get_token(input, false);
+    if (name.empty())
+      fail("Missing macro name");
+    istringstream arguments(get_until_eol(input));
+    string value = get_token(arguments);
+    for (string next = get_token(arguments); !next.empty(); next = get_token(arguments))
+      value += " " + next;
+    _defined[name] = value;
   }
-
-  if (in_stream.eof())
+  else if (directive == "@ifdef" || directive == "@ifndef")
   {
-    if (block_counter != 0)
-    {
-      ostringstream stm;
-      stm << "in " << _file
-          << " : unexpected end of file (hint: check curly braces)" <<   endl;
-      throw InitFailedException(stm.str());
-    }
+    const string name = get_token(input, false);
+    if (name.empty())
+      fail("Missing macro name");
+    if (defined(name) == (directive == "@ifdef"))
+      _conditionals.push_back(false);
+    else if (skip_until_else_or_endif(input) == "@else")
+      _conditionals.push_back(true);
   }
-
-} // end  method
-
-
-
+  else if (directive == "@else")
+  {
+    if (_conditionals.empty() || _conditionals.back())
+      fail("Unexpected @else");
+    if (skip_until_else_or_endif(input) != "@endif")
+      fail("Duplicate @else");
+    _conditionals.pop_back();
+  }
+  else if (directive == "@endif")
+  {
+    if (_conditionals.empty())
+      fail("Unexpected @endif");
+    _conditionals.pop_back();
+  }
+  else
+    fail("Unknown directive " + directive);
+}
 
 
 string InputParser::get_token(istream& in_stream, bool expand)
@@ -339,7 +298,8 @@ string InputParser::get_token(istream& in_stream, bool expand)
 
     case '(':
       token += '(' + get_until_closing_brace(in_stream);
-      expand_macro(token);
+      if (expand)
+        expand_macro(token);
       return token;
       break;
 
@@ -364,7 +324,8 @@ string InputParser::get_token(istream& in_stream, bool expand)
     switch (temp = in_stream.get())
     {
       case '"':
-        expand_macro(tok);
+        if (expand)
+          expand_macro(tok);
         token += tok + get_until_closing_quotes(in_stream);
         tok.clear();
         break;
@@ -379,7 +340,8 @@ string InputParser::get_token(istream& in_stream, bool expand)
       case '\t':
       case '#':
       case EOF:
-        in_stream.unget();
+        if (temp != EOF)
+          in_stream.unget();
         if (expand)
           expand_macro(tok);
         token += tok;
@@ -399,127 +361,106 @@ string InputParser::get_token(istream& in_stream, bool expand)
 string
 InputParser::skip_until_else_or_endif(std::istream& in_stream)
 {
-  string tok;
-  do
+  int depth = 0;
+  while (true)
   {
-    tok = get_token(in_stream);
-  } while ((tok != "@else") && (tok != "@endif"));
-
-  return tok;
+    skip_whitespaces(in_stream);
+    const bool directive = in_stream.peek() == '@';
+    const string token = get_token(in_stream, false);
+    if (token.empty() && in_stream.eof())
+      fail("Missing @endif");
+    if (!directive)
+      continue;
+    if (token == "@ifdef" || token == "@ifndef")
+      ++depth;
+    else if (token == "@endif")
+    {
+      if (depth == 0)
+        return token;
+      --depth;
+    }
+    else if (token == "@else" && depth == 0)
+      return token;
+  }
 }
 
-// find next non-whitespace and  skip  comments
-//  "space"  include  \n, \r, and  tab
-void InputParser::skip_whitespaces(istream& in_stream)
+void
+InputParser::skip_whitespaces(istream& input)
 {
-
-  int tmp = in_stream.get();
-  do {
-
-    while (isspace(tmp))
+  while (true)
+  {
+    const int character = input.peek();
+    if (character != EOF && std::isspace(character))
     {
-      if (tmp == '\n')
-        line_counter++;
-
-      tmp = in_stream.get();
-      if (!in_stream) return;
+      input.get();
+      if (character == '\n')
+        ++line_counter;
     }
-
-    // found a non whitespace
-    if (tmp == '#')
+    else if (character == '#')
     {
-      // comment => skip until end of line
-
-      while ((tmp != '\n') && (tmp != '\r') )
-      {
-	if (!in_stream)
-	{
-	  in_stream.unget();
-	  return;
-	}
-	tmp = in_stream.get();
-      }
-
-      continue;
+      input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+      if (!input.eof())
+        ++line_counter;
     }
     else
-    {
-      in_stream.unget();
       return;
-    }
-  } while (in_stream);
-
+  }
 }
-
 
 
 string InputParser::get_until_closing_brace(istream& in_stream)
 {
 
-  string str = "";
-  int temp = 0;
-
-  skip_whitespaces(in_stream);
-
-  while (true)
+  string value;
+  int depth = 1;
+  while (depth > 0)
   {
-    temp = in_stream.get();
-    if (temp == EOF)
-      return (str);
-    else if (temp == '#')
+    int character = in_stream.get();
+    if (character == EOF)
+      fail("Missing closing parenthesis");
+    if (character == '#')
     {
-      // comment => skip until end of line
-
-      while ((temp != '\n') && (temp != '\r'))
-      {
-        if (!in_stream)
-        {
-          in_stream.unget();
-          return (str);
-        }
-        temp = in_stream.get();
-      }
-
+      in_stream.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+      character = '\n';
+    }
+    if (character == '"')
+    {
+      value += '"' + get_until_closing_quotes(in_stream, true) + '"';
       continue;
     }
-
-    str += temp;
-    if (temp == ')')
-      return str;
-
-    if (temp == '\n')
-      line_counter++;
+    if (character == '(')
+      ++depth;
+    else if (character == ')')
+      --depth;
+    else if (character == '\n')
+      ++line_counter;
+    value += character;
   }
-
-  return (str);
+  return value;
 }
 
-string InputParser::get_until_closing_quotes(istream& in_stream)
+string
+InputParser::get_until_closing_quotes(istream& input, bool preserve_escapes)
 {
-
-  string str = "";
-  int temp = 0;
-  int last = 0;
-
+  string value;
   while (true)
   {
-    last = temp;
-    temp = in_stream.get();
-    if (temp == EOF)
-      break;
-    else if ((temp == '"') && (last != '\\'))
-      break;
-    else if (temp == '\n')
-      line_counter++;
-    else if ((temp == '\\') && (last != '\\'))
-      continue;
-    else
-      str += temp;
+    int character = input.get();
+    if (character == '"')
+      return value;
+    if (character == '\\')
+    {
+      if (preserve_escapes)
+        value += '\\';
+      character = input.get();
+    }
+    if (character == EOF)
+      fail("Missing closing quote");
+    if (character == '\n')
+      ++line_counter;
+    value += character;
   }
-
-  return str;
 }
-
 
 
 string InputParser::get_until_eol(istream& in_stream)
@@ -531,6 +472,8 @@ string InputParser::get_until_eol(istream& in_stream)
   {
     temp = in_stream.get();
 
+    if (temp == EOF)
+      break;
     if ((temp == '\n') || (temp == '#'))
     {
       in_stream.unget();
@@ -543,26 +486,4 @@ string InputParser::get_until_eol(istream& in_stream)
   }
 
   return str;
-}
-
-
-
-
-bool InputParser::check_validity(string& token)
-{
-
-  bool  check;
-  check =  true;
-  int i;
-  i=0;
-  string::iterator it;
-
-  for ( it=token.begin() ; it < token.end(); it++ )
-  {
-    if ( (!isalnum(*it)  ) && ( *it != '_') && ( *it != '-')   )
-      check =  false;
-
-  }
-
-  return  check;
 }

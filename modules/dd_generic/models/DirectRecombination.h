@@ -52,9 +52,6 @@ class TC_DLLOCAL DirectRecombination : public RecombinationModelInterface
     //! Constructor
     DirectRecombination(const ModelOptions& options);
 
-    //! \copydoc RecombinationModelInterface::read_database()
-    virtual void read_database(void) override;
-
     //! \copydoc RecombinationModelInterface::do_init()
     virtual void do_init(void) override;
 

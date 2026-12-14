@@ -79,9 +79,6 @@ class TC_DLLOCAL DopingDependentMobility : public MobilityModelInterface
     //! constructor
     DopingDependentMobility(const ModelOptions& options);
 
-    //! \copydoc MobilityModelInterface::read_database()
-    virtual void read_database(void);
-
     //! \copydoc MobilityModelInterface::do_init()
     virtual void do_init(void);
 

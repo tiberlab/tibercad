@@ -188,6 +188,7 @@ Control::init(void)
   // if not explicitly provided, we used the run ID as output directory
   _outputdir = SimulationId::run_id();
 
+  InputParser parser;
   {
     // get the global rank
     // we then define MPI_PROC to the global rank so we can
@@ -196,21 +197,17 @@ Control::init(void)
     MPI_Comm_rank(MPI_COMM_WORLD, &proc_id);
     ostringstream os;
     os << proc_id;
-    InputParser::add_defined("MPI_PROC", os.str());
+    parser.add_defined("MPI_PROC", os.str());
   }
 
   Messages::set_communicator(TiberCad::get_mpi_comm(), 0);
 
-  // I would like to define preprocessor variables from device
-  // MPI comm groups, but for that the input parser is not flexible enough
-  // Therefore at the moment we can do a trick and parse twice
-  // First parsing, and create a fake device:
-  ModelOptions input;
-  InputParser parser;
-  parser.parse_file(_inputfile, input);
+  // Evaluate the communicator settings before MPI_DEV_KEY is available.
+  ModelOptions bootstrap;
+  parser.parse_file(_inputfile, bootstrap);
 
-  ModelOptions::submodel_iterator it = input.submodels_begin("Device");
-  if (it == input.submodels_end("Device"))
+  ModelOptions::submodel_iterator it = bootstrap.submodels_begin("Device");
+  if (it == bootstrap.submodels_end("Device"))
     throw InitFailedException("\'Device\' block missing in input file.");
 
 
@@ -232,7 +229,7 @@ Control::init(void)
       // nodes_per_device is the number of processes to be used for calculation of a device.
       // If e.g. comm.size() = 4 and nodes_per_device = 2, then simulation on two independent
       // devices is performed, each parallelized on two processes
-      nodes_per_device = mpi_opts.get_option("mpi_processes_per_device", nodes_per_device);
+      mpi_opts.read_option("mpi_processes_per_device", nodes_per_device);
     }
 
     if (nodes_per_device < comm.size())
@@ -256,12 +253,13 @@ Control::init(void)
     // e.g. one might use MPI_DEV_KEY to change output directories per device
     ostringstream os;
     os << color;
-    InputParser::add_defined("MPI_DEV_KEY", os.str(), false);
+    parser.add_defined("MPI_DEV_KEY", os.str());
   }
 
-  // second parsing, now with all defines
-  input.clear();
-  parser.parse_file(_inputfile, input);
+  // Reuse cached sources and retain the tree evaluated with the device key.
+  _input = ModelOptions();
+  parser.parse_file(_inputfile, _input);
+  ModelOptions& input = _input;
 
   it = input.submodels_begin("Simulation");
   if (it == input.submodels_end("Simulation"))
@@ -272,13 +270,15 @@ Control::init(void)
   ModelOptions device_opts;
   device_opts["output_path"] = global_opts.get_option("resultpath", _outputdir);
   it = input.submodels_begin("Device");
+  if (it == input.submodels_end("Device"))
+    throw InitFailedException("'Device' block missing in input file.");
   device_opts += it->second;
 
   // create the device
   _device = Device::create(device_opts, dev_comm);
 
   // setup global options
-  setup_globals(global_opts);
+  setup_globals(global_opts, parser.get_defined("MPI_DEV_KEY"));
 
 
   // prepare the device
@@ -347,14 +347,15 @@ Control::init(void)
 
 
 void
-Control::setup_globals(const ModelOptions& opts)
+Control::setup_globals(const ModelOptions& opts, const string& device_key)
 {
   using namespace boost::filesystem;
 
-  _outputdir = opts.get_option("resultpath", _outputdir);
+  opts.read_option("resultpath", _outputdir);
 
   // setup the logfile
-  string logfile = opts.get_option("logfile", "");
+  string logfile;
+  opts.read_option("logfile", logfile);
   if (logfile.empty())
     logfile = _outputdir + "/" + Utils::basename(_inputfile) + ".log";
 
@@ -366,7 +367,7 @@ Control::setup_globals(const ModelOptions& opts)
   //{
   //  logfile = logfile + "." + to_string(TiberCad::get_mpi_comm().rank());
   //}
-  logfile = logfile + "." + InputParser::get_defined("MPI_DEV_KEY");
+  logfile = logfile + "." + device_key;
 
 
 

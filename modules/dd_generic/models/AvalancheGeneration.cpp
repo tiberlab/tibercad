@@ -52,22 +52,6 @@ AvalancheGeneration::~AvalancheGeneration(void)
 
 
 void
-AvalancheGeneration::read_database(void)
-{
-  const Database& db = get_database();
-
-  db.set_section("recombination/AvalancheGeneration");
-
-  _w0 = db.get("w0", _w0);
-
-  db.get("a", _a_param);
-  db.get("b", _b_param);
-}
-
-
-
-
-void
 AvalancheGeneration::do_init(void)
 {
   RecombinationModelInterface::do_init();
@@ -77,9 +61,12 @@ AvalancheGeneration::do_init(void)
   _a_param.resize(nc, 0);
   _b_param.resize(nc, 0);
 
-  get_option("a", _a_param);
-  get_option("b", _b_param);
-  get_parameter("w0", _w0);
+  const auto db = get_bulk_database("recombination/AvalancheGeneration");
+  read_const_option("a", _a_param, db);
+  read_const_option("b", _b_param, db);
+  if (_a_param.size() != nc || _b_param.size() != nc)
+    throw InitFailedException("Avalanche coefficients a and b require one value per carrier");
+  read_option("w0", _w0, db);
 
 }
 

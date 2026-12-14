@@ -62,7 +62,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 10
+        mu_max = 10
       }
     }
 
@@ -80,7 +80,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 1000
+        mu_max = 1000
       }
     }
 
@@ -98,7 +98,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 1000
+        mu_max = 1000
       }
     }
 

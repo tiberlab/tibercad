@@ -207,17 +207,19 @@ void ZbSemiconductor::read_database( )
 
 
 //--------------------------------------------//
-void ZbSemiconductor::read_database_alloy()
+void
+ZbSemiconductor::do_init_alloy(const PhysicalModel* comp_A, const PhysicalModel* comp_B, double xa)
 {
+  Semiconductor::do_init_alloy(comp_A, comp_B, xa);
 
-  const Database& db = get_database();
-
-
-  db.set_section("bandgap");
-  bow.EgGamma = db.get("bow_Eg_G",0.0);
-  bow.EgL = db.get("bow_Eg_L", 0.0);
-  bow.EgX = db.get("bow_Eg_X", 0.0);
-
+  const auto db = get_database().for_section("bandgap");
+  db.set_alloy_mixing(Database::NONE);
+  bow.EgGamma = 0.0;
+  read_const_option("bow_Eg_G", bow.EgGamma, db);
+  bow.EgL = 0.0;
+  read_const_option("bow_Eg_L", bow.EgL, db);
+  bow.EgX = 0.0;
+  read_const_option("bow_Eg_X", bow.EgX, db);
 }
 
 

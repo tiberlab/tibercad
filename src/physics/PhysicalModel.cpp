@@ -315,6 +315,27 @@ PhysicalModel::get_database(void)
   return _owner->get_database();
 }
 
+Database
+PhysicalModel::get_database_section(const string& section)
+{
+  string parameter_set;
+  read_const_option("parameter_set", parameter_set);
+  auto selected = get_database().for_section(section, parameter_set);
+  record_parameter_set(selected);
+  return selected;
+}
+
+
+Database
+PhysicalModel::get_bulk_database(const string& section)
+{
+  if (get_owner()->get_type() == PhysicalObject::BOUNDARY)
+    return Database();
+
+  return get_database_section(section);
+}
+
+
 void
 PhysicalModel::set_database(const Database* db)
 {
@@ -325,36 +346,38 @@ PhysicalModel::set_database(const Database* db)
 }
 
 
-void
+bool
 PhysicalModel::override_parameter_string(const std::string& name,
         std::string& s) const
 {
   const PhysicalObject* mat = get_owner();
+  if (mat == nullptr)
+    return false;
 
-  if (mat != nullptr)
+  const ModelOptions& options = mat->get_options();
+  bool found = false;
+  const auto apply = [&](const string& key)
   {
-    std::string code;
-
-    SimulationInterface* sim =
-      SimulationInterface::get_simulation(get_simulator_id());
-
-    // first ask for the plain name
-    s = mat->get_options().get_option(name, s);
-
-    // first override
-    if (sim != nullptr)
+    if (options.find_option(key))
     {
-      code = sim->get_name() + ".";
-      s = mat->get_options().get_option(code + name, s);
+      s = options.get_raw_option_string(key);
+      found = true;
     }
+  };
 
-    // second override
-    if (get_name() != "")
-    {
-      code += get_name() + ".";
-      s = mat->get_options().get_option(code + name, s);
-    }
+  apply(name);
+
+  string prefix;
+  SimulationInterface* sim = SimulationInterface::get_simulation(get_simulator_id());
+  if (sim != nullptr)
+  {
+    prefix = sim->get_name() + ".";
+    apply(prefix + name);
   }
+  if (!get_name().empty())
+    apply(prefix + get_name() + "." + name);
+
+  return found;
 }
 
 
@@ -488,12 +511,6 @@ void
 PhysicalModel::init_interface(const Material* comp_A,
     const Material* comp_B)
 {
-  // sometimes this is not a good idea, and it even may not make
-  // sense at all in general
-  //read_database();
-
-  read_interface_database();
-
   // setup the submodels
   _create_submodels();
   Messages::debug("init_interface() of " + this->get_name() + " (" + get_owner()->get_name() + ")");
@@ -534,14 +551,6 @@ PhysicalModel::init_alloy(const PhysicalModel* comp_A,
   {
 
     read_database();
-
-    // some models might treat alloys in a special way
-    // disable alloy mixing
-    Database::AlloyMixing mixing = get_database().get_alloy_mixing();
-    get_database().set_alloy_mixing(Database::NONE);
-    read_database_alloy();
-    get_database().set_alloy_mixing(mixing);
-
 
     // setup the submodels
     _create_submodels();

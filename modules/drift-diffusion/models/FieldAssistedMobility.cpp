@@ -36,41 +36,13 @@
 
 
 void
-FieldAssistedMobility::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("mobility/field_assisted");
-
-  std::vector<double> mu0(2, _mu0);
-
-  db.get("mu0", mu0);
-  _mu0 =  get_carrier_type() == 'e' ? mu0[0] : mu0[1];
-
-  std::vector<double> E0(2, _E0);
-  db.get("E0", E0);
-  _E0 =  get_carrier_type() == 'e' ? E0[0] : E0[1];
-}
-
-
-
-void
 FieldAssistedMobility::do_init(void)
 {
-  get_parameter("mu0", _mu0);
-  get_parameter("E0", _E0);
-
-//  std::string force = get_option("driving_force", "efield");
-//  if (force == "efield")
-//    _force = EFIELD;
-//  else if (force == "grad_fermi")
-//    _force = GRADFERMI;
-//  else
-//  {
-//    std::string msg("FieldAssistedMobility: Unknown driving force '");
-//    msg += force + "'.";
-//    throw InitFailedException(msg);
-//  }
-
+  const auto database = material_options("mobility/field_assisted");
+  const auto db = database.value_or(Database());
+  const auto carrier = get_carrier_type() == 'e' ? 0u : 1u;
+  read_option("mu0", _mu0, db, carrier, false);
+  read_option("E0", _E0, db, carrier, false);
 }
 
 

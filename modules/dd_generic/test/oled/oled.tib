@@ -59,7 +59,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 1e-5
+        mu_max = 1e-5
       }
     }
 
@@ -77,7 +77,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 1e-5
+        mu_max = 1e-5
       }
     }
 
@@ -95,13 +95,13 @@ Module dd_generic
       mobility constant
       {
         regions = (etl, eml)
-        mu = 8e-8
+        mu_max = 8e-8
       }
 
       mobility constant
       {
         regions = (htl)
-        mu = 8e-4
+        mu_max = 8e-4
       }
 
     }
@@ -120,7 +120,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 1e-5
+        mu_max = 1e-5
       }
     }
 
@@ -152,7 +152,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 3.85e-3
+        mu_max = 3.85e-3
       }
     }
 
@@ -172,7 +172,7 @@ Module dd_generic
 
       mobility constant
       {
-        mu = 1.92e-4
+        mu_max = 1.92e-4
       }
     }
 

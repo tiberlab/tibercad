@@ -88,7 +88,7 @@ class TC_DLEXPORT ElasticityModel : public PhysicalModel
   std::vector<BodyForceModel* > _bfm;
 
 
-  Tensor4DSym _stiffness;
+  const StiffnessModel* _stiffness_model = nullptr;
 
   libMesh::RealGradient _force;
   
@@ -106,7 +106,7 @@ const Tensor4DSym&
 ElasticityModel::get_stiffness()
 {
 
-  return _stiffness;
+  return _stiffness_model->get_stiffness();
 }
 
 inline 
@@ -135,8 +135,7 @@ ElasticityModel::ElasticityModel(const ModelOptions& options) :
   PhysicalModel(options),
   _force(0),
   _stress(0),
-  _strain(0),
-  _stiffness(0)
+  _strain(0)
 {
 }
 

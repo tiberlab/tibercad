@@ -63,12 +63,9 @@ MaterialBoundary::create(ID id_A, Material* mat_A,
   // If it is an internal boundary, then we create a new
   // database, otherwise we copy that of material A
   Database db;
-  string name(mat_A->get_name());
   if (mat_B != NULL)
-  {
-    name += "%" +  mat_B->get_name();
-    db.set_material(name, options.get_option("datafile", ""));
-  }
+    db.set_interface(options.get_option("datafile", ""),
+        mat_A->get_database(), mat_B->get_database());
   else
     db = mat_A->get_database();
 

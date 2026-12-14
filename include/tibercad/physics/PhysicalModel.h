@@ -206,7 +206,8 @@ class PhysicalModel : public TiberModelObject
 
     //! Initialize this model
     /*!
-     * It calls read_database(), do_init() and create_submodels()
+     * The legacy read_database() hook runs before submodel creation.
+     * do_init() runs after submodel initialization.
      *
      * Note that do_init() will also be called for alloys to allow for
      * correct parameter override and to assure complete initialization.
@@ -228,7 +229,7 @@ class PhysicalModel : public TiberModelObject
 
     //! Initialize this model as an alloy with two components
     /*!
-     * It calls read_database_alloy(), do_init_alloy() and do_init()
+     * It initializes the submodels, calls do_init_alloy() and then do_init().
      */
     void init_alloy(const PhysicalModel* comp_A,
         const PhysicalModel* comp_B, double xa);
@@ -236,7 +237,7 @@ class PhysicalModel : public TiberModelObject
 
     //! Initialize this model as interface model
     /*!
-     * It calls read_interface_database() and do_init_interface()
+     * It initializes submodels and then calls do_init_interface().
      */
     void init_interface(const Material* comp_A,
         const Material* comp_B);
@@ -252,6 +253,14 @@ class PhysicalModel : public TiberModelObject
 
 
   protected:
+
+    //! Select the model's parameter_set from the given material or interface section.
+    //! Use Database::for_section() for auxiliary lookups that use their own defaults.
+    Database get_database_section(const std::string& section);
+
+    //! Select a bulk section and its parameter set for the current model
+    Database get_bulk_database(const std::string& section);
+
 
 
     //! The type of the submodel list
@@ -314,7 +323,7 @@ class PhysicalModel : public TiberModelObject
     virtual PhysicalModel* create_new(void) const;
 
 
-    //! Read the properties from the database
+    //! Legacy hook for reading properties before submodel creation
     /*!
      * Reads all needed physical properties from the database.
      * In the case of alloys it will do also the mixing according
@@ -323,26 +332,6 @@ class PhysicalModel : public TiberModelObject
      * of the base class, too.
      */
     virtual void read_database(void) {};
-
-
-    //! Read alloy parameters from the database
-    /*!
-     * Read parameters for an alloy model from the database.
-     * This method will read exclusively from the alloy database and not
-     * attempt to do any mixing.
-     * If you reimplement this in a derived class, call the method
-     * of the base class, too.
-     */
-    virtual void read_database_alloy(void) {};
-
-
-    //! Read interface parameters from the database
-    /*!
-     * Read parameters for an interface model from the database.
-     * If you reimplement this in a derived class, call the method
-     * of the base class, too.
-     */
-    virtual void read_interface_database(void) {};
 
 
     //! Initialize an alloy
@@ -376,7 +365,7 @@ class PhysicalModel : public TiberModelObject
      * \li \c modelname.name
      * \li \c simulationname.modelname.name
      */
-    virtual void override_parameter_string(const std::string& name,
+    virtual bool override_parameter_string(const std::string& name,
         std::string& s) const;
 
 

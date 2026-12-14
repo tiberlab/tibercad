@@ -41,31 +41,21 @@ using namespace std;
 void
 Piezopolarization::do_init(void)
 {
-  PolarizationModel::do_init();
+  const auto db = get_database_section("piezoelectricity");
 
-  std::string sim_name = "";
-  get_parameter("strain_simulation", sim_name);
-  _strain = SimulationInterface::find_solution_provider(sim_name, "Strain");
-
-}
-
-
-void
-Piezopolarization::read_database(void)
-{
-  // get piezoelectric_coefficients
-  const Database& db = get_database();
-  db.set_section("piezoelectricity");
-      
   if (get_material()->get_structure() == "wz")
   {
-    _e33 = db.get("e33", 0.0);
-    _e31 = db.get("e31", 0.0);
-    _e15 = db.get("e15", 0.0);
-  } 
+    read_const_option("e33", _e33, db);
+    read_const_option("e31", _e31, db);
+    read_const_option("e15", _e15, db);
+  }
   else if (get_material()->get_structure() == "zb")
-    _e14 = db.get("e14", 0.0);
+    read_const_option("e14", _e14, db);
 
+  PolarizationModel::do_init();
+  std::string sim_name;
+  read_const_option("strain_simulation", sim_name);
+  _strain = SimulationInterface::find_solution_provider(sim_name, "Strain");
 }
 
 

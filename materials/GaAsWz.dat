@@ -97,14 +97,6 @@ C33 =  158
 C44 =   38
 
 
-[stiffness] # [1] 
-C11 =  145
-C12 =   51
-C13 =   38
-C33 =   158
-C44 =   38
-
-
 # piezoelectricity 
 [piezoelectricity] # [3]
 e33 =  0.81

@@ -59,7 +59,7 @@ class TC_DLLOCAL ThermalStress : public BodyForceModel
 
 
     //! Read expansion coefficients
-    virtual void read_database(void) override;
+
 
 
   private:

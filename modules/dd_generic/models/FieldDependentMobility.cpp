@@ -36,52 +36,6 @@
 
 
 void
-FieldDependentMobility::read_database(void)
-{
-  const Database& db = get_database();
-  db.set_section("mobility/field_dependent");
-
-  std::vector<double> empty(2, 0);
-
-  std::vector<double> data(empty);
-  db.get("beta0", data, true);
-  _beta =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-  data = empty;
-  db.get("betaexp", data, true);
-  _betaexp =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-  _vsat_formula = db.get("Vsat_Formula", _vsat_formula);
-
-  if (_vsat_formula == 1)
-  {
-    data = empty;
-    db.get("vsat0", data, true);
-    _vsat0 =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("vsatexp", data, true);
-    _vsat_b =  get_carrier_type() == 'e' ? data[0] : data[1];
-  }
-  else
-  {
-    data = empty;
-    db.get("A_vsat", data, true);
-    _vsat0 =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("B_vsat", data, true);
-    _vsat_b =  get_carrier_type() == 'e' ? data[0] : data[1];
-
-    data = empty;
-    db.get("vsat_min", data, true);
-    _vsat_min =  get_carrier_type() == 'e' ? data[0] : data[1];
-  }
-
-}
-
-
-void
 FieldDependentMobility::prepare_submodels(void)
 {
   assert(_low_field_mob == NULL);
@@ -107,24 +61,29 @@ FieldDependentMobility::prepare_submodels(void)
 void
 FieldDependentMobility::do_init(void)
 {
-  _beta = get_option("beta0", _beta);
-  _betaexp = get_option("betaexp", _betaexp);
-  _vsat_formula = get_option("Vsat_Formula", _vsat_formula);
+  const auto database = material_options("mobility/field_dependent");
+  const auto db = database.value_or(Database());
+  const auto carrier = get_carrier_type() == 'e' ? 0u : 1u;
+  read_option("beta0", _beta, db, carrier, database.has_value());
+  read_option("betaexp", _betaexp, db, carrier, database.has_value());
+  read_const_option("Vsat_Formula", _vsat_formula, db);
+
   if (_vsat_formula == 1)
   {
-    _vsat0 = get_option("vsat0", _vsat0);
-    _vsat_b = get_option("vsatexp", _vsat_b);
+    read_option("vsat0", _vsat0, db, carrier, database.has_value());
+    read_option("vsatexp", _vsat_b, db, carrier, database.has_value());
   }
   else
   {
-    _vsat0 = get_option("A_vsat", _vsat0);
-    _vsat_b = get_option("B_vsat", _vsat_b);
-    _vsat_min = get_option("vsat_min", _vsat_min);
+    read_option("A_vsat", _vsat0, db, carrier, database.has_value());
+    read_option("B_vsat", _vsat_b, db, carrier, database.has_value());
+    read_option("vsat_min", _vsat_min, db, carrier, database.has_value());
   }
 
-  _damping = get_option("damping_parameter", _damping);
+  read_option("damping_parameter", _damping);
 
-  std::string force = get_option("driving_force", "grad_fermi");
+  std::string force = "grad_fermi";
+  read_const_option("driving_force", force);
   if (force == "efield")
     _force = EFIELD;
   else if (force == "grad_fermi")

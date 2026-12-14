@@ -42,14 +42,6 @@ using namespace std;
 
 
 void
-ExcitonDecay::read_database(void)
-{
-  const Database& db = get_database();
-}
-
-
-
-void
 ExcitonDecay::do_init(void)
 {
   RecombinationModelInterface::do_init();
@@ -57,7 +49,7 @@ ExcitonDecay::do_init(void)
   if (get_carrier_ids().size() != 1)
     throw InitFailedException("ExcitonDecay model needs exactly one carrier");
 
-  _tau = get_option("tau", _tau);
+  read_option("tau", _tau);
 
 }
 

@@ -29,11 +29,17 @@
 
 #include "tibercad/base/ModelOptions.h"
 #include "tibercad/base/Initializer.h"
+#include "tibercad/base/Variable.h"
+#include "tibercad/io/Database.h"
 #include "tibercad/base/tiber_dll.h"
 #include "tibercad/base/libMeshDefs.h"
 
 // For debugging
 #include "libmesh/reference_counted_object.h"
+
+#include <initializer_list>
+#include <memory>
+#include <type_traits>
 
 
 // stringify
@@ -84,6 +90,9 @@ class TiberModelObject
     //! Get the options for this model
     ModelOptions& get_options(void);
 
+
+    //! Values and defaults resolved by the by-reference reader
+    const ModelOptions& get_effective_options() const;
 
     //! Set the name of a model
     /*!
@@ -172,6 +181,38 @@ class TiberModelObject
     bool has_option(const std::string& name,
         bool override = true) const;
 
+
+    //! Read a constant option into an initialized destination
+    template <typename T>
+    void read_const_option(const std::string& name, T& value) const;
+
+    //! Read a material value and apply input overrides
+    template <typename T>
+    void read_const_option(const std::string& name, T& value, const Database& database,
+        bool required = false) const;
+
+    //! Read a carrier coefficient, with optional runtime binding
+    void read_option(const std::string& name, double& value, const Database& database,
+        std::size_t carrier, bool required,
+        std::initializer_list<std::string> input_aliases = {});
+
+    //! Read a fixed carrier coefficient from a scalar or an electron/hole pair
+    void read_const_option(const std::string& name, double& value, const Database& database,
+        std::size_t carrier, bool required);
+
+    //! Read a scalar into a member that can be bound to a runtime variable
+    //! The reader takes ownership of the optional initializer.
+    template <typename T>
+    void read_option(const std::string& name, T& value,
+        InitializerBase<T>* initfunc = nullptr);
+
+    //! Read a bindable scalar with a material fallback
+    template <typename T>
+    void read_option(const std::string& name, T& value, const Database& database,
+        bool required = false, InitializerBase<T>* initfunc = nullptr);
+
+    //! Save the resolved material set for the effective options.
+    void record_parameter_set(const Database& database) const;
 
     //! Get a parameter
     /*!
@@ -274,7 +315,7 @@ class TiberModelObject
      * \param name the name of the parameter
      * \param s the currently assigned string
      */
-    virtual void override_parameter_string(const std::string& name,
+    virtual bool override_parameter_string(const std::string& name,
         std::string& s) const;
 
 
@@ -325,6 +366,21 @@ class TiberModelObject
     static TiberModelObject* _create_from_object(const TiberModelObject* other) TC_DLLOCAL;
 
 
+    bool find_input_value(const std::string& name, std::string& text,
+        bool allow_variable_syntax, bool allow_empty) const;
+
+    void record_binding(const std::string& name, const std::string& expression) const;
+
+    template <typename T>
+    void read_bindable_scalar(const std::string& name, T& value,
+        InitializerBase<T>* initfunc, const Database* database, bool required);
+
+    void read_carrier_coefficient(const std::string& name, double& value,
+        const Database& database, std::size_t carrier, bool required, bool allow_binding,
+        std::initializer_list<std::string> input_aliases);
+
+    mutable ModelOptions _effective_options;
+
     //! The options for this model as read from the input file
     ModelOptions _options;
 
@@ -361,6 +417,7 @@ inline
 void
 TiberModelObject::set_options(const ModelOptions& options, bool add)
 {
+  _effective_options.clear();
   if (add)
     _options += options;
   else
@@ -396,6 +453,94 @@ TiberModelObject::get_options(void)
 
 
 inline
+const ModelOptions&
+TiberModelObject::get_effective_options() const
+{
+  return _effective_options;
+}
+
+
+template <typename T>
+void
+TiberModelObject::read_const_option(const std::string& name, T& value) const
+{
+  std::string text;
+  constexpr bool is_string = std::is_same_v<T, std::string>;
+  if (find_input_value(name, text, false, is_string))
+    ModelOptions::assign_value(text, value);
+  _effective_options.set_option(name, value);
+  record_binding(name, "");
+}
+
+
+template <typename T>
+void
+TiberModelObject::read_const_option(const std::string& name, T& value,
+    const Database& database, bool required) const
+{
+  std::string text;
+  constexpr bool is_string = std::is_same_v<T, std::string>;
+  if (find_input_value(name, text, false, is_string))
+    ModelOptions::assign_value(text, value);
+  else if (required || database.has_value(name))
+    database.read_option(name, value, required);
+  _effective_options.set_option(name, value);
+  record_binding(name, "");
+  record_parameter_set(database);
+}
+
+
+template <typename T>
+void
+TiberModelObject::read_option(const std::string& name, T& value,
+    InitializerBase<T>* initfunc)
+{
+  read_bindable_scalar(name, value, initfunc, nullptr, false);
+}
+
+
+template <typename T>
+void
+TiberModelObject::read_option(const std::string& name, T& value,
+    const Database& database, bool required, InitializerBase<T>* initfunc)
+{
+  read_bindable_scalar(name, value, initfunc, &database, required);
+}
+
+
+template <typename T>
+void
+TiberModelObject::read_bindable_scalar(const std::string& name, T& value,
+    InitializerBase<T>* initfunc, const Database* database, bool required)
+{
+  std::unique_ptr<InitializerBase<T>> initializer(initfunc);
+  std::string text;
+  const bool from_input = find_input_value(name, text, true,
+      std::is_same_v<T, std::string>);
+  const bool binding = from_input && VariableValue::check_string(text);
+
+  if (database != nullptr && (!from_input || binding) &&
+      ((required && !from_input) || database->has_value(name)))
+    database->read_option(name, value, required && !from_input);
+
+  if (binding)
+    VariableValue::check_and_register(text, value, this, initializer.release());
+  else
+  {
+    if (from_input)
+      ModelOptions::assign_value(text, value);
+    if (initializer)
+      (*initializer)(value);
+  }
+
+  _effective_options.set_option(name, value);
+  if (database != nullptr)
+    record_parameter_set(*database);
+  record_binding(name, binding ? text : std::string());
+}
+
+
+inline
 const std::string&
 TiberModelObject::get_name(void) const
 {
@@ -414,10 +559,11 @@ TiberModelObject::set_name(const std::string& name)
 
 
 inline
-void
+bool
 TiberModelObject::override_parameter_string(const std::string&,
         std::string&) const
 {
+  return false;
 }
 
 

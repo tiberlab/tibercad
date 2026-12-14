@@ -34,6 +34,7 @@
 #include <vector>
 #include <cmath>
 #include <cstdlib>
+#include <cstdint>
 
 namespace libMesh
 {
