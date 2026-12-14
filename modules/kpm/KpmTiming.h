@@ -19,7 +19,7 @@ enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension
   CsrCalls, BsrCalls, BsrFallbacks, BsrStoredEntries, BsrLogicalEntries, BsrTiledBatches, CsrCooperativeBatches, CsrSortedBatches, CpuBoundsCalls, GpuBoundsCalls, GpuBoundsFallbacks,
   PipelineJobs, MultiGpuCalls, MultiGpuFallbacks, OpticalCachedOrders, OpticalHistoryCalls, CommonDosReconstructions, MaxGpuDevices, OpticalOverlapTiles, CarrierHistoryCalls, CarrierCachedSteps, OpticalHReuses, MpiCalls, MpiWorkers, MpiBoundRetries,
   OpticalProbeBatches, OpticalGemmCalls, CarrierProbeBatches,
-  OpticalFilterSteps, OpticalRecurrenceSteps, OpticalCustomLaunches, OpticalFilterReuses, FastChebRows, CounterCount };
+  OpticalFilterSteps, OpticalRecurrenceSteps, OpticalCustomLaunches, OpticalFilterReuses, FastChebRows, OpticalTiledBatches, CounterCount };
 }
 extern "C" {
 double kpm_wall_seconds();

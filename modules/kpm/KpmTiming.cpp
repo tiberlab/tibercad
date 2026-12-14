@@ -175,6 +175,7 @@ std::vector<std::string> kpm::timing_report() {
         <<", carrier cached steps (sum/calls)="<<counts[CarrierCachedSteps]<<"/"<<counts[CarrierHistoryCalls]
         <<", overlapped optical uploads="<<counts[OpticalOverlapTiles]<<", optical H reuse="<<counts[OpticalHReuses]
         <<", optical probe batches="<<counts[OpticalProbeBatches]<<", optical DGEMMs="<<counts[OpticalGemmCalls]
+        <<", optical batches with tiled output="<<counts[OpticalTiledBatches]
         <<", carrier probe batches="<<counts[CarrierProbeBatches];
       result.push_back(o.str());
       if(counts[OpticalCustomLaunches]) {

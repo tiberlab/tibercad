@@ -915,8 +915,13 @@ Runtime summaries report actual kernels, devices, reuse and overlap.
 
 For matrices of dimension at most 64, CUDA can keep a probe's recurrence
 vectors in shared memory. One block processes each probe with the same
-Chebyshev polynomials and random stream. When the histories fit, a single
-real matrix product sums all probes for one k, polarization and weight.
+Chebyshev polynomials and random stream. When the histories fit, real
+matrix products sum all probes for one k, polarization and weight. If the
+full M-by-M result exceeds the remaining workspace, only its output columns
+are tiled and downloaded in order; the fused recurrence is retained. The
+full moment table still exists on the host. This avoids switching to
+per-order CUDA launches solely because the result table is too large.
+The timing summary reports batches with tiled output and actual DGEMM counts.
 Optical diagnostics report the filter and Chebyshev H/P-vector application
 counts separately from application kernel launches and cuBLAS DGEMM calls.
 Fused probe kernels perform many polynomial applications per launch. The
