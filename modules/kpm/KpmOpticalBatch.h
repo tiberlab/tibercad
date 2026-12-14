@@ -1,0 +1,30 @@
+/* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
+#ifndef TC_KPM_OPTICAL_BATCH_H
+#define TC_KPM_OPTICAL_BATCH_H
+#include "KpmFastChebData.h"
+#include <cstdint>
+namespace kpm {
+// Host-only descriptors. Matrices, filters and callback state remain owned by
+// the provider/root thread until the synchronous batch call has returned.
+constexpr int optical_batch_max_filter=65536;
+struct OpticalBatchRecord {
+  const int *hr=nullptr,*hc=nullptr,*pr=nullptr,*pc=nullptr;
+  const void *hv=nullptr,*pv=nullptr;
+  const double *initial=nullptr,*final=nullptr;
+  int ni=0,nf=0,kind=0;
+  std::int64_t seed=1,operator_tag=0;
+  double factor=1;
+};
+using OpticalBatchConsumer=void(*)(int,double,void*); // sum of probe masses
+}
+extern "C" {
+// Status 6 requests the history-backed path before any record is accumulated.
+int kpm_optical_gpu_stream(int n,int orders,int probes,const kpm::OpticalBatchRecord*,
+    double workspace_mb,const kpm::FastChebData*,double* trace_mass,char* error,int error_size);
+int kpm_optical_gpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast);
+int kpm_optical_gpu_batch(int n,int orders,int probes,int capacity,int count,
+    const kpm::OpticalBatchRecord*,double workspace_mb,const kpm::FastChebData*,
+    kpm::OpticalBatchConsumer,void*,char* error,int error_size);
+void kpm_optical_gpu_batch_release();
+}
+#endif

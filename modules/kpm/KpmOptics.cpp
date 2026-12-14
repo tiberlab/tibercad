@@ -7,6 +7,7 @@
 #include "KpmFermi.h"
 #include "KpmLogging.h"
 #include "KpmTiming.h"
+#include "KpmOpticalBatch.h"
 #include "KpmOptions.h"
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/base/InitFailedException.h"
@@ -213,6 +214,21 @@ int fast_photon_record(kpm::FastCheb& transform,OpticalHistory& history,const st
     const kpm::OccupationFilters& filter,std::int64_t seed,int max_batch,bool gpu,
     double history_budget,std::int64_t operator_tag,std::vector<double>& result,std::array<char,512>& error)
 {
+  if(gpu && h.n>64) {
+    kpm::OpticalBatchRecord record;
+    record.hr=h.rows.data();record.hc=h.columns.data();record.hv=h.values.data();
+    record.pr=p.rows.data();record.pc=p.columns.data();record.pv=p.values.data();
+    record.initial=filter.initial.data();record.ni=int(filter.initial.size());
+    record.final=filter.final.data();record.nf=int(filter.final.size());record.seed=seed;record.operator_tag=operator_tag;
+    double mass=0;transform.reset();
+    const int code=kpm_optical_gpu_stream(h.n,o.moments,o.probes,&record,o.workspace_mb,
+        transform.gpu_data(true,true),&mass,error.data(),int(error.size()));
+    if(code!=6) {
+      if(!code){kpm::PhaseTimer fft(kpm::FastChebTransform);result=transform.finish(mass,o.probes);}
+      return code;
+    }
+    error.fill(0);
+  }
   const Complex phases[4]={{1,0},{0,1},{-1,0},{0,-1}};
   std::uint64_t state=static_cast<std::uint64_t>(seed);if(!state)state=1;
   std::vector<Complex> starts(std::size_t(h.n)*max_batch);
@@ -853,15 +869,111 @@ void Kpm::solve_optics()
             all_probe_bytes<=o.workspace_mb*1048576.0;
         if(cpu_sum)Messages::info("KPM optics: accumulate CPU moments directly in weighted totals.");
         // Keep cache records byte-compatible. Device reduction is optional
-        // and only used for fresh, weighted, small-H two-energy runs.
-        const double fused_bytes=16.0*dimension*o.probes*(2.0*o.moments+1)+
+        // and only used for fresh, weighted, resident two-energy runs.
+        const double fused_bytes=16.0*dimension*o.probes*(2.0*o.moments+1+(dimension>64?4:0))+
             8.0*(double(config.orders)+o.probes);
-        if(_use_gpu && !fastcheb && dimension<=64 && !writer && sources.empty() &&
+        if(_use_gpu && !fastcheb && !writer && sources.empty() &&
             fused_bytes<=0.5*o.workspace_mb*1048576.0) {
           int mask=0;for(int kind=0;kind<3;++kind)if(need[kind])mask|=1<<kind;
           device_sums.active=kpm_optical_gpu_begin(config.orders,mask,o.workspace_mb)!=0;
           if(device_sums.active)
             Messages::info("KPM optics: accumulate weighted moments on CUDA; download totals once per weight.");
+        }
+      });
+      struct PendingOptical {
+        OpticalMatrix h,p;
+        const kpm::OccupationFilters* filter;
+        std::int64_t seed,tag;
+        int kind;
+        double factor;
+      };
+      std::vector<PendingOptical> pending;
+      int batch_capacity=1;
+      struct BatchScope {
+        bool active=false;
+        ~BatchScope(){if(active)kpm_optical_gpu_batch_release();}
+      } batch_scope;
+      const auto update_mass=[&](const PendingOptical& job,double mean) {
+        if(job.kind!=reverse_index || !_plot_spontaneous_emission)return;
+        double norm_squared=0;for(const auto& v:job.p.values)norm_squared+=std::norm(v);
+        if(norm_squared>0) {
+          has_emission_operator=true;
+          relative_emission_mass=std::max(relative_emission_mass,std::abs(mean)/norm_squared);
+        }
+      };
+      const auto flush_records=[&]{
+        if(pending.empty())return;
+        kpm::PhaseTimer optical_time(kpm::OpticalWall);
+        std::vector<kpm::OpticalBatchRecord> records(pending.size());
+        for(std::size_t j=0;j<pending.size();++j) {
+          const auto& job=pending[j];auto& d=records[j];
+          d.hr=job.h.rows.data();d.hc=job.h.columns.data();d.hv=job.h.values.data();
+          d.pr=job.p.rows.data();d.pc=job.p.columns.data();d.pv=job.p.values.data();
+          d.initial=job.filter->initial.data();d.final=job.filter->final.data();
+          d.ni=int(job.filter->initial.size());d.nf=int(job.filter->final.size());
+          d.kind=job.kind;d.seed=job.seed;d.factor=job.factor;
+        }
+        auto consume=[&](int index,double mass){
+          const auto& job=pending.at(std::size_t(index));
+          if(fastcheb) {
+            kpm::PhaseTimer fft(kpm::FastChebTransform);
+            auto result=fast_transform->finish(mass,o.probes);fft.stop();
+            kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
+            kpm_optical_add(config.orders,job.factor,result.data(),sums[job.kind].data());
+          }
+          update_mass(job,mass/o.probes);
+        };
+        const auto callback=[](int index,double mass,void* state){
+          (*static_cast<decltype(consume)*>(state))(index,mass);
+        };
+        std::array<char,512> error{};
+        const int status=kpm_optical_gpu_batch(dimension,o.moments,o.probes,batch_capacity,int(pending.size()),
+            records.data(),o.workspace_mb,fastcheb?fast_transform->gpu_data(true,true):nullptr,
+            callback,&consume,error.data(),int(error.size()));
+        if(status==6) {
+          // No contraction/callback has run: replay every queued record exactly
+          // once through the serial path after returning the batch allocation.
+          kpm_optical_gpu_batch_release();batch_scope.active=false;batch_capacity=1;
+          Messages::info(std::string("KPM optics: CUDA record batching unavailable; using serial records.")+
+              (error[0]?std::string(" Reason: ")+error.data():std::string()));
+          for(const auto& job:pending) {
+            std::array<char,512> serial_error{};double mass=0;
+            if(device_sums.active)kpm_optical_gpu_select(job.kind,job.factor);
+            int result=0;
+            if(fastcheb)result=fast_photon_record(*fast_transform,history,directory,job.h,job.p,o,*job.filter,
+                job.seed,fast_batch,true,history_budget,job.tag,moments,serial_error);
+            else {
+              moments.resize(config.orders);
+              result=history.run(directory,"optics",dimension,o.moments,history_budget,[&](void* data){
+                return kpm_optical_moments(dimension,job.h.rows.data(),job.h.columns.data(),job.h.values.data(),
+                    job.p.rows.data(),job.p.columns.data(),job.p.values.data(),o.moments,o.probes,job.seed,tile,1,
+                    int(job.filter->initial.size()),job.filter->initial.data(),int(job.filter->final.size()),
+                    job.filter->final.data(),data,moments.data(),serial_error.data(),int(serial_error.size()),
+                    o.workspace_mb,job.tag,o.block_auto?1:0,0,job.factor,&mass);
+              });
+            }
+            if(result)throw std::runtime_error(serial_error[0]?serial_error.data():"CUDA optical serial fallback failed.");
+            if(fastcheb || !kpm_optical_gpu_consumed()) {
+              kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
+              kpm_optical_add(config.orders,job.factor,moments.data(),sums[job.kind].data());
+            }
+            update_mass(job,moments[0]);
+          }
+        }else if(status)throw std::runtime_error(error[0]?error.data():"CUDA optical record batch failed.");
+        pending.clear();
+      };
+      on_root([&]{
+        if(_use_gpu && dimension<=64 && !writer && sources.empty() &&
+            (fastcheb || device_sums.active)) {
+          batch_capacity=kpm_optical_gpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0);
+          // Do not reserve a full device batch for a smaller requested mesh.
+          const auto requested=std::min<std::size_t>(batch_capacity,points.size())*channels*
+              std::count(need.begin(),need.end(),true);
+          batch_capacity=std::min(batch_capacity,int(requested));
+          batch_scope.active=batch_capacity>1;
+          if(batch_scope.active)pending.reserve(batch_capacity);
+          if(batch_scope.active)Messages::info("KPM optics: CUDA record batch capacity = "+
+              std::to_string(batch_capacity)+"; recurrences across k/polarization/weights share one launch.");
         }
       });
       for(std::size_t k=0;k<points.size();++k) {
@@ -915,19 +1027,34 @@ void Kpm::solve_optics()
                   kpm::progress(std::string("KPM ")+weight_name(kind)+" filter orders: initial = "+
                       std::to_string(filter->initial.size())+", final = "+std::to_string(filter->final.size()));
                 }
+                const auto random_key=optical_key(points[k].cartesian,channel);
+                kpm::Fingerprint random;random.add(o.seed);random.append(random_key.data(),sizeof(random_key));
+                const auto seed=static_cast<std::int64_t>(random.value()&UINT64_C(0x7fffffffffffffff))|INT64_C(1);
+                auto device_key=h_hash;device_key.add(c);device_key.add(a);
+                const auto tag=static_cast<std::int64_t>(device_key.value());
+                const bool zero=(filter->initial.size()==1 && filter->initial.front()==0) ||
+                    (filter->final.size()==1 && filter->final.front()==0);
+                if(batch_capacity>1 && !zero &&
+                    filter->initial.size()<=kpm::optical_batch_max_filter &&
+                    filter->final.size()<=kpm::optical_batch_max_filter) {
+                  pending.push_back({h,p,filter.get(),seed,tag,kind,factor});
+                  ++computed;
+                  if(pending.size()>=std::size_t(batch_capacity))flush_records();
+                  kpm::progress("KPM optics: record queued/computed in CUDA batch.");
+                  continue;
+                }
+                // Keep accumulation order when a record takes a different path.
+                flush_records();
+                if(device_sums.active)kpm_optical_gpu_select(kind,factor);
                 moments.resize(cpu_sum?1:config.orders);
                 if((filter->initial.size()==1 && filter->initial.front()==0) ||
                    (filter->final.size()==1 && filter->final.front()==0)) {
                   std::fill(moments.begin(),moments.end(),0);
-                  record_reduced=cpu_sum;
+                  record_reduced=true; // Zero contributes nothing, including on the host path.
                 }else {
                   // Forward and reverse estimates share the same random probes.
-                  const auto random_key=optical_key(points[k].cartesian,channel);
-                  kpm::Fingerprint random;random.add(o.seed);random.append(random_key.data(),sizeof(random_key));
-                  const auto seed=static_cast<std::int64_t>(random.value()&UINT64_C(0x7fffffffffffffff))|INT64_C(1);
                   std::array<char,512> error{};
                   kpm::PhaseTimer optical_time(kpm::OpticalWall);
-                  auto device_key=h_hash;device_key.add(c);device_key.add(a);
                   double trace_mass=0;
                   const auto two_energy_record=[&](bool reduce) {
                     return history.run(directory,"optics",dimension,o.moments,history_budget,[&](void* data){
@@ -978,6 +1105,8 @@ void Kpm::solve_optics()
         }
         on_root([&]{
           if(k+1<points.size())return;
+          flush_records();
+          if(batch_scope.active){kpm_optical_gpu_batch_release();batch_scope.active=false;}
           if(device_sums.active) {
             kpm::PhaseTimer optical_time(kpm::OpticalWall);
             for(int kind=0;kind<3;++kind)if(need[kind]) {

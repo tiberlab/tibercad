@@ -972,17 +972,69 @@ or rescan the entire M-by-M host table after each CUDA record. This matters
 when many k/channel records would otherwise incur repeated host memory
 passes. Unweighted legacy moments retain their symmetrization convention.
 
-For small-H (dimension at most 64) two-energy runs without per-record cache
+For resident two-energy runs without per-record cache
 reading/writing, sufficient VRAM enables accumulation of weighted moments
 over k and polarization on device. Only the final tables are downloaded,
 one per required physical weight. The positive trace mass replaces mu_00
 before accumulation, as on the per-record path. The aggregate tables use at
 most half of the configured workspace and one quarter of currently free
 VRAM; this allocation is subtracted from the remaining recurrence budget.
-Insufficient memory or an unavailable fused path retains per-record host
+Insufficient memory or an unavailable resident path retains per-record host
 accumulation. Final downloads combine any host fallback records with device
 totals. The log reports device-accumulated records and downloaded total
 tables. Saving/loading cache records retains the ordinary per-record path.
+
+Small-H optical runs without per-record cache reading/writing can batch
+independent k/polarization/population records in one CUDA recurrence launch.
+The planner targets two probe CTAs per SM, bounded by 64 records, the
+requested record count, free VRAM and workspace. Histories and flattened CSR slots are reused; two-energy
+uses this path only when device totals are active. FastCheb keeps its
+projection/correlation plan inside the workspace remaining after histories.
+Each record keeps its original random seed and filter, with contraction
+and accumulation performed in input order. Trace-mass diagnostics use the
+same positive per-record mass as the serial path.
+
+Assembly and all MPI calls stay on the provider/root thread. The queue owns
+copies of H/P until its synchronous flush completes; GPU callbacks contain
+no provider or MPI calls. Setup/allocation failures request serial replay
+before any recurrence/contraction or callback; errors after launch abort
+rather than replay partially accumulated records. A short final batch is
+flushed before reconstruction. Other runs use the resident or tiled general
+CSR path described below. Counters report batches, records and peak probe
+CTAs per launch; application-launch counters now count one multi-record
+recurrence launch instead of one launch per record.
+
+For general matrix dimensions, CUDA uses probe-block CSR SpMM. Sparse
+entries are shared across probe lanes and live vectors are probe-contiguous;
+histories retain the layout used by BLAS. With CUDA 11 or newer, devices
+supporting cooperative launch without a kernel watchdog can advance many
+polynomial orders in one launch. The grid is bounded by the kernel's measured
+occupancy and the device's visible SM count, with grid-stride row work.
+Unsupported cooperative launches retain ordinary block SpMM launches.
+This is separate from the shared-memory specialization for dimension <= 64;
+the general CSR path has no such dimension restriction. Insufficient history
+memory retains tiled recurrences and contractions, including mapped spill
+space when required.
+
+FastCheb CUDA can instead project Chebyshev order tiles directly into exact
+bin integrals and retain bin vectors, avoiding the full pair of D*R*M
+histories. Probe and order tiles are bounded by workspace and free VRAM.
+This path requires analytic bin bases and enough space for at least one pair
+of projected probe vectors; it is selected only when those vectors reduce
+history storage. Otherwise the history-backed path remains available.
+The same initial filter, two final sqrt-occupation applications, positive
+trace norm, FP64 arithmetic and random stream are used. A partial final probe
+block and a partial final order tile use their actual widths. Streaming
+setup may fall back before recurrence starts; post-launch errors are fatal.
+Logs report general CSR block records, cooperative launches and streaming
+records separately.
+
+On CPU, sufficiently large row work uses a persistent row-parallel OpenMP
+team with SIMD across probe-contiguous work vectors. This reuses each CSR
+entry across the probe block and exposes row parallelism when there are fewer
+probes than CPU threads. Smaller work retains independent probe workers to
+avoid per-order team barriers. Both optical methods share this recurrence.
+The log reports CPU block calls and the largest probe block.
 
 The automatic Fermi calculation also batches the band-projected Lanczos
 probes on device. On CPU, whole probe histories are processed in parallel
@@ -993,6 +1045,9 @@ Clenshaw filters and whole-history Chebyshev recurrences reuse one OpenMP
 team over their polynomial orders; inner row teams are disabled inside a
 probe team. Small/serial probe recurrences bypass OpenMP regions and
 work-sharing directives entirely, avoiding runtime barriers at each order.
+CSR products in the shared CPU filter/vector routine use SIMD real/imaginary
+FP64 reductions. This changes summation order, not polynomial/filter degree
+or the estimator; compare spectra with a numerical tolerance.
 Normalization/validation and large moment accumulation use parallel passes without large temporary
 logical arrays. For a known single-thread OpenBLAS/MKL configuration,
 independent GEMM column tiles can use an outer OpenMP team; already threaded

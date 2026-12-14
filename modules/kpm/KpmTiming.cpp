@@ -1,5 +1,6 @@
 /* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
 #include "KpmTiming.h"
+#include "KpmOpticalBatch.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -25,6 +26,12 @@ extern "C" void kpm_optical_cuda_select(int,double);
 extern "C" int kpm_optical_cuda_consumed();
 extern "C" int kpm_optical_cuda_download(int,double*);
 extern "C" void kpm_optical_cuda_end();
+extern "C" int kpm_optical_cuda_stream(int,int,int,const kpm::OpticalBatchRecord*,double,
+    const kpm::FastChebData*,double*,char*,int);
+extern "C" int kpm_optical_cuda_batch_capacity(int,int,int,double,int);
+extern "C" int kpm_optical_cuda_batch(int,int,int,int,int,const kpm::OpticalBatchRecord*,double,
+    const kpm::FastChebData*,kpm::OpticalBatchConsumer,void*,char*,int);
+extern "C" void kpm_optical_cuda_batch_release();
 #endif
 namespace {
 // Provider assembly and compute-only GPU workers can overlap.
@@ -95,6 +102,37 @@ extern "C" void kpm_optical_gpu_end() {
   kpm_optical_cuda_end();
 #endif
 }
+extern "C" int kpm_optical_gpu_stream(int n,int orders,int probes,const kpm::OpticalBatchRecord* record,
+    double workspace_mb,const kpm::FastChebData* plan,double* trace_mass,char* error,int error_size) {
+#ifdef KPM_WITH_CUDA
+  return kpm_optical_cuda_stream(n,orders,probes,record,workspace_mb,plan,trace_mass,error,error_size);
+#else
+  (void)n;(void)orders;(void)probes;(void)record;(void)workspace_mb;
+  (void)plan;(void)trace_mass;(void)error;(void)error_size;return 6;
+#endif
+}
+extern "C" int kpm_optical_gpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast) {
+#ifdef KPM_WITH_CUDA
+  return kpm_optical_cuda_batch_capacity(n,orders,probes,workspace_mb,fast);
+#else
+  (void)n;(void)orders;(void)probes;(void)workspace_mb;(void)fast;return 1;
+#endif
+}
+extern "C" int kpm_optical_gpu_batch(int n,int orders,int probes,int capacity,int count,
+    const kpm::OpticalBatchRecord* records,double workspace_mb,const kpm::FastChebData* plan,
+    kpm::OpticalBatchConsumer consume,void* state,char* error,int error_size) {
+#ifdef KPM_WITH_CUDA
+  return kpm_optical_cuda_batch(n,orders,probes,capacity,count,records,workspace_mb,plan,consume,state,error,error_size);
+#else
+  (void)n;(void)orders;(void)probes;(void)capacity;(void)count;(void)records;(void)workspace_mb;
+  (void)plan;(void)consume;(void)state;(void)error;(void)error_size;return 6;
+#endif
+}
+extern "C" void kpm_optical_gpu_batch_release() {
+#ifdef KPM_WITH_CUDA
+  kpm_optical_cuda_batch_release();
+#endif
+}
 extern "C" double kpm_wall_seconds() {
   using Clock=std::chrono::steady_clock;
   return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
@@ -135,6 +173,10 @@ extern "C" int kpm_device_identity(char* identity,int size) {
 }
 extern "C" void kpm_profile_bounds(int backend) {
   kpm_profile_count(backend<0?kpm::GpuBoundsFallbacks:kpm::CpuBoundsCalls,1);
+}
+extern "C" void kpm_profile_optical_cpu_block(int probes) {
+  kpm_profile_count(kpm::OpticalCpuBlockCalls,1);
+  kpm_profile_max(kpm::OpticalCpuMaxProbeBlock,probes);
 }
 extern "C" void kpm_profile_operator_reuse() {
   kpm_profile_count(kpm::OperatorReuses,1);
@@ -219,6 +261,20 @@ std::vector<std::string> kpm::timing_report() {
     std::ostringstream s;s<<"KPM CPU BLAS: threads="<<(threads>0?std::to_string(threads):"unknown")
         <<"; outer GEMM worker limit="<<kpm_blas_outer_threads();
     result.push_back(s.str());
+  }
+  if(counts[OpticalCpuBlockCalls]) {
+    std::ostringstream s;s<<"KPM CPU CSR block recurrence: calls="<<counts[OpticalCpuBlockCalls]
+        <<", max probes/block="<<counts[OpticalCpuMaxProbeBlock];result.push_back(s.str());
+  }
+  if(counts[OpticalRecordBatches]) {
+    std::ostringstream s;s<<"KPM CUDA optical record batches: batches="<<counts[OpticalRecordBatches]
+        <<", records="<<counts[OpticalBatchedRecords]<<", max records/batch="<<counts[OpticalMaxBatchRecords]
+        <<", max probe CTAs/launch="<<counts[OpticalMaxBatchBlocks];result.push_back(s.str());
+  }
+  if(counts[OpticalBlockRecords] || counts[OpticalStreamRecords]) {
+    std::ostringstream s;s<<"KPM CUDA CSR block recurrence: records="<<counts[OpticalBlockRecords]
+        <<", cooperative launches="<<counts[OpticalCooperativeLaunches]
+        <<", FastCheb streaming records="<<counts[OpticalStreamRecords];result.push_back(s.str());
   }
   if(times[OpticalHostAdd])
     line("KPM optical host table accumulation (s): ",{{"add",times[OpticalHostAdd]}});

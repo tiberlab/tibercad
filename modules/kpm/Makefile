@@ -43,7 +43,7 @@ ifeq ($(have_cuda),yes)
   core_objects += $(CUDA_OBJECTS)
   core_cppflags := -DKPM_WITH_CUDA
   core_libs += $(CUDA_LDFLAGS) -lcublas -lcufft
-  $(CUDA_OBJECTS): KpmTiming.h KpmCudaTiming.h KpmTaskWorker.h KpmFastChebData.h
+  $(CUDA_OBJECTS): KpmTiming.h KpmCudaTiming.h KpmTaskWorker.h KpmFastChebData.h KpmOpticalBatch.h
 endif
 
 .PHONY: modules clean-core
@@ -56,7 +56,7 @@ $(cxx_header_stamp): $(cxx_headers) module.conf Makefile $(topdir)/Make.common $
 	@touch $@
 
 # KpmTiming.cpp is linked once into the numeric core.
-.$(ARCH)/KpmTiming$(obj-suffix): KpmTiming.cpp KpmTiming.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
+.$(ARCH)/KpmTiming$(obj-suffix): KpmTiming.cpp KpmTiming.h KpmOpticalBatch.h KpmFastChebData.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
 	$(CXX) $(CXXFLAGS) -fopenmp $(core_cppflags) -c $< -o $@
 
 .$(ARCH)/ChebyshevKpm$(obj-suffix): ChebyshevKpm.f90 KpmTiming.fh Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
