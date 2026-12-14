@@ -105,6 +105,17 @@ struct Matrix {
     rows.put(r,n+1,q);cols.put(c,r[n]-1,q);values.put(v,r[n]-1,q);
   }
 };
+// Validate each output while it is still on the GPU. Weighted trace sums
+// are normalized in DGEMM, avoiding multiple full M*M host passes.
+__global__ void optical_finite(std::size_t count,const double* values,int* invalid) {
+  const auto stride=std::size_t(blockDim.x)*gridDim.x;
+  for(auto i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=stride)
+    if(!isfinite(values[i]))atomicExch(invalid,1);
+}
+void check_optical(std::size_t count,const double* values,int* invalid,cudaStream_t q) {
+  const auto blocks=std::min<std::size_t>(65535,(count+255)/256);
+  if(blocks){optical_finite<<<unsigned(blocks),256,0,q>>>(count,values,invalid);cuda_check(cudaGetLastError());}
+}
 __global__ void apply(int n,const int* rows,const int* cols,const cuDoubleComplex* values,
     const cuDoubleComplex* x,const cuDoubleComplex* previous,cuDoubleComplex* y,double a,double b,
     const cuDoubleComplex* source,const double* coefficients,int order) {
@@ -158,6 +169,7 @@ struct SmallBuffers {
   bool vectors_only;
   Device<Z> seeds,left,right;
   Device<double> result,mass;
+  Device<int> invalid;
   std::unique_ptr<Matrix> optical;
   int optical_nnz=0;
   struct Filter {
@@ -172,10 +184,10 @@ struct SmallBuffers {
       :n(dimension),orders(count),probes(vectors),
        result_columns(only_vectors?0:(columns<0?count:columns)),vectors_only(only_vectors),
        seeds(std::size_t(n)*probes),left(std::size_t(n)*probes*orders),right(std::size_t(n)*probes*orders),
-       result(std::size_t(orders)*result_columns),mass(probes),start(std::size_t(n)*probes),norms(probes) {}
+       result(std::size_t(orders)*result_columns),mass(probes),invalid(1),start(std::size_t(n)*probes),norms(probes) {}
   std::size_t bytes() const {
     return sizeof(Z)*std::size_t(n)*probes*(2*std::size_t(orders)+1)+
-        sizeof(double)*(std::size_t(orders)*result_columns+probes);
+        sizeof(double)*(std::size_t(orders)*result_columns+probes)+sizeof(int);
   }
   bool matches(int dimension,int count,int vectors,bool only_vectors=false,int columns=-1) const {
     return n==dimension && orders==count && probes==vectors && vectors_only==only_vectors &&
@@ -470,6 +482,7 @@ struct FastFFT {
   Device<kpm::FastChebNode> initial,final;
   Device<double> jackson,edges,initial_basis,final_basis;
   Device<Z> product;
+  Device<int> invalid;
   std::unique_ptr<Device<Z>> angular,energy,ends,coefficients;
   std::unique_ptr<Device<char>> workspace;
   std::unique_ptr<FftPlan> angular_plan,energy_plan;
@@ -484,7 +497,7 @@ struct FastFFT {
   FastFFT(const kpm::FastChebData& d,cudaStream_t q,int rows)
       :shape(d),initial(std::size_t(d.initial_bins)+1),final(std::size_t(d.final_bins)+1),
        jackson(d.orders),edges(std::size_t(d.initial_full)+d.final_full+1),
-       initial_basis(d.initial_tail>0?d.orders:0),final_basis(d.final_tail>0?d.orders:0),product(d.correlation_size) {
+       initial_basis(d.initial_tail>0?d.orders:0),final_basis(d.final_tail>0?d.orders:0),product(d.correlation_size),invalid(1) {
     if(d.angular_size>std::size_t(std::numeric_limits<int>::max()) ||
        d.correlation_size>std::size_t(std::numeric_limits<int>::max()))
       throw std::runtime_error("FastCheb cuFFT dimensions exceed 32 bits.");
@@ -522,15 +535,16 @@ struct FastFFT {
 };
 void fast_cuda_add(Context& context,const kpm::FastChebData& d,int rows,
     const Z* left,const Z* right,bool resident) {
-  kpm::PhaseTimer whole(kpm::FastChebTransform);
+  kpm::PhaseTimer whole(kpm::FastChebTransform);(void)whole;
   const auto q=context.stream;
-  StreamFence fence{q,nullptr};
+  StreamFence fence{q,nullptr};(void)fence;
   if(context.fast && !context.fast->matches(d)){delete context.fast;context.fast=nullptr;}
   if(!context.fast)context.fast=new FastFFT(d,q,rows);
   auto& f=*context.fast;
   kpm::CudaTimeline timing(q,context.events);
   timing.begin(kpm::GpuKernels);
   if(d.reset) {
+    cuda_check(cudaMemsetAsync(f.invalid.p,0,sizeof(int),q));
     cuda_check(cudaMemsetAsync(f.product.p,0,d.correlation_size*sizeof(Z),q));
     cuda_check(cudaMemsetAsync(f.edges.p,0,(std::size_t(d.initial_full)+d.final_full+1)*sizeof(double),q));
   }
@@ -569,16 +583,24 @@ void fast_cuda_add(Context& context,const kpm::FastChebData& d,int rows,
     // Pageable mapped histories may otherwise be reused while a transfer is pending.
     if(!resident){timing.end();timing.collect();timing.begin(kpm::GpuKernels);}
   }
+  if(d.download) {
+    check_optical(2*d.correlation_size,reinterpret_cast<const double*>(f.product.p),f.invalid.p,q);
+    check_optical(std::size_t(d.initial_full)+d.final_full+1,f.edges.p,f.invalid.p,q);
+  }
   timing.end();
+  int invalid_host=0;
   if(d.download) {
     timing.begin(kpm::GpuDownload);
+    cuda_check(cudaMemcpyAsync(&invalid_host,f.invalid.p,sizeof(int),cudaMemcpyDeviceToHost,q));
     cuda_check(cudaMemcpyAsync(d.product,f.product.p,d.correlation_size*sizeof(Z),cudaMemcpyDeviceToHost,q));
     cuda_check(cudaMemcpyAsync(d.initial_edge,f.edges.p,std::size_t(d.final_full)*sizeof(double),cudaMemcpyDeviceToHost,q));
     cuda_check(cudaMemcpyAsync(d.final_edge,f.edges.p+d.final_full,std::size_t(d.initial_full)*sizeof(double),cudaMemcpyDeviceToHost,q));
     cuda_check(cudaMemcpyAsync(d.corner,f.edges.p+std::size_t(d.final_full)+d.initial_full,sizeof(double),cudaMemcpyDeviceToHost,q));
     timing.end();
   }
-  timing.collect();kpm_profile_count(kpm::FastChebRows,rows);
+  timing.collect();
+  if(invalid_host)throw std::runtime_error("Non-finite CUDA FastCheb contraction.");
+  kpm_profile_count(kpm::FastChebRows,rows);
 }
 
 Context::~Context() {
@@ -594,7 +616,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
     int hole_orders,const double* hole,int electron_orders,const double* electron,
     void* history_raw,double* moments,char* error,int error_size,double workspace_mb,std::int64_t operator_tag) {
   try {
-    kpm::PhaseTimer whole(kpm::GpuWall),work_time(kpm::GpuWork),setup(kpm::GpuSetup);
+    kpm::PhaseTimer whole(kpm::GpuWall),work_time(kpm::GpuWork),setup(kpm::GpuSetup);(void)whole;(void)work_time;(void)setup;
     auto& context=get_context();const auto q=context.stream;
     if(!context.upload)cuda_check(cudaStreamCreateWithFlags(&context.upload,cudaStreamNonBlocking));
     const auto upload=context.upload;
@@ -613,7 +635,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
     // Keep the fused recurrence whenever both histories fit. Only the
     // output of the trace contraction needs to be tiled when M*M exceeds
     // workspace_mb; falling back here would relaunch every filter order.
-    const double histories_bytes=double(vector_bytes)*probes*(2.0*orders+1)+sizeof(double)*double(probes);
+    const double histories_bytes=double(vector_bytes)*probes*(2.0*orders+1)+sizeof(double)*double(probes)+sizeof(int);
     const double recoverable=available+(context.small?double(context.small->bytes()):0);
     const double batch_budget=std::min(0.6*recoverable,workspace_mb*1024*1024);
     const double column_bytes=sizeof(double)*double(orders);
@@ -631,9 +653,10 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
       auto& seeds=context.small->seeds;auto& left=context.small->left;auto& right=context.small->right;
       auto& result=context.small->result;auto& mass=context.small->mass;
       auto& start=context.small->start;auto& norms=context.small->norms;
-      StreamFence fence{q,nullptr};
+      auto& invalid=context.small->invalid;int invalid_host=0;
+      StreamFence fence{q,nullptr};(void)fence;
       setup.stop();
-      {kpm::PhaseTimer seeds_time(kpm::GpuSeeds);probe_stream(start,seed,n,false);}
+      {kpm::PhaseTimer seeds_time(kpm::GpuSeeds);(void)seeds_time;probe_stream(start,seed,n,false);}
       kpm::CudaTimeline timing(q,context.events);
       timing.begin(kpm::GpuUpload);
       if(!reuse_h)h.put(n,hr,hc,hv,q);
@@ -642,31 +665,40 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
       const auto* final=context.small->filter(electron,electron_orders,q);
       seeds.put(start.data(),stride,q);
       timing.end();timing.begin(kpm::GpuKernels);
+      cuda_check(cudaMemsetAsync(invalid.p,0,sizeof(int),q));
       optical_probe<<<probes,threads,0,q>>>(n,orders,stride,view(h),view(*context.small->optical),seeds.p,
           initial,hole_orders,final,electron_orders,left.p,right.p,mass.p);
       cuda_check(cudaGetLastError());
       timing.end();
-      const double one=1,zero=0;
+      const double trace_scale=hole_orders?1.0/probes:1.0,zero=0;
       int gemms=0;
       for(int first=0;first<orders;) {
         const int columns=std::min(result_columns,orders-first);
         timing.begin(kpm::GpuKernels);
-        blas_check(cublasDgemm(context.blas,CUBLAS_OP_T,CUBLAS_OP_N,orders,columns,2*stride,&one,
+        blas_check(cublasDgemm(context.blas,CUBLAS_OP_T,CUBLAS_OP_N,orders,columns,2*stride,&trace_scale,
             reinterpret_cast<const double*>(left.p),2*stride,
             reinterpret_cast<const double*>(right.p+std::size_t(first)*stride),2*stride,
             &zero,result.p,orders));
+        check_optical(std::size_t(columns)*orders,result.p,invalid.p,q);
         timing.end();timing.begin(kpm::GpuDownload);
         // Same-stream ordering protects result.p until the download completes.
         // Every column is assigned once, including a partial final slab.
         cuda_check(cudaMemcpyAsync(moments+std::size_t(first)*orders,result.p,
             std::size_t(columns)*orders*sizeof(double),cudaMemcpyDeviceToHost,q));
         first+=columns;++gemms;
-        if(first==orders && hole_orders)
-          cuda_check(cudaMemcpyAsync(norms.data(),mass.p,probes*sizeof(double),cudaMemcpyDeviceToHost,q));
+        if(first==orders) {
+          if(hole_orders)cuda_check(cudaMemcpyAsync(norms.data(),mass.p,probes*sizeof(double),cudaMemcpyDeviceToHost,q));
+          cuda_check(cudaMemcpyAsync(&invalid_host,invalid.p,sizeof(int),cudaMemcpyDeviceToHost,q));
+        }
         timing.end();
       }
       timing.collect();
-      if(hole_orders){moments[0]=0;for(double v:norms)moments[0]+=v;}
+      if(invalid_host)throw std::runtime_error("Non-finite CUDA optical moments.");
+      if(hole_orders) {
+        moments[0]=0;for(double v:norms)moments[0]+=v;
+        moments[0]/=probes;
+        if(!std::isfinite(moments[0]))throw std::runtime_error("Non-finite CUDA optical trace mass.");
+      }
       context.h_tag=operator_tag;context.h_dimension=n;context.h_nonzeros=hr[n]-1;context.h_valid=true;
       kpm_profile_count(kpm::OpticalHistoryCalls,1);kpm_profile_count(kpm::OpticalCachedOrders,orders);
       kpm_profile_count(kpm::OpticalProbeBatches,1);kpm_profile_count(kpm::OpticalGemmCalls,gemms);
@@ -686,7 +718,8 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
     cuda_check(cudaMemGetInfo(&available,&total));
     // Reserve room for the live vectors before deciding how much of the
     // history fits. A resident prefix is contracted in one call per right tile.
-    const std::size_t usable=available-available/5;
+    const std::size_t usable=std::min(available-available/5,
+        static_cast<std::size_t>(workspace_mb*1048576.0));
     const bool device_sum=table_bytes<=usable/4;
     int width=std::min(tile,orders),cached_orders=0;
     for(;;) {
@@ -721,6 +754,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
         right(static_cast<std::size_t>(n)*width);
     Device<cuDoubleComplex> filter_work((hole_orders||electron_orders)?static_cast<std::size_t>(n)*3:0);
     Device<double> summed(device_sum?moment_count:static_cast<std::size_t>(orders)*width);
+    Device<int> invalid(1);int invalid_host=0;
     std::vector<cuDoubleComplex> start(n);
     std::vector<double> host_slab(device_sum?0:static_cast<std::size_t>(orders)*width);
     const auto tile_bytes=vector_bytes*width;
@@ -729,11 +763,11 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
     Pinned pin0(can_pin?tile_bytes:0),pin1(can_pin?tile_bytes:0);
     const bool pinned=pin0.p && pin1.p;
     CopyEvents copy;
-    StreamFence fence{q,upload}; // Also protects staging/device buffers on exception.
+    StreamFence fence{q,upload};(void)fence; // Also protects staging/device buffers on exception.
     auto* history=static_cast<cuDoubleComplex*>(history_raw);
     std::uint64_t state=static_cast<std::uint64_t>(seed);if(!state)state=1;
     const cuDoubleComplex phases[4]={{1,0},{0,1},{-1,0},{0,-1}};
-    const double one=1.0;
+    const double one=1.0,trace_scale=hole_orders?1.0/probes:1.0;
     double emission_mass=0;
     kpm_profile_count(kpm::OpticalHistoryCalls,1);
     kpm_profile_count(kpm::OpticalCachedOrders,cached_orders);
@@ -744,13 +778,15 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
     p.put(n,pr,pc,pv,q);
     hole_coefficients.put(hole,hole_orders,q);electron_coefficients.put(electron,electron_orders,q);
     timing.end();
+    cuda_check(cudaMemsetAsync(invalid.p,0,sizeof(int),q));
     if(device_sum)cuda_check(cudaMemsetAsync(summed.p,0,table_bytes,q));
+
     for(int slot=0;slot<2;++slot) {
       cuda_check(cudaEventRecord(copy.ready[slot],q));cuda_check(cudaEventRecord(copy.free[slot],q));
     }
     for(int probe=0;probe<probes;++probe) {
       {
-        kpm::PhaseTimer seeds(kpm::GpuSeeds);
+        kpm::PhaseTimer seeds(kpm::GpuSeeds);(void)seeds;
         for(auto& value:start){state^=state<<13;state^=state>>7;state^=state<<17;value=phases[state>>62];}
       }
       auto* previous=work.p;auto* current=work.p+n;auto* next=work.p+2*static_cast<std::size_t>(n);
@@ -818,7 +854,7 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
           // Re(A^H B) = [Re,Im](A)^T [Re,Im](B) with interleaved rows.
           // Accumulate directly, including the last partial tile and probe.
           auto* result=summed.p+(device_sum?std::size_t(first)*orders:0)+offset;
-          blas_check(cublasDgemm(context.blas,CUBLAS_OP_T,CUBLAS_OP_N,rows,count,2*n,&one,
+          blas_check(cublasDgemm(context.blas,CUBLAS_OP_T,CUBLAS_OP_N,rows,count,2*n,&trace_scale,
               reinterpret_cast<const double*>(left),2*n,reinterpret_cast<const double*>(right.p),2*n,
               &one,result,orders));
           kpm_profile_count(kpm::OpticalGemmCalls,1);
@@ -839,22 +875,36 @@ extern "C" int kpm_optical_cuda(int n,const int* hr,const int* hc,const void* hv
           stage(m+width);
         }
         if(!device_sum) {
-          timing.begin(kpm::GpuDownload);
+          timing.begin(kpm::GpuKernels);
+          check_optical(static_cast<std::size_t>(orders)*count,summed.p,invalid.p,q);
+          timing.end();timing.begin(kpm::GpuDownload);
           cuda_check(cudaMemcpyAsync(host_slab.data(),summed.p,static_cast<std::size_t>(orders)*count*sizeof(double),
               cudaMemcpyDeviceToHost,q));
           timing.end();timing.collect();copies.collect();
-          for(std::size_t i=0;i<static_cast<std::size_t>(orders)*count;++i)
-            moments[static_cast<std::size_t>(first)*orders+i]+=host_slab[i];
+          for(std::size_t i=0;i<static_cast<std::size_t>(orders)*count;++i) {
+            auto& value=moments[static_cast<std::size_t>(first)*orders+i];
+            if(probe==0)value=host_slab[i];else value+=host_slab[i];
+            if(!std::isfinite(value))throw std::runtime_error("Non-finite accumulated CUDA optical moments.");
+          }
         }
       }
       timing.collect(); // The next probe reuses the host seed vector.
       if(cached_orders<orders)copies.collect();
     }
-    if(device_sum){timing.begin(kpm::GpuDownload);
-      cuda_check(cudaMemcpyAsync(moments,summed.p,table_bytes,cudaMemcpyDeviceToHost,q));timing.end();}
+    if(device_sum) {
+      timing.begin(kpm::GpuKernels);check_optical(moment_count,summed.p,invalid.p,q);timing.end();
+      timing.begin(kpm::GpuDownload);
+      cuda_check(cudaMemcpyAsync(moments,summed.p,table_bytes,cudaMemcpyDeviceToHost,q));timing.end();
+    }
+    timing.begin(kpm::GpuDownload);
+    cuda_check(cudaMemcpyAsync(&invalid_host,invalid.p,sizeof(int),cudaMemcpyDeviceToHost,q));timing.end();
     timing.collect();copies.collect();
+    if(invalid_host)throw std::runtime_error("Non-finite CUDA optical moments.");
     context.h_tag=operator_tag;context.h_dimension=n;context.h_nonzeros=hr[n]-1;context.h_valid=true;
-    if(hole_orders)moments[0]=emission_mass;
+    if(hole_orders) {
+      moments[0]=emission_mass/probes;
+      if(!std::isfinite(moments[0]))throw std::runtime_error("Non-finite CUDA optical trace mass.");
+    }
     const auto filter_steps=static_cast<long long>(probes)*(hole_orders+2*electron_orders);
     const auto recurrence_steps=static_cast<long long>(probes)*(3*orders-2);
     kpm_profile_count(kpm::OpticalFilterSteps,filter_steps);
@@ -871,7 +921,7 @@ extern "C" int kpm_optical_vectors_cuda(int n,const int* hr,const int* hc,const 
     int nf,const double* final,const void* starts,void* left_raw,void* right_raw,double* masses,
     char* error,int error_size,double workspace_mb,std::int64_t operator_tag,const void* fast_plan) {
   try {
-    kpm::PhaseTimer whole(kpm::GpuWall),work_time(kpm::GpuWork),setup(kpm::GpuSetup);
+    kpm::PhaseTimer whole(kpm::GpuWall),work_time(kpm::GpuWork),setup(kpm::GpuSetup);(void)whole;(void)work_time;(void)setup;
     auto& context=get_context();const auto q=context.stream;
     bool resident=false;
     const bool reuse_h=context.h_valid && context.hamiltonian && context.h_tag==operator_tag &&
@@ -895,7 +945,7 @@ extern "C" int kpm_optical_vectors_cuda(int n,const int* hr,const int* hc,const 
       if(!b.optical || b.optical_nnz!=pr[n]-1) {
         b.optical.reset(new Matrix(n,pr));b.optical_nnz=pr[n]-1;
       }
-      StreamFence fence{q,nullptr};
+      StreamFence fence{q,nullptr};(void)fence;
       setup.stop();
       kpm::CudaTimeline timing(q,context.events);
       timing.begin(kpm::GpuUpload);
@@ -929,7 +979,7 @@ extern "C" int kpm_optical_vectors_cuda(int n,const int* hr,const int* hc,const 
       const int width=int(std::min(double(orders),std::floor(usable/vector_bytes)-7));
       Device<Z> work(std::size_t(n)*3),filter_work(std::size_t(n)*3),
           source(n),tile(std::size_t(n)*width);
-      StreamFence fence{q,nullptr};
+      StreamFence fence{q,nullptr};(void)fence;
       setup.stop();
       kpm::CudaTimeline timing(q,context.events);
       timing.begin(kpm::GpuUpload);
@@ -993,7 +1043,7 @@ extern "C" int kpm_carrier_cuda(int n,const int* hr,const int* hc,const void* hv
     int filter_orders,const double* coefficients,int steps,int probes,std::int64_t seed,
     void* history_raw,double* diagonal,double* off_diagonal,double* mass,int* counts,char* error,int error_size) {
   try {
-    kpm::PhaseTimer whole(kpm::GpuWall),work_time(kpm::GpuWork),setup(kpm::GpuSetup);
+    kpm::PhaseTimer whole(kpm::GpuWall),work_time(kpm::GpuWork),setup(kpm::GpuSetup);(void)whole;(void)work_time;(void)setup;
     auto& context=get_context();const auto q=context.stream;
     delete context.small;context.small=nullptr;
     Matrix h(n,hr);
@@ -1006,9 +1056,9 @@ extern "C" int kpm_carrier_cuda(int n,const int* hr,const int* hc,const void* hv
       Device<double> d(entries),b(entries),weights(2*probes);
       Device<int> lengths(2*probes);
       std::vector<Z> start(n*probes);
-      StreamFence fence{q,nullptr};
+      StreamFence fence{q,nullptr};(void)fence;
       setup.stop();
-      {kpm::PhaseTimer seeds_time(kpm::GpuSeeds);probe_stream(start,seed,n,probes==n);}
+      {kpm::PhaseTimer seeds_time(kpm::GpuSeeds);(void)seeds_time;probe_stream(start,seed,n,probes==n);}
       kpm::CudaTimeline timing(q,context.events);
       timing.begin(kpm::GpuUpload);
       h.put(n,hr,hc,hv,q);filter_coefficients.put(coefficients,filter_orders,q);
@@ -1051,7 +1101,7 @@ extern "C" int kpm_carrier_cuda(int n,const int* hr,const int* hc,const void* hv
     auto* current=state.p+std::size_t(n)*3;auto* residual=state.p+std::size_t(n)*4;
     auto* history=static_cast<cuDoubleComplex*>(history_raw);
     std::vector<cuDoubleComplex> start(n);
-    StreamFence fence{q,nullptr};
+    StreamFence fence{q,nullptr};(void)fence;
     const cuDoubleComplex phases[4]={{1,0},{0,1},{-1,0},{0,-1}};
     const auto one=make_cuDoubleComplex(1,0),minus=make_cuDoubleComplex(-1,0),zero=make_cuDoubleComplex(0,0);
     std::uint64_t random=static_cast<std::uint64_t>(seed);if(!random)random=1;
@@ -1064,7 +1114,7 @@ extern "C" int kpm_carrier_cuda(int n,const int* hr,const int* hc,const void* hv
     h.put(n,hr,hc,hv,q);filter_coefficients.put(coefficients,filter_orders,q);
     timing.end();
     for(int probe=0;probe<probes;++probe) {
-      kpm::PhaseTimer seeds(kpm::GpuSeeds);
+      kpm::PhaseTimer seeds(kpm::GpuSeeds);(void)seeds;
       if(probes==n) {std::fill(start.begin(),start.end(),zero);start[probe]=one;}
       else for(auto& x:start){random^=random<<13;random^=random>>7;random^=random<<17;x=phases[random>>62];}
       seeds.stop();timing.begin(kpm::GpuUpload);
@@ -1127,4 +1177,9 @@ extern "C" int kpm_carrier_cuda(int n,const int* hr,const int* hc,const void* hv
   }catch(const std::exception& e){std::snprintf(error,error_size,"KPM carrier CUDA: %s",e.what());return 4;}
 }
 
+extern "C" double kpm_optical_cuda_memory_mb() {
+  std::size_t free=0,total=0;
+  if(cudaMemGetInfo(&free,&total)!=cudaSuccess){cudaGetLastError();return 0;}
+  return double(free)/1048576.0;
+}
 extern "C" void kpm_optical_cuda_release_workspace() { release_context(); }

@@ -45,7 +45,7 @@ class PhaseTimer {
 };
 template <typename Operation>
 auto timed_cache(Operation&& operation) -> decltype(operation()) {
-  PhaseTimer timer(CacheIo);return operation();
+  PhaseTimer timer(CacheIo);(void)timer;return operation();
 }
 std::vector<std::string> timing_report();
 class TimingRun {

@@ -7,11 +7,19 @@
 #include <mutex>
 #include <sstream>
 #include <utility>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#if defined(__GNUC__) && defined(__linux__)
+extern "C" int openblas_get_num_threads() __attribute__((weak));
+extern "C" int mkl_get_max_threads() __attribute__((weak));
+#endif
 #ifdef KPM_WITH_CUDA
 extern "C" void kpm_cuda_release_workspace();
 extern "C" int kpm_cuda_set_worker_device(int);
 extern "C" int kpm_cuda_device_identity(char*,int);
 extern "C" void kpm_optical_cuda_release_workspace();
+extern "C" double kpm_optical_cuda_memory_mb();
 #endif
 namespace {
 // Provider assembly and compute-only GPU workers can overlap.
@@ -26,6 +34,24 @@ extern "C" int kpm_reconstruct_jackson(int,const double*,double,double,int,const
 extern "C" int kpm_reconstruct_dos(int orders,const double* moments,double center,double width,
     int count,const double* energies,double* dos,double* idos) {
   return kpm_reconstruct_jackson(orders,moments,center,width,count,energies,dos,idos,3);
+}
+// Do not put an OpenMP team around an already multithreaded BLAS.
+// Unknown vendors retain their own thread policy.
+extern "C" int kpm_blas_outer_threads() {
+#if defined(_OPENMP) && defined(__GNUC__) && defined(__linux__)
+  int blas_threads=0;
+  if(openblas_get_num_threads)blas_threads=openblas_get_num_threads();
+  else if(mkl_get_max_threads)blas_threads=mkl_get_max_threads();
+  if(blas_threads==1)return std::max(1,omp_get_max_threads());
+#endif
+  return 1;
+}
+extern "C" double kpm_optical_gpu_memory_mb() {
+#ifdef KPM_WITH_CUDA
+  return kpm_optical_cuda_memory_mb();
+#else
+  return 0;
+#endif
 }
 extern "C" double kpm_wall_seconds() {
   using Clock=std::chrono::steady_clock;
@@ -185,7 +211,7 @@ std::vector<std::string> kpm::timing_report() {
             <<", application kernel launches="<<counts[OpticalCustomLaunches]
             <<", DGEMM calls="<<counts[OpticalGemmCalls]
             <<", occupation filter device reuses="<<counts[OpticalFilterReuses]
-            <<" (application launches exclude FFT kernels and cuBLAS; scalar path counters exclude optics)";
+            <<" (application launches exclude validation kernels, FFT kernels and cuBLAS; scalar path counters exclude optics)";
         result.push_back(c.str());
       }
     }

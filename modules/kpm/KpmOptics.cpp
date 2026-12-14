@@ -3,6 +3,7 @@
 #include "KpmLdos.h"
 #include "KpmOccupation.h"
 #include "KpmFastCheb.h"
+#include "KpmMemory.h"
 #include "KpmFermi.h"
 #include "KpmLogging.h"
 #include "KpmTiming.h"
@@ -33,6 +34,7 @@
 #include <vector>
 
 extern "C" {
+double kpm_optical_gpu_memory_mb();
 int kpm_optical_moments(int, const int*, const int*, const libMesh::Complex*,
     const int*, const int*, const libMesh::Complex*, int, int, std::int64_t,
     int, int, int, const double*, int, const double*, void*, double*, char*, int, double, std::int64_t);
@@ -392,23 +394,26 @@ void Kpm::init_optics()
     _optics.isotropic=false;
     for(int a=0;a<3;++a)_optics.polarization[a]=v[a]/std::sqrt(norm);
   }
-  _optics.method=solver.get_option("method",std::string("two_energy"));
+  _optics.method=solver.get_option("method",std::string("auto"));
+  if(_optics.method=="auto")_optics.method=_plot_optical_transitions?"two_energy":"fastcheb";
   if(_optics.method!="two_energy" && _optics.method!="fastcheb")
-    throw InitFailedException("optics.Solver.method must be two_energy or fastcheb.");
+    throw InitFailedException("optics.Solver.method must be auto, two_energy or fastcheb.");
   if(_optics.method=="fastcheb" && _plot_optical_transitions)
     throw InitFailedException("method=fastcheb computes photon spectra. Use method=two_energy for optical_transitions.");
   _optics.moments=solver.get_option("num_moments",_optics.moments);
   _optics.probes=solver.get_option("num_random_vectors",_optics.probes);
   _optics.seed=solver.get_option("seed",_seed);
   _optics.photon_points=input.get_option("num_photon_energy_points",_optics.photon_points);
-  _optics.block_size=solver.get_option("block_size",_optics.block_size);
-  _optics.workspace_mb=solver.get_option("workspace_mb",_optics.workspace_mb);
+  _optics.block_auto=solver.get_option("block_size",std::string("auto"))=="auto";
+  _optics.workspace_auto=solver.get_option("workspace_mb",std::string("auto"))=="auto";
+  _optics.block_size=_optics.block_auto?0:solver.get_option("block_size",32);
+  _optics.workspace_mb=_optics.workspace_auto?0:solver.get_option("workspace_mb",512.0);
   _optics.temperature=input.get_option("temperature",_optics.temperature);
   _optics.refractive_index=input.get_option("refractive_index",1.0);
   _optics.save_cache=cache.get_option("save_cache",std::string("none"));
   _optics.load_cache_from=cache.get_option("load_cache_from",std::string());
   if(_optics.moments<2 || _optics.moments>46340 || _optics.probes<1 || _optics.seed<=0 ||
-      _optics.photon_points<2 || _optics.photon_points==std::numeric_limits<int>::max() || _optics.block_size<1 || !std::isfinite(_optics.workspace_mb) || _optics.workspace_mb<=0 ||
+      _optics.photon_points<2 || _optics.photon_points==std::numeric_limits<int>::max() || (!_optics.block_auto && _optics.block_size<1) || !std::isfinite(_optics.workspace_mb) || (!_optics.workspace_auto && _optics.workspace_mb<=0) ||
       !std::isfinite(_optics.temperature) || _optics.temperature<0 ||
       !std::isfinite(_optics.refractive_index) || _optics.refractive_index<=0)
     throw InitFailedException("Invalid KPM optics moments, probes, seed, grid, workspace, temperature or refractive index.");
@@ -463,7 +468,7 @@ void Kpm::solve_optics()
 {
   const auto& comm=_hamiltonian->get_communicator();
   const bool root=comm.rank()==0;
-  const auto& o=_optics;
+  auto& o=_optics;
   const int channels=o.isotropic?3:1;
   const bool fastcheb=o.method=="fastcheb";
   const bool need_net=_plot_optical_absorption || _plot_optical_gain;
@@ -477,6 +482,25 @@ void Kpm::solve_optics()
   };
   double volume=0;
   on_root([&]{
+    if(o.workspace_auto) {
+      // Photon records are small. Two-energy retains one working table and
+      // up to three accumulated weights; reserve these before choosing RAM.
+      const double reserved=fastcheb?8.0*(o.photon_points+1)*4:
+          8.0*o.moments*o.moments*4+8.0*o.initial_bins*o.final_bins*3;
+      o.workspace_mb=kpm::optical_workspace_mb(reserved);
+      if(_use_gpu) {
+        const double free_mb=kpm_optical_gpu_memory_mb();
+        if(!(free_mb>0))throw std::runtime_error("Cannot query free CUDA memory for automatic optical workspace.");
+        o.workspace_mb=std::min(o.workspace_mb,0.5*free_mb);
+      }
+      if(!(o.workspace_mb>0) || !std::isfinite(o.workspace_mb))
+        throw std::runtime_error("Insufficient memory headroom for optical output and recurrence storage.");
+    }
+    std::ostringstream plan;
+    plan<<"KPM optics workspace = "<<std::setprecision(6)<<o.workspace_mb<<" MiB ("
+        <<(o.workspace_auto?"automatic":"explicit")<<"); block size = "
+        <<(o.block_auto?"automatic":std::to_string(o.block_size))<<".";
+    Messages::info(plan.str());
     const auto* structure=_hamiltonian->get_atomistic_structure();
     const auto* sampling=kspace_structure();
     if(!structure || !sampling)throw std::runtime_error("KPM optics requires an Atomistic lattice.");
@@ -660,7 +684,14 @@ void Kpm::solve_optics()
         {
           config={system.value(),o.seed,0,0,fastcheb?o.photon_points+1:o.moments*o.moments,o.probes,_use_gpu?1:0,dimension};
           const double budget=o.workspace_mb*1024*1024/sizeof(Complex);
-          tile=std::min(o.block_size,o.moments);
+          tile=o.block_auto?std::min(o.moments,256):std::min(o.block_size,o.moments);
+          if(o.block_auto) {
+            const double per_column=sizeof(Complex)*double(dimension)*(_use_gpu?3:1);
+            // Amortize GEMM/launch overhead without making a recurrence tile
+            // consume more than one quarter of the selected workspace.
+            const int fit=int(std::min(double(o.moments),std::floor(o.workspace_mb*262144.0/per_column)));
+            tile=std::min(o.moments,std::max(1,std::min(_use_gpu?1024:256,fit)));
+          }
           const auto required=[&](int b){return (_use_gpu?(7.0+3.0*b):(6.0+b))*dimension;};
           while(tile>1 && required(tile)>budget)--tile;
           if(required(tile)>budget)throw std::runtime_error("optics workspace_mb cannot hold even one recurrence tile; increase it.");
@@ -674,7 +705,7 @@ void Kpm::solve_optics()
             history_budget=0.25*o.workspace_mb*1048576.0;
             if(16.0*dimension*8>history_budget)
               throw std::runtime_error("optics.workspace_mb cannot hold FastCheb recurrence vectors; increase it.");
-            if(dimension<=256)fast_batch=std::max(1,int(std::min(double(o.probes),
+            fast_batch=std::max(1,int(std::min(double(o.probes),
                 std::floor(history_budget/(16.0*dimension*(2.0*o.moments+8))))));
             if(fast_batch>std::numeric_limits<int>::max()/dimension)
               throw std::runtime_error("FastCheb probe batch dimension exceeds 32 bits.");

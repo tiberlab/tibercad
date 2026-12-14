@@ -763,7 +763,7 @@ namespace
       if (found != work.kernel_choices.end()) kernel = found->kernel;
       else
       {
-        kpm::PhaseTimer tuning(kpm::GpuTune);
+        kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
         // Trials read the same probes and overwrite first-step scratch only.
         // No RNG advance, moment accumulation or current-vector mutation.
         const std::array<int, 5> candidates{{0, matrix.block_size > 1 ? 1 : 2, 4, 5, 6}};
@@ -927,8 +927,8 @@ namespace
       double trace_weight, int color_period, const int* color, int block_size, bool reuse_operator, int probe_offset = 0, std::uint64_t epoch = 0,
       SharedBlocks* shared_blocks = nullptr)
   {
-    kpm::PhaseTimer whole(kpm::GpuWork);
-    kpm::PhaseTimer setup(kpm::GpuSetup);
+    kpm::PhaseTimer whole(kpm::GpuWork);(void)whole;
+    kpm::PhaseTimer setup(kpm::GpuSetup);(void)setup;
     auto& work = get_workspace();
     const auto queue = work.stream.get();
     const bool resident = reuse_operator && work.operator_ready && work.operator_epoch == epoch && work.operator_n == n &&
@@ -1100,7 +1100,7 @@ namespace
       const int lanes = fused ? probes : probe_lanes(probes);
       if (groups >= 0)
       {
-        kpm::PhaseTimer seed_time(kpm::GpuSeeds);
+        kpm::PhaseTimer seed_time(kpm::GpuSeeds);(void)seed_time;
         // Chunk starts follow CPU probe order, including colored-probe cycles.
         for (int lane = 0; lane < probes; ++lane)
         {
@@ -1281,7 +1281,7 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
     int groups, const int* group, const void* phase, int orbitals_per_atom, double trace_weight,
     int color_period, const int* color, int block_size, int reuse_operator, int device_count)
 {
-  kpm::PhaseTimer whole(kpm::GpuWall);
+  kpm::PhaseTimer whole(kpm::GpuWall);(void)whole;
   try
   {
     const auto epoch=operator_epoch;
@@ -1418,7 +1418,7 @@ extern "C" int kpm_cuda_lanczos_bounds(int n,int nnz,const int* rows,const int* 
     const void* initial,int steps,double* alpha,double* beta,int* used,char* error,int error_size) {
   *used=0;
   try {
-    kpm::PhaseTimer whole(kpm::GpuBounds);
+    kpm::PhaseTimer whole(kpm::GpuBounds);(void)whole;
     auto& w=get_workspace();const auto q=w.stream.get();
     w.operator_ready=false;w.operator_sorted=false;
     const auto mirrored=mr?static_cast<std::size_t>(nnz):0;

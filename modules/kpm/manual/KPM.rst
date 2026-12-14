@@ -710,11 +710,12 @@ Physical and output settings in ``optics``:
        FastCheb derives a common step as the smaller requested bin width;
        the wider window may therefore use more bins than requested.
 
-For an experimental photon-only FastCheb calculation, set
-``optics.Solver { method = fastcheb }``. The default ``method = two_energy``
-retains the general two-energy KPM and the benchmark implementation.
-FastCheb currently supports absorption, gain and spontaneous emission.
-The full ``optical_transitions`` map requires ``two_energy``.
+The default ``optics.Solver.method = auto`` selects FastCheb for photon
+spectra (absorption, gain and spontaneous emission), and ``two_energy``
+when the full ``optical_transitions`` map is requested. Explicit
+``method = two_energy`` retains the general two-energy benchmark;
+``method = fastcheb`` requests the photon-only path. The finite-frequency
+FastCheb extension still requires the convergence checks below.
 
 Numerical settings in ``optics.Solver``:
 
@@ -726,8 +727,8 @@ Numerical settings in ``optics.Solver``:
      - Default
      - Use
    * - ``method``
-     - ``two_energy``
-     - ``two_energy`` or experimental ``fastcheb``.
+     - ``auto``
+     - Select by requested outputs, or explicitly ``two_energy`` / ``fastcheb``.
    * - ``num_moments``
      - ``256``
      - Optical order, 2--46340; independent of scalar KPM order.
@@ -738,11 +739,11 @@ Numerical settings in ``optics.Solver``:
      - Scalar seed
      - Positive seed; inherits ``Solver.seed``.
    * - ``workspace_mb``
-     - ``512``
-     - Positive tile-workspace budget, excluding H, histories and output arrays.
+     - ``auto``
+     - Automatic RAM/VRAM budget, or a positive explicit budget in MiB.
    * - ``block_size``
-     - ``32``
-     - Positive maximum contraction tile for two_energy; reduced automatically to fit workspace.
+     - ``auto``
+     - Automatic recurrence/contraction tile, or a positive explicit maximum.
    * - ``fermi_num_random_vectors``
      - Optical probes
      - Auto-Fermi trace probes; small matrices can use the complete basis.
@@ -755,6 +756,19 @@ Numerical settings in ``optics.Solver``:
    * - ``fermi_density_tolerance``
      - ``1e-3``
      - Relative density convergence tolerance, strictly between 0 and 1.
+
+Ordinary inputs can omit ``workspace_mb`` and ``block_size``, or set both
+to ``auto``. Numeric values remain explicit overrides. Automatic workspace
+selection uses available host RAM and Linux job/container memory limits,
+reserves the unavoidable two-energy/output arrays, then takes a conservative
+fraction of the remaining headroom (up to 8 GiB). GPU runs also limit this
+budget to half the currently free VRAM. Unknown host limits use a 512 MiB
+fallback. Tile sizes are derived from the selected budget and vector size;
+there is no expensive run of both algorithms to select a tile.
+These are resource heuristics, not a guarantee of globally optimal timing.
+The budget excludes CSR operators, mapped histories and mandatory outputs;
+it is not a bound on total RSS. Explicit very small budgets can still
+require spill storage or fail if even the live vectors do not fit.
 
 With no occupation setting, VB is filled and CB empty: absorption needs
 no carrier prepass, emission is zero, and gain is minus absorption.
@@ -839,8 +853,10 @@ The final inverse correlation FFT and interval-overlap evaluation are on CPU.
 Timings report the combined FFT/correlation work, included in optical time
 and, for GPU runs, CUDA time; do not add these times together.
 
-This path is experimental until numerical and performance benchmarks are
-completed. A smaller output/cache does not imply a measured speedup.
+The finite-frequency extension requires independent numerical and
+performance validation for the intended system. A smaller output/cache
+does not by itself imply a measured speedup. Algorithm selection does not
+replace moment, bin, probe or k-grid convergence checks.
 For a first comparison use the same k-grid, moments, probes, seed, windows,
 occupations and polarization, with separate output directories and caches.
 Include CPU/GPU agreement, absorption with and without emission output,
@@ -928,9 +944,23 @@ Fused probe kernels perform many polynomial applications per launch. The
 scalar sparse-format counters do not include optics. For this reason zero
 scalar CSR counts do not imply that optical CSR kernels were unused.
 
+Weighted CUDA moments are normalized inside DGEMM and checked for finite
+values on device before download. The Fortran wrapper does not zero, divide
+or rescan the entire M-by-M host table after each CUDA record. This matters
+when many k/channel records would otherwise incur repeated host memory
+passes. Unweighted legacy moments retain their symmetrization convention.
+
 The automatic Fermi calculation also batches the band-projected Lanczos
-probes on device. On CPU, matrices of dimension at most 256 can process
-whole probe histories in parallel and combine them in one BLAS call.
+probes on device. On CPU, whole probe histories are processed in parallel
+in batches sized to fit memory, including a partial final probe batch.
+Exceeding the memory needed for all probes no longer forces a switch to
+per-order threaded filtering when a smaller whole-probe batch still fits.
+Clenshaw filters and whole-history Chebyshev recurrences reuse one OpenMP
+team over their polynomial orders; inner row teams are disabled inside a probe team. Normalization/validation
+and large moment accumulation use parallel passes without large temporary
+logical arrays. For a known single-thread OpenBLAS/MKL configuration,
+independent GEMM column tiles can use an outer OpenMP team; already threaded
+or unknown BLAS libraries retain their own thread policy.
 These CPU batches allocate their own storage and do not request an extra
 caller-owned history. Fixed-shape CUDA batch buffers are reused across k
 points and populations, then released when the timing run finishes. Compatible

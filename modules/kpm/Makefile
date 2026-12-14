@@ -57,16 +57,16 @@ $(cxx_header_stamp): $(cxx_headers) module.conf Makefile $(topdir)/Make.common $
 
 # KpmTiming.cpp is linked once into the numeric core.
 .$(ARCH)/KpmTiming$(obj-suffix): KpmTiming.cpp KpmTiming.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
-	$(CXX) $(CXXFLAGS) $(core_cppflags) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -fopenmp $(core_cppflags) -c $< -o $@
 
 .$(ARCH)/ChebyshevKpm$(obj-suffix): ChebyshevKpm.f90 KpmTiming.fh Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
-	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -c $< -o $@
+	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -fopenmp -c $< -o $@
 
 .$(ARCH)/OpticalKpm$(obj-suffix): OpticalKpm.f90 KpmTiming.fh Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
-	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -c $< -o $@
+	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -fopenmp -c $< -o $@
 
 $(core): $(core_objects)
-	$(FC) $(FCFLAGS) $(core_link_flags) -o $@ $^ $(core_libs)
+	$(FC) $(FCFLAGS) -fopenmp $(core_link_flags) -o $@ $^ $(core_libs)
 
 $(installed_core): $(core)
 	@mkdir -p $(dir $@)

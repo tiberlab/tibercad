@@ -35,6 +35,7 @@ class FastCheb {
     std::vector<Z> oscillatory,left,right,product,left_coeff,right_coeff;
     std::vector<double> initial_tail,final_tail;
     double corner=0;
+    bool invalid=false;
   };
   int orders_,threads_=1;
   bool gpu_=false;
@@ -192,7 +193,7 @@ public:
     for(auto& w:workers_) {
       std::fill(w.product.begin(),w.product.end(),Z{});
       std::fill(w.initial_tail.begin(),w.initial_tail.end(),0);
-      std::fill(w.final_tail.begin(),w.final_tail.end(),0);w.corner=0;
+      std::fill(w.final_tail.begin(),w.final_tail.end(),0);w.corner=0;w.invalid=false;
     }
   }
   void add(int rows,const Z* left,const Z* right) {
@@ -208,8 +209,11 @@ public:
       // Transpose eight neighboring rows together, so a mapped history is
       // read in useful cache lines rather than one strided scalar at a time.
       for(int m=0;m<orders_;++m)for(int r=0;r<count;++r) {
-        w.left_coeff[std::size_t(r)*orders_+m]=left[std::size_t(m)*rows+first+r];
-        w.right_coeff[std::size_t(r)*orders_+m]=right[std::size_t(m)*rows+first+r];
+        const Z a=left[std::size_t(m)*rows+first+r],b=right[std::size_t(m)*rows+first+r];
+        w.left_coeff[std::size_t(r)*orders_+m]=a;
+        w.right_coeff[std::size_t(r)*orders_+m]=b;
+        if(!std::isfinite(a.real()) || !std::isfinite(a.imag()) ||
+           !std::isfinite(b.real()) || !std::isfinite(b.imag()))w.invalid=true;
       }
       for(int r=0;r<count;++r) {
         bins(w.left_coeff.data()+std::size_t(r)*orders_,initial_,w,w.left);
@@ -230,6 +234,7 @@ public:
         for(std::size_t j=0;j<correlation_;++j)w.product[j]+=std::conj(w.left[j])*w.right[j];
       }
     }
+    for(const auto& w:workers_)if(w.invalid)throw std::runtime_error("Non-finite FastCheb recurrence history.");
   }
   std::vector<double> finish(double trace_mass,int probes) {
     std::fill(total_.begin(),total_.end(),Z{});

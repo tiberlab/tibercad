@@ -7,7 +7,7 @@
 namespace kpm {
 // Host-only descriptor passed opaquely through the Fortran C interface.
 // Nodes and Jackson factors are uploaded once per compatible CUDA plan.
-inline constexpr int fastcheb_stencil=24;
+constexpr int fastcheb_stencil=24;
 struct FastChebNode {
   double theta=0;
   std::size_t first=0;
