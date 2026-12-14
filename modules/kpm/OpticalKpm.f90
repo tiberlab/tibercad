@@ -1,6 +1,9 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
 ! Short CSR rows fit in cache. Give each thread entire probe recurrences,
 ! avoiding an OpenMP team launch for every term of a long carrier filter.
+! Keep native complex CSR accumulation in probe-private kernels. Forcing
+! SIMD reductions over indirect columns can cost more on short sparse rows.
+! The block kernel below vectorizes contiguous probe lanes instead.
 recursive subroutine kpm_local_filter(n,hr,hc,hv,count,coeff,x,y)
   use, intrinsic :: iso_c_binding
 #ifdef _OPENMP
@@ -14,8 +17,7 @@ recursive subroutine kpm_local_filter(n,hr,hc,hv,count,coeff,x,y)
   complex(c_double_complex), allocatable :: b(:,:)
   complex(c_double_complex) :: s
   integer :: a,d,t,temp,i,j,k
-  real(c_double) :: factor,sr,si,vr,vi,xr,xi
-  integer :: col
+  real(c_double) :: factor
   logical :: parallel_rows
   parallel_rows=.false.
 #ifdef _OPENMP
@@ -37,16 +39,10 @@ recursive subroutine kpm_local_filter(n,hr,hc,hv,count,coeff,x,y)
     do j=count-1,1,-1
       factor=merge(1.0_c_double,2.0_c_double,j==1)
       do i=1,n
-        sr=0;si=0
-!$omp simd private(col,vr,vi,xr,xi) reduction(+:sr,si)
+        s=0
         do k=hr(i),hr(i+1)-1
-          col=hc(k)
-          vr=real(hv(k),c_double);vi=aimag(hv(k))
-          xr=real(b(col,a),c_double);xi=aimag(b(col,a))
-          sr=sr+(vr*xr-vi*xi)
-          si=si+(vr*xi+vi*xr)
+          s=s+hv(k)*b(hc(k),a)
         end do
-        s=cmplx(sr,si,kind=c_double_complex)
         b(i,t)=factor*s-b(i,d)+coeff(j)*x(i)
       end do
       temp=d;d=a;a=t;t=temp
@@ -54,21 +50,15 @@ recursive subroutine kpm_local_filter(n,hr,hc,hv,count,coeff,x,y)
     y=b(:,a)
     return
   end if
-!$omp parallel private(j,factor,s,k,temp,sr,si,vr,vi,xr,xi,col)
+!$omp parallel private(j,factor,s,k,temp)
   do j=count-1,1,-1
     factor=merge(1.0_c_double,2.0_c_double,j==1)
 !$omp do schedule(static)
     do i=1,n
-      sr=0;si=0
-!$omp simd private(col,vr,vi,xr,xi) reduction(+:sr,si)
+      s=0
       do k=hr(i),hr(i+1)-1
-        col=hc(k)
-        vr=real(hv(k),c_double);vi=aimag(hv(k))
-        xr=real(b(col,a),c_double);xi=aimag(b(col,a))
-        sr=sr+(vr*xr-vi*xi)
-        si=si+(vr*xi+vi*xr)
+        s=s+hv(k)*b(hc(k),a)
       end do
-      s=cmplx(sr,si,kind=c_double_complex)
       b(i,t)=factor*s-b(i,d)+coeff(j)*x(i)
     end do
 !$omp end do
@@ -102,8 +92,7 @@ recursive subroutine kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
   complex(c_double_complex), pointer :: current(:),previous(:),next_value(:),temp(:)
   complex(c_double_complex) :: s
   integer :: i,j,k,leg
-  real(c_double) :: alpha,sr,si,vr,vi,xr,xi
-  integer :: col
+  real(c_double) :: alpha
   logical :: parallel_rows
   parallel_rows=.false.
 #ifdef _OPENMP
@@ -126,16 +115,10 @@ recursive subroutine kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
       do j=1,orders
         if(leg==1)then
           do i=1,n
-            sr=0;si=0
-!$omp simd private(col,vr,vi,xr,xi) reduction(+:sr,si)
+            s=0
             do k=pr(i),pr(i+1)-1
-              col=pc(k)
-              vr=real(pv(k),c_double);vi=aimag(pv(k))
-              xr=real(current(col),c_double);xi=aimag(current(col))
-              sr=sr+(vr*xr-vi*xi)
-              si=si+(vr*xi+vi*xr)
+              s=s+pv(k)*current(pc(k))
             end do
-            s=cmplx(sr,si,kind=c_double_complex)
             left(i,r,j)=s
           end do
         else
@@ -144,37 +127,25 @@ recursive subroutine kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
         if(j==orders)exit
         alpha=merge(1.0_c_double,2.0_c_double,j==1)
         do i=1,n
-          sr=0;si=0
-!$omp simd private(col,vr,vi,xr,xi) reduction(+:sr,si)
+          s=0
           do k=hr(i),hr(i+1)-1
-            col=hc(k)
-            vr=real(hv(k),c_double);vi=aimag(hv(k))
-            xr=real(current(col),c_double);xi=aimag(current(col))
-            sr=sr+(vr*xr-vi*xi)
-            si=si+(vr*xi+vi*xr)
+            s=s+hv(k)*current(hc(k))
           end do
-          s=cmplx(sr,si,kind=c_double_complex)
           next_value(i)=alpha*s-previous(i)
         end do
         temp=>previous;previous=>current;current=>next_value;next_value=>temp
       end do
       cycle
     end if
-!$omp parallel private(j,alpha,s,k,temp,sr,si,vr,vi,xr,xi,col)
+!$omp parallel private(j,alpha,s,k,temp)
     do j=1,orders
       if(leg==1)then
 !$omp do schedule(static)
         do i=1,n
-          sr=0;si=0
-!$omp simd private(col,vr,vi,xr,xi) reduction(+:sr,si)
+          s=0
           do k=pr(i),pr(i+1)-1
-            col=pc(k)
-            vr=real(pv(k),c_double);vi=aimag(pv(k))
-            xr=real(current(col),c_double);xi=aimag(current(col))
-            sr=sr+(vr*xr-vi*xi)
-            si=si+(vr*xi+vi*xr)
+            s=s+pv(k)*current(pc(k))
           end do
-          s=cmplx(sr,si,kind=c_double_complex)
           left(i,r,j)=s
         end do
 !$omp end do
@@ -189,16 +160,10 @@ recursive subroutine kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
         alpha=merge(1.0_c_double,2.0_c_double,j==1)
 !$omp do schedule(static)
         do i=1,n
-          sr=0;si=0
-!$omp simd private(col,vr,vi,xr,xi) reduction(+:sr,si)
+          s=0
           do k=hr(i),hr(i+1)-1
-            col=hc(k)
-            vr=real(hv(k),c_double);vi=aimag(hv(k))
-            xr=real(current(col),c_double);xi=aimag(current(col))
-            sr=sr+(vr*xr-vi*xi)
-            si=si+(vr*xi+vi*xr)
+            s=s+hv(k)*current(hc(k))
           end do
-          s=cmplx(sr,si,kind=c_double_complex)
           next_value(i)=alpha*s-previous(i)
         end do
 !$omp end do
@@ -242,10 +207,10 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
   use, intrinsic :: iso_c_binding
   implicit none
   integer(c_int), intent(in) :: n,hr(*),hc(*),pr(*),pc(*),orders,batch,width,ni,nf
-  complex(c_double_complex), intent(in) :: hv(*),pv(*),starts(n,batch)
+  complex(c_double_complex), intent(in) :: hv(*),pv(*),starts(n,width)
   real(c_double), intent(in) :: initial(*),final(*)
   complex(c_double_complex), intent(inout) :: left(n,batch,orders),right(n,batch,orders)
-  real(c_double), intent(out) :: masses(batch)
+  real(c_double), intent(out) :: masses(width)
   integer, intent(out) :: status
   complex(c_double_complex), allocatable :: work(:,:,:)
   complex(c_double_complex) :: v
@@ -1059,4 +1024,73 @@ function kpm_carrier_quadrature(n, diagonal, off_diagonal, nodes, weights) resul
     weights(i)=vectors(1,i)**2
   end do
   status=0
+end function
+! Single-probe entry for the compute-only, cross-record OpenMP team.
+recursive function kpm_optical_cpu_probe(n,hr,hc,hv,pr,pc,pv,orders,batch,r,ni,initial,nf,final, &
+    start,left,right,mass) result(status) bind(C)
+  use, intrinsic :: iso_c_binding
+  implicit none
+  integer(c_int) :: status
+  integer(c_int),value :: n,orders,batch,r,ni,nf
+  integer(c_int),intent(in) :: hr(*),hc(*),pr(*),pc(*)
+  complex(c_double_complex),intent(in) :: hv(*),pv(*),start(n)
+  real(c_double),intent(in) :: initial(*),final(*)
+  complex(c_double_complex),intent(inout) :: left(n,batch,orders),right(n,batch,orders)
+  real(c_double),intent(out) :: mass
+  call kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r,ni,initial,nf,final, &
+      start,left,right,mass,status)
+end function
+
+! Row-parallel probe-block entry for larger matrices, with a record offset
+! into a shared history whose leading probe count can exceed this record's R.
+recursive function kpm_optical_cpu_block(n,hr,hc,hv,pr,pc,pv,orders,batch,probes,ni,initial,nf,final, &
+    starts,left,right,masses) result(status) bind(C)
+  use, intrinsic :: iso_c_binding
+  implicit none
+  integer(c_int) :: status
+  integer(c_int),value :: n,orders,batch,probes,ni,nf
+  integer(c_int),intent(in) :: hr(*),hc(*),pr(*),pc(*)
+  complex(c_double_complex),intent(in) :: hv(*),pv(*),starts(n,probes)
+  real(c_double),intent(in) :: initial(*),final(*)
+  complex(c_double_complex),intent(inout) :: left(n,batch,orders),right(n,batch,orders)
+  real(c_double),intent(out) :: masses(probes)
+  call kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,probes,ni,initial,nf,final, &
+      starts,left,right,masses,status)
+end function
+
+! Groups occupy contiguous rows within each shared order column.
+function kpm_optical_cpu_contract(rows,leading,orders,alpha,left,right,total) result(status) bind(C)
+  use, intrinsic :: iso_c_binding
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+  integer(c_int) :: status
+  integer(c_int),value :: rows,leading,orders
+  real(c_double),value :: alpha
+  real(c_double),intent(in) :: left(leading,*),right(leading,*)
+  real(c_double),intent(inout) :: total(orders,orders)
+  integer :: workers,tile,first,count,i,j
+  interface
+    function kpm_blas_outer_threads() result(threads) bind(C)
+      import c_int
+      integer(c_int) :: threads
+    end function
+  end interface
+  workers=min(kpm_blas_outer_threads(),max(1,(orders+63)/64))
+  tile=orders
+  if(workers>1)tile=64*((1+(orders-1)/workers+63)/64)
+!$omp parallel do schedule(static) private(count) num_threads(workers) if(workers>1)
+  do first=1,orders,tile
+    count=min(tile,orders-first+1)
+    call dgemm('T','N',orders,count,rows,alpha,left,leading,right(1,first),leading, &
+        1.0_c_double,total(1,first),orders)
+  end do
+!$omp end parallel do
+  status=0
+!$omp parallel do collapse(2) schedule(static) reduction(max:status)
+  do j=1,orders
+    do i=1,orders
+      if(.not.ieee_is_finite(total(i,j)))status=3
+    end do
+  end do
+!$omp end parallel do
 end function

@@ -253,7 +253,7 @@ std::vector<std::string> kpm::timing_report() {
         {"carrier Lanczos",times[CarrierWall]},{"carrier CPU",times[CarrierCpu]},
         {"reconstruction",times[Reconstruction]}});
   if(times[OpticalCpuVectors] || times[OpticalCpuContract]) {
-    line("KPM two-energy CPU work (s, included in optical CPU): ",
+    line("KPM optical CPU work (s, included in optical CPU): ",
         {{"probe vectors",times[OpticalCpuVectors]},{"GEMM/validation",times[OpticalCpuContract]}});
   }
   if(times[OpticalCpu] || times[OpticalCpuContract]) {
@@ -266,10 +266,17 @@ std::vector<std::string> kpm::timing_report() {
     std::ostringstream s;s<<"KPM CPU CSR block recurrence: calls="<<counts[OpticalCpuBlockCalls]
         <<", max probes/block="<<counts[OpticalCpuMaxProbeBlock];result.push_back(s.str());
   }
+  if(counts[OpticalCpuRecordBatches]) {
+    std::ostringstream s;s<<"KPM CPU optical record batches: batches="<<counts[OpticalCpuRecordBatches]
+        <<", records="<<counts[OpticalCpuBatchedRecords]<<", max requested recurrence team="<<counts[OpticalCpuProbeWorkers]
+        <<", contraction groups="<<counts[OpticalCpuContractionGroups];result.push_back(s.str());
+  }
   if(counts[OpticalRecordBatches]) {
     std::ostringstream s;s<<"KPM CUDA optical record batches: batches="<<counts[OpticalRecordBatches]
         <<", records="<<counts[OpticalBatchedRecords]<<", max records/batch="<<counts[OpticalMaxBatchRecords]
-        <<", max probe CTAs/launch="<<counts[OpticalMaxBatchBlocks];result.push_back(s.str());
+        <<", max probe CTAs/launch="<<counts[OpticalMaxBatchBlocks]
+        <<", resident CTAs/SM="<<counts[OpticalGpuBatchResidentBlocks]
+        <<", grouped GEMMs="<<counts[OpticalGpuGroupedGemms];result.push_back(s.str());
   }
   if(counts[OpticalBlockRecords] || counts[OpticalStreamRecords]) {
     std::ostringstream s;s<<"KPM CUDA CSR block recurrence: records="<<counts[OpticalBlockRecords]

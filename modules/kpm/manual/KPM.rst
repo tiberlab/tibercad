@@ -986,13 +986,23 @@ tables. Saving/loading cache records retains the ordinary per-record path.
 
 Small-H optical runs without per-record cache reading/writing can batch
 independent k/polarization/population records in one CUDA recurrence launch.
-The planner targets two probe CTAs per SM, bounded by 64 records, the
-requested record count, free VRAM and workspace. Histories and flattened CSR slots are reused; two-energy
+The planner queries the recurrence kernel's resident CTAs per SM for the
+actual thread-block size, then bounds the batch by that occupancy, 64 records,
+the requested record count, BLAS index limits, free VRAM and workspace.
+This occupancy estimate is not a measured utilization or speed guarantee.
+Histories and flattened CSR slots are reused; two-energy
 uses this path only when device totals are active. FastCheb keeps its
 projection/correlation plan inside the workspace remaining after histories.
-Each record keeps its original random seed and filter, with contraction
-and accumulation performed in input order. Trace-mass diagnostics use the
-same positive per-record mass as the serial path.
+Each record keeps its original random seed and filter. FastCheb contraction
+and callbacks remain in input order. Two-energy batches stably group records
+by physical weight and store their histories as contiguous rows within each
+order column. A larger GEMM contracts all rows of one group: this is the sum
+of each record's contraction, without cross-record products. Its weighted
+positive trace mass replaces mu_00. Weight factors are applied exactly once;
+unequal weights are folded into one history leg relative to the largest
+batch weight. Equal weights require no history scaling pass. Grouping changes
+FP64 reduction order, so compare with a numerical tolerance rather than
+bitwise equality. Trace-mass diagnostics retain unweighted per-record norms.
 
 Assembly and all MPI calls stay on the provider/root thread. The queue owns
 copies of H/P until its synchronous flush completes; GPU callbacks contain
@@ -1029,6 +1039,28 @@ setup may fall back before recurrence starts; post-launch errors are fatal.
 Logs report general CSR block records, cooperative launches and streaming
 records separately.
 
+Without per-record cache reading/writing, CPU runs can also queue independent
+k/polarization/population records. The record/probe tasks share one OpenMP team,
+bounded by allocated runtime threads and available tasks. Each record retains
+its own random stream. Worker threads access copied CSR descriptors only;
+provider/MPI work and result callbacks stay on the root thread. FFT and BLAS
+run after the recurrence team has joined, avoiding nested numerical teams.
+
+The CPU batch size follows the thread/probe ratio, workspace and BLAS index
+limits. It is not restricted to small Hamiltonian dimensions. Large row work
+retains a full row-parallel CSR probe-block team for each staged record;
+smaller rows use the cross-record probe team. History pages are initialized
+by the CPU team and reused across batches. Two-energy groups records by weight and
+contracts directly into host totals; FastCheb keeps per-record projection and
+correlation. A partial batch uses its actual record count and leading dimension.
+
+Queued CSR copies are bounded separately within a fraction of workspace.
+CPU FastCheb history storage leaves room for its existing FFT/projection plan.
+Setup failures fall back before any aggregate is changed; recurrence,
+contraction or callback failures abort instead of replaying partial work.
+Logs report CPU batches, records, requested recurrence team and contraction
+groups, and CUDA occupancy estimates and grouped GEMM calls.
+
 On CPU, sufficiently large row work uses a persistent row-parallel OpenMP
 team with SIMD across probe-contiguous work vectors. This reuses each CSR
 entry across the probe block and exposes row parallelism when there are fewer
@@ -1045,9 +1077,11 @@ Clenshaw filters and whole-history Chebyshev recurrences reuse one OpenMP
 team over their polynomial orders; inner row teams are disabled inside a
 probe team. Small/serial probe recurrences bypass OpenMP regions and
 work-sharing directives entirely, avoiding runtime barriers at each order.
-CSR products in the shared CPU filter/vector routine use SIMD real/imaginary
-FP64 reductions. This changes summation order, not polynomial/filter degree
-or the estimator; compare spectra with a numerical tolerance.
+Probe-private CSR filters and recurrences retain native complex FP64
+accumulation rather than forcing SIMD reductions over indirect sparse
+columns. The row-parallel block path instead vectorizes contiguous probe
+lanes. Neither path changes polynomial/filter degrees or the estimator;
+compare spectra with a numerical tolerance.
 Normalization/validation and large moment accumulation use parallel passes without large temporary
 logical arrays. For a known single-thread OpenBLAS/MKL configuration,
 independent GEMM column tiles can use an outer OpenMP team; already threaded
