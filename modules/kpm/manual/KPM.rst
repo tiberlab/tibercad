@@ -1140,6 +1140,20 @@ therefore be compared directly to the reference without removing two-energy
 features. This source comparison is not a claim of identical generated machine
 code or a measured performance result.
 
+CPU FastCheb additionally dispatches to KpmFastChebCpu.cpp, a frozen copy of
+the complete optical driver and its anonymous-namespace helpers from the same
+reference commit. Only the member entry-point name differs. Initialization
+and automatic-Fermi routines are shared because their source is identical to
+the reference. This includes the original provider/queue work, matrix and
+history allocation, callbacks, batch preparation, fallback, reconstruction
+and output. The log announces ``complete 14ab2172 reference path``.
+Two-energy CPU and all GPU optics continue through KpmOptics.cpp, retaining
+their current optimizations. This dispatch introduces no input keyword.
+
+For oneMKL diagnostics, enable MKL_VERBOSE=1 for a diagnostic run to inspect
+the library version, DGEMM parameters and per-call reports. Disable verbose
+mode for timing comparisons: printing each BLAS call can change runtime.
+
 The two-energy CPU paths retain a separate contiguous OpenMP SIMD scan before
 projection or contraction. On IEEE binary64 it classifies exponent bits through
 alias-safe byte copies, without floating-point arithmetic, changes to values,

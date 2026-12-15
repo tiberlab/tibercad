@@ -138,6 +138,8 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     std::size_t compiled_object_size() const;
     void init_optics();
     void solve_optics();
+    // Complete CPU FastCheb reference driver from 14ab2172.
+    void solve_fastcheb_cpu_reference();
     void solve_equilibrium_fermi(const std::vector<KPoint>& points,double volume,double weight_sum,
         double center,double half);
     bool _plot_optical_transitions=false, _plot_optical_absorption=false;

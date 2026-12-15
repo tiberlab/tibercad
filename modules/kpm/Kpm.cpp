@@ -2543,7 +2543,15 @@ Kpm::do_solve()
         " worker rank(s), reference-k projectors and independent probe cycles; one replicated H per worker. "
         "LDOS/optical moments remain on provider rank 0; timing details describe rank 0.");
   if (optical_stage)
-    solve_optics();
+  {
+    if (!_use_gpu && _optics.method=="fastcheb")
+    {
+      if(root)Messages::info("KPM FastCheb CPU driver: complete 14ab2172 reference path.");
+      solve_fastcheb_cpu_reference();
+    }
+    else
+      solve_optics();
+  }
 
   if (_compute_ldos)
     select_ldos_atoms();
