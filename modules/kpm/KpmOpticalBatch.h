@@ -2,6 +2,7 @@
 #ifndef TC_KPM_OPTICAL_BATCH_H
 #define TC_KPM_OPTICAL_BATCH_H
 #include "KpmFastChebData.h"
+#include <cstddef>
 #include <cstdint>
 namespace kpm {
 // Host-only descriptors. Matrices, filters and callback state remain owned by
@@ -20,6 +21,8 @@ using OpticalCpuPrepare=void(*)(int,int,const void*,const void*,void*);
 using OpticalCpuConsumer=void(*)(int,double,const void*,const void*,void*);
 }
 extern "C" {
+// Check both complex histories without modifying values; profile validation separately.
+int kpm_optical_cpu_validate_history(std::size_t count,const void* left,const void* right);
 // Status 6 requests the history-backed path before any record is accumulated.
 // Capacity modes: 0 moment tables, 1 angular projection, 2 analytic bin projection.
 int kpm_optical_cpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int weights);

@@ -256,9 +256,10 @@ int fast_photon_record(kpm::FastCheb& transform,OpticalHistory& history,const st
           starts.data(),left,right,masses.data(),error.data(),int(error.size()),o.workspace_mb,operator_tag,
           transform.gpu_data(first==0,first+batch==o.probes));
       if(!code && !gpu) {
+        if(kpm_optical_cpu_validate_history(std::size_t(rows)*o.moments,left,right))
+          throw std::runtime_error("Non-finite optical CPU recurrence history.");
         kpm::PhaseTimer fft(kpm::FastChebTransform);
         transform.add(rows,left,right,0,0,0,true);
-        kpm_profile_count(kpm::OpticalCpuFusedHistoryValues,2LL*rows*o.moments);
         kpm_profile_count(kpm::FastChebRows,rows);
       }
       return code;

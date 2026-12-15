@@ -6,21 +6,74 @@
 ! The block kernel below vectorizes contiguous probe lanes instead.
 recursive subroutine kpm_local_filter(n,hr,hc,hv,count,coeff,x,y)
   use, intrinsic :: iso_c_binding
+#ifdef _OPENMP
+  use omp_lib, only: omp_in_parallel
+#endif
   implicit none
   integer(c_int), intent(in) :: n,hr(*),hc(*),count
   complex(c_double_complex), intent(in) :: hv(*),x(n)
   real(c_double), intent(in) :: coeff(*)
   complex(c_double_complex), intent(out) :: y(n)
   complex(c_double_complex), allocatable :: b(:,:)
+  complex(c_double_complex) :: s
+  integer :: a,d,t,temp,i,j,k
+  real(c_double) :: factor
+  logical :: parallel_rows
+  parallel_rows=.false.
+#ifdef _OPENMP
+  parallel_rows=n>=1024 .and. .not.omp_in_parallel()
+#endif
   if(count==1)then
     y=coeff(1)*x
     return
   end if
   allocate(b(n,3))
-  call kpm_local_filter_work(n,hr,hc,hv,count,coeff,x,y,b)
+  a=1
+  d=2
+  t=3
+  b(:,a)=coeff(count)*x
+  b(:,d)=0
+  if(.not.parallel_rows)then
+    ! A serialized OpenMP region still executes work-sharing/barrier calls
+    ! at every polynomial order. Probe workers need plain serial loops.
+    do j=count-1,1,-1
+      factor=merge(1.0_c_double,2.0_c_double,j==1)
+      do i=1,n
+        s=0
+        do k=hr(i),hr(i+1)-1
+          s=s+hv(k)*b(hc(k),a)
+        end do
+        b(i,t)=factor*s-b(i,d)+coeff(j)*x(i)
+      end do
+      temp=d;d=a;a=t;t=temp
+    end do
+    y=b(:,a)
+    return
+  end if
+!$omp parallel private(j,factor,s,k,temp)
+  do j=count-1,1,-1
+    factor=merge(1.0_c_double,2.0_c_double,j==1)
+!$omp do schedule(static)
+    do i=1,n
+      s=0
+      do k=hr(i),hr(i+1)-1
+        s=s+hv(k)*b(hc(k),a)
+      end do
+      b(i,t)=factor*s-b(i,d)+coeff(j)*x(i)
+    end do
+!$omp end do
+!$omp single
+    temp=d
+    d=a
+    a=t
+    t=temp
+!$omp end single
+  end do
+!$omp end parallel
+  y=b(:,a)
 end subroutine
 
-! Caller-owned Clenshaw states let probe workers reuse their allocations.
+! Caller-owned variant for the bounded-memory streaming path only.
 recursive subroutine kpm_local_filter_work(n,hr,hc,hv,count,coeff,x,y,b)
   use, intrinsic :: iso_c_binding
 #ifdef _OPENMP
@@ -89,45 +142,11 @@ recursive subroutine kpm_local_filter_work(n,hr,hc,hv,count,coeff,x,y,b)
   y=b(:,a)
 end subroutine
 
-! Shared recurrence for two_energy CPU probe batches and FastCheb.
-! The history layout is (orbital, probe, order) on CPU and CUDA.
+! Shared recurrence, restored from the benchmarked 14ab2172 implementation.
+! Keep validation outside these compute loops and the record/probe team.
 recursive subroutine kpm_probe_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
     ni,initial,nf,final,start,left,right,mass,status)
   use, intrinsic :: iso_c_binding
-  implicit none
-  integer(c_int), intent(in) :: n,hr(*),hc(*),pr(*),pc(*),orders,batch,r,ni,nf
-  complex(c_double_complex), intent(in) :: hv(*),pv(*),start(n)
-  real(c_double), intent(in) :: initial(*),final(*)
-  complex(c_double_complex), intent(inout) :: left(n,batch,orders),right(n,batch,orders)
-  real(c_double), intent(out) :: mass
-  integer, intent(out) :: status
-  complex(c_double_complex), allocatable :: work(:,:)
-  interface
-    recursive subroutine kpm_probe_vectors_work(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
-        ni,initial,nf,final,start,left,right,mass,status,work)
-      import c_int,c_double,c_double_complex
-      integer(c_int),intent(in) :: n,hr(*),hc(*),pr(*),pc(*),orders,batch,r,ni,nf
-      complex(c_double_complex),intent(in) :: hv(*),pv(*),start(n)
-      real(c_double),intent(in) :: initial(*),final(*)
-      complex(c_double_complex),intent(inout) :: left(n,batch,orders),right(n,batch,orders)
-      real(c_double),intent(out) :: mass
-      integer,intent(out) :: status
-      complex(c_double_complex),intent(inout) :: work(n,6)
-    end subroutine
-  end interface
-  allocate(work(n,6),stat=status)
-  if(status/=0)then
-    status=2
-    return
-  end if
-  call kpm_probe_vectors_work(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
-      ni,initial,nf,final,start,left,right,mass,status,work)
-end subroutine
-
-recursive subroutine kpm_probe_vectors_work(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
-    ni,initial,nf,final,start,left,right,mass,status,work)
-  use, intrinsic :: iso_c_binding
-  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 #ifdef _OPENMP
   use omp_lib, only: omp_in_parallel
 #endif
@@ -138,78 +157,71 @@ recursive subroutine kpm_probe_vectors_work(n,hr,hc,hv,pr,pc,pv,orders,batch,r, 
   complex(c_double_complex), intent(inout) :: left(n,batch,orders),right(n,batch,orders)
   real(c_double), intent(out) :: mass
   integer, intent(out) :: status
-  ! Explicit state columns avoid TARGET/pointer aliases between recurrence,
-  ! filter scratch and history outputs. The caller still reuses this storage.
-  complex(c_double_complex), intent(inout) :: work(n,6)
+  complex(c_double_complex), allocatable, target :: work(:,:)
+  complex(c_double_complex), pointer :: current(:),previous(:),next_value(:),temp(:)
   complex(c_double_complex) :: s
-  integer :: i,j,k,leg,a,d,t,spare
+  integer :: i,j,k,leg
   real(c_double) :: alpha
   logical :: parallel_rows
   parallel_rows=.false.
 #ifdef _OPENMP
   parallel_rows=n>=1024 .and. .not.omp_in_parallel()
 #endif
-  status=0
-  a=1;d=2;t=3
-  call kpm_local_filter_work(n,hr,hc,hv,ni,initial,start,work(:,a),work(:,4:6))
+  allocate(work(n,3),stat=status)
+  if(status/=0)return
+  current=>work(:,1)
+  previous=>work(:,2)
+  next_value=>work(:,3)
+  call kpm_local_filter(n,hr,hc,hv,ni,initial,start,current)
   do leg=1,2
     if(leg==2)then
-      call kpm_local_filter_work(n,hr,hc,hv,nf,final,left(:,r,1),work(:,d),work(:,4:6))
-      mass=sum(real(work(:,d),c_double)**2+aimag(work(:,d))**2)
-      call kpm_local_filter_work(n,hr,hc,hv,nf,final,work(:,d),work(:,a),work(:,4:6))
+      call kpm_local_filter(n,hr,hc,hv,nf,final,left(:,r,1),previous)
+      mass=sum(real(previous,c_double)**2+aimag(previous)**2)
+      call kpm_local_filter(n,hr,hc,hv,nf,final,previous,current)
     end if
-    work(:,d)=0
+    previous=0
     if(.not.parallel_rows)then
       do j=1,orders
         if(leg==1)then
           do i=1,n
             s=0
             do k=pr(i),pr(i+1)-1
-              s=s+pv(k)*work(pc(k),a)
+              s=s+pv(k)*current(pc(k))
             end do
             left(i,r,j)=s
-            if(.not.ieee_is_finite(real(s,c_double)) .or. .not.ieee_is_finite(aimag(s)))status=3
           end do
         else
-          do i=1,n
-            s=work(i,a)
-            right(i,r,j)=s
-            if(.not.ieee_is_finite(real(s,c_double)) .or. .not.ieee_is_finite(aimag(s)))status=3
-          end do
+          right(:,r,j)=current
         end if
         if(j==orders)exit
         alpha=merge(1.0_c_double,2.0_c_double,j==1)
         do i=1,n
           s=0
           do k=hr(i),hr(i+1)-1
-            s=s+hv(k)*work(hc(k),a)
+            s=s+hv(k)*current(hc(k))
           end do
-          work(i,t)=alpha*s-work(i,d)
+          next_value(i)=alpha*s-previous(i)
         end do
-        spare=d;d=a;a=t;t=spare
+        temp=>previous;previous=>current;current=>next_value;next_value=>temp
       end do
-      if(status/=0)return
       cycle
     end if
-!$omp parallel private(j,alpha,s,k,spare) reduction(max:status)
+!$omp parallel private(j,alpha,s,k,temp)
     do j=1,orders
       if(leg==1)then
 !$omp do schedule(static)
         do i=1,n
           s=0
           do k=pr(i),pr(i+1)-1
-            s=s+pv(k)*work(pc(k),a)
+            s=s+pv(k)*current(pc(k))
           end do
           left(i,r,j)=s
-          if(.not.ieee_is_finite(real(s,c_double)) .or. .not.ieee_is_finite(aimag(s)))status=3
         end do
 !$omp end do
       else
 !$omp do schedule(static)
         do i=1,n
-          s=work(i,a)
-          right(i,r,j)=s
-          if(.not.ieee_is_finite(real(s,c_double)) .or. .not.ieee_is_finite(aimag(s)))status=3
+          right(i,r,j)=current(i)
         end do
 !$omp end do
       end if
@@ -219,18 +231,20 @@ recursive subroutine kpm_probe_vectors_work(n,hr,hc,hv,pr,pc,pv,orders,batch,r, 
         do i=1,n
           s=0
           do k=hr(i),hr(i+1)-1
-            s=s+hv(k)*work(hc(k),a)
+            s=s+hv(k)*current(hc(k))
           end do
-          work(i,t)=alpha*s-work(i,d)
+          next_value(i)=alpha*s-previous(i)
         end do
 !$omp end do
 !$omp single
-        spare=d;d=a;a=t;t=spare
+        temp=>previous
+        previous=>current
+        current=>next_value
+        next_value=>temp
 !$omp end single
       end if
     end do
 !$omp end parallel
-    if(status/=0)return
   end do
 end subroutine
 
@@ -260,7 +274,6 @@ end function
 recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
     ni,initial,nf,final,starts,left,right,masses,status)
   use, intrinsic :: iso_c_binding
-  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
   integer(c_int), intent(in) :: n,hr(*),hc(*),pr(*),pc(*),orders,batch,width,ni,nf
   complex(c_double_complex), intent(in) :: hv(*),pv(*),starts(n,width)
@@ -280,10 +293,7 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
   end interface
   ! Slot 1 is the immutable filter source; slots 2..4 are Clenshaw states.
   allocate(work(width,n,4),stat=status)
-  if(status/=0)then
-    status=2
-    return
-  end if
+  if(status/=0)return
   call kpm_profile_optical_cpu_block(width)
 !$omp parallel do schedule(static) private(r)
   do i=1,n
@@ -314,7 +324,7 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
 !$omp end parallel do
       call polynomial(nf,final)
     end if
-!$omp parallel private(a,d,t,spare,j,i,k,r,v,col,alpha) reduction(max:status)
+!$omp parallel private(a,d,t,spare,j,i,k,r,v,col,alpha)
     a=2;d=3;t=4
 !$omp do schedule(static)
     do i=1,n
@@ -334,19 +344,9 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
               left(i,r,j)=left(i,r,j)+v*work(r,col,a)
             end do
           end do
-!$omp simd reduction(max:status)
-          do r=1,width
-            if(.not.ieee_is_finite(real(left(i,r,j),c_double)) .or. &
-                .not.ieee_is_finite(aimag(left(i,r,j))))status=3
-            if(j==1)work(r,i,1)=left(i,r,j)
-          end do
+          if(j==1)work(:,i,1)=left(i,1:width,j)
         else
-!$omp simd private(v) reduction(max:status)
-          do r=1,width
-            v=work(r,i,a)
-            right(i,r,j)=v
-            if(.not.ieee_is_finite(real(v,c_double)) .or. .not.ieee_is_finite(aimag(v)))status=3
-          end do
+          right(i,1:width,j)=work(:,i,a)
         end if
         if(j==orders)cycle
         work(:,i,t)=-work(:,i,d)
@@ -362,8 +362,8 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
       spare=d;d=a;a=t;t=spare
     end do
 !$omp end parallel
-    if(status/=0)return
   end do
+  status=0
 contains
   subroutine polynomial(count,coeff)
     integer, intent(in) :: count
@@ -467,11 +467,7 @@ function kpm_optical_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,gpu,ni,initial,nf,
   if(kpm_use_block_vectors(n,hr(n+1)-1,batch)) &
       call kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,batch,ni,initial,nf,final, &
           starts,left,right,masses,block_status)
-  if(block_status==3)then
-    status=3
-    call kpm_profile_add(kpm_t_opticalcpu,kpm_wall_seconds()-kpm_mark)
-    return
-  else if(block_status==0)then
+  if(block_status==0)then
     statuses=0
   else
 !$omp parallel do schedule(static) if(batch>1)
@@ -482,11 +478,9 @@ function kpm_optical_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,gpu,ni,initial,nf,
 !$omp end parallel do
   end if
   status=2
-  if(any(statuses==3))then
-    status=3
-  else if(all(statuses==0))then
-    ! CPU history stores include finite checks. Masses need a separate check;
-    ! their squared-norm reduction can overflow even with finite vectors.
+  if(all(statuses==0))then
+    ! The C++ consumer validates histories before projection. Masses need their
+    ! own check: a squared-norm reduction can overflow with finite vectors.
     status=3
     if(all(ieee_is_finite(masses)))status=0
   end if
@@ -749,11 +743,7 @@ contains
       if(kpm_use_block_vectors(n,hr(n+1)-1,width)) &
           call kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width,hole_orders,hole, &
               electron_orders,electron,starts,left,right,masses,block_status)
-      if(block_status==3)then
-        batch_status=3
-        call kpm_profile_add(kpm_t_opticalvectors,kpm_wall_seconds()-mark)
-        return
-      else if(block_status==0)then
+      if(block_status==0)then
         statuses(1:width)=0
       else
 !$omp parallel do schedule(static) if(width>1)
@@ -765,12 +755,7 @@ contains
       end if
       call kpm_profile_add(kpm_t_opticalvectors,kpm_wall_seconds()-mark)
       if(any(statuses(1:width)/=0))then
-        if(any(statuses(1:width)==3))then
-          ! Numerical failure must not request replay as an allocation fallback.
-          batch_status=3
-        else
-          allocation_status=1
-        end if
+        allocation_status=1
         return
       end if
       emission_mass=emission_mass+sum(masses(1:width))
@@ -1188,35 +1173,6 @@ function kpm_optical_cpu_contract(rows,leading,orders,alpha,left,right,total) re
 !$omp end parallel do
   status=0
 end function
-! Allocation-free entry for persistent cross-record probe worker storage.
-recursive function kpm_optical_cpu_probe_work(n,hr,hc,hv,pr,pc,pv,orders,batch,r,ni,initial,nf,final, &
-    start,left,right,mass,work) result(status) bind(C)
-  use, intrinsic :: iso_c_binding
-  implicit none
-  integer(c_int) :: status
-  integer(c_int),value :: n,orders,batch,r,ni,nf
-  integer(c_int),intent(in) :: hr(*),hc(*),pr(*),pc(*)
-  complex(c_double_complex),intent(in) :: hv(*),pv(*),start(n)
-  real(c_double),intent(in) :: initial(*),final(*)
-  complex(c_double_complex),intent(inout) :: left(n,batch,orders),right(n,batch,orders),work(n,6)
-  real(c_double),intent(out) :: mass
-  interface
-    recursive subroutine kpm_probe_vectors_work(n,hr,hc,hv,pr,pc,pv,orders,batch,r, &
-        ni,initial,nf,final,start,left,right,mass,status,work)
-      import c_int,c_double,c_double_complex
-      integer(c_int),intent(in) :: n,hr(*),hc(*),pr(*),pc(*),orders,batch,r,ni,nf
-      complex(c_double_complex),intent(in) :: hv(*),pv(*),start(n)
-      real(c_double),intent(in) :: initial(*),final(*)
-      complex(c_double_complex),intent(inout) :: left(n,batch,orders),right(n,batch,orders)
-      real(c_double),intent(out) :: mass
-      integer,intent(out) :: status
-      complex(c_double_complex),intent(inout) :: work(n,6)
-    end subroutine
-  end interface
-  call kpm_probe_vectors_work(n,hr,hc,hv,pr,pc,pv,orders,batch,r,ni,initial,nf,final, &
-      start,left,right,mass,status,work)
-end function
-
 ! Stream through contiguous real/imaginary values only once per history batch.
 function kpm_optical_cpu_validate_vectors(count,left,right) result(status) bind(C)
   use, intrinsic :: iso_c_binding

@@ -1121,16 +1121,21 @@ full batched contraction instead of repeated narrow calls when block sizing
 is automatic. Explicit CPU block sizes retain their contraction tile limit.
 Weighted CPU batched moments are normalized in DGEMM, avoiding a separate
 division pass.
-Probe workers reuse caller-owned recurrence and Clenshaw scratch across
-records, avoiding repeated allocation inside long occupation filters. The
-recurrence uses explicit state columns rather than TARGET/pointer aliases.
-Both CPU probe and row-block kernels check every complex history value as it
-is stored, including both real and imaginary components. OpenMP reductions
-combine failures without a shared-flag race. This removes the separate full
-history read before projection; FastCheb also skips its duplicate history scan
-for CPU-generated vectors. Numerical failures abort rather than request an
-allocation fallback. The log counts values checked during recurrence; this cost
-is included in probe-vector time, not the separate validation subtime.
+CPU filtering, probe recurrences and row-block recurrences retain the
+implementation benchmarked in commit 14ab2172. Probe-private workspace is
+allocated locally, keeping the filter/compiler data layout of that version.
+Finite checks run outside the recurrence loops: a contiguous OpenMP SIMD scan
+checks both components of every history value before projection or contraction.
+On IEEE binary64 it classifies exponent bits through alias-safe byte copies,
+without floating-point arithmetic, changes to values, or fast-math flags.
+Other double representations use the standard finite classifier. The scan
+detects all NaNs and infinities; it does not sample orders or omit small carrier
+weights. Its wall time is reported separately as validation, and the log counts
+complex values checked. FastCheb reuses this validation for grouped, strided
+and standalone CPU histories, avoiding a second scan during FFT input
+preparation. Numerical validation failures abort without replaying records.
+The CPU model and available BLAS thread-query API are logged to help compare
+runs on different cluster nodes.
 Uncached moment totals receive one final validation per weight rather than a
 full M*M scan after every grouped GEMM; cache-producing record tables keep
 their validation.

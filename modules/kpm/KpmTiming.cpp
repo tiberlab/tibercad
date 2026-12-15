@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -40,6 +41,26 @@ std::array<double,kpm::PhaseCount> times{};
 std::array<long long,kpm::CounterCount> counts{};
 bool active=false;
 std::string multi_gpu_reason;
+const char* blas_thread_api() {
+#if defined(__GNUC__) && defined(__linux__)
+  if(openblas_get_num_threads)return "OpenBLAS";
+  if(mkl_get_max_threads)return "MKL";
+#endif
+  return "unknown";
+}
+std::string cpu_model() {
+#ifdef __linux__
+  std::ifstream input("/proc/cpuinfo");std::string line;
+  while(std::getline(input,line)) {
+    const auto colon=line.find(':');if(colon==std::string::npos)continue;
+    const auto key=line.substr(0,colon);
+    if(key.find("model name")==std::string::npos && key.find("Hardware")==std::string::npos)continue;
+    const auto begin=line.find_first_not_of(" \t",colon+1);
+    if(begin!=std::string::npos)return line.substr(begin);
+  }
+#endif
+  return "unavailable";
+}
 int linked_blas_threads() {
 #if defined(__GNUC__) && defined(__linux__)
   if(openblas_get_num_threads)return openblas_get_num_threads();
@@ -258,9 +279,10 @@ std::vector<std::string> kpm::timing_report() {
          {"two-energy bin projection",times[OpticalCpuGridProjection]}});
   }
   if(times[OpticalCpu] || times[OpticalCpuContract]) {
+    result.push_back("KPM CPU model: "+cpu_model());
     const int threads=linked_blas_threads();
     std::ostringstream s;s<<"KPM CPU BLAS: threads="<<(threads>0?std::to_string(threads):"unknown")
-        <<"; outer GEMM worker limit="<<kpm_blas_outer_threads();
+        <<"; outer GEMM worker limit="<<kpm_blas_outer_threads()<<"; thread API="<<blas_thread_api();
     result.push_back(s.str());
   }
   if(counts[OpticalCpuBlockCalls]) {
@@ -286,9 +308,9 @@ std::vector<std::string> kpm::timing_report() {
         <<", cooperative launches="<<counts[OpticalCooperativeLaunches]
         <<", FastCheb streaming records="<<counts[OpticalStreamRecords];result.push_back(s.str());
   }
-  if(counts[OpticalCpuFusedHistoryValues]) {
-    std::ostringstream s;s<<"KPM CPU history validation: fused with recurrence; complex values="
-        <<counts[OpticalCpuFusedHistoryValues];result.push_back(s.str());
+  if(counts[OpticalCpuHistoryValues]) {
+    std::ostringstream s;s<<"KPM CPU history validation: SIMD memory scan; complex values="
+        <<counts[OpticalCpuHistoryValues];result.push_back(s.str());
   }
   if(counts[OpticalCpuGridRecords]) {
     std::ostringstream s;s<<"KPM CPU exact two-energy grid: records="<<counts[OpticalCpuGridRecords]
