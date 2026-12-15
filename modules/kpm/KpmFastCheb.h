@@ -280,7 +280,6 @@ public:
   }
   // Rows stack orbitals and probes, matching the interleaved histories used
   // by the two-energy DGEMM. No M*M object is formed.
-  bool cpu_bin_projection()const{return !gpu_ && direct_bins_;}
   void reset() {
     for(auto& w:workers_) {
       std::fill(w.product.begin(),w.product.end(),Z{});
@@ -313,7 +312,7 @@ public:
     kpm_profile_count(FastChebCpuProjectionGemms,2);
     return true;
   }
-  void add(int rows,const Z* left,const Z* right,int leading=0,int projection_pitch=0,int projection_offset=0,bool history_validated=false) {
+  void add(int rows,const Z* left,const Z* right,int leading=0,int projection_pitch=0,int projection_offset=0) {
     if(!leading)leading=rows;
     if(leading<rows || rows<1 || leading>std::numeric_limits<int>::max()/2 || projection_pitch<0 ||
         (projection_pitch && (!direct_bins_ || projection_offset<0 || rows>projection_pitch-projection_offset)))
@@ -341,14 +340,14 @@ public:
       const int first=block*rows_per_block,count=std::min(rows_per_block,rows-first);
       // Transpose eight neighboring rows together, so a mapped history is
       // read in useful cache lines rather than one strided scalar at a time.
-      if(!direct_bins_ || !history_validated)for(int m=0;m<orders_;++m)for(int r=0;r<count;++r) {
+      for(int m=0;m<orders_;++m)for(int r=0;r<count;++r) {
         const Z a=left[std::size_t(m)*leading+first+r],b=right[std::size_t(m)*leading+first+r];
         if(!direct_bins_) {
           w.left_coeff[std::size_t(r)*orders_+m]=a;
           w.right_coeff[std::size_t(r)*orders_+m]=b;
         }
-        if(!history_validated && (!std::isfinite(a.real()) || !std::isfinite(a.imag()) ||
-            !std::isfinite(b.real()) || !std::isfinite(b.imag())))w.invalid=true;
+        if(!std::isfinite(a.real()) || !std::isfinite(a.imag()) ||
+           !std::isfinite(b.real()) || !std::isfinite(b.imag()))w.invalid=true;
       }
       for(int r=0;r<count;++r) {
         if(direct_bins_) {

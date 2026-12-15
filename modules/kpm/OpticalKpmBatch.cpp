@@ -121,7 +121,7 @@ extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace
   const auto max_blas=std::numeric_limits<int>::max()/2/n/r;
   if(max_blas<2 || budget<batch_bytes(n,m,r,2))return 1;
   int capacity=int(std::min({double(desired),double(max_blas),std::floor(budget/batch_bytes(n,m,r,1))}));
-  if(fast && n<8LL*workers) {
+  if(fast==2 && n<8LL*workers) {
     // Histories are large and recurrence costs dominate short rows. Do not
     // enlarge them solely to satisfy a BLAS row target. Prefer complete CPU
     // waves, avoiding a nearly empty last wave (e.g. R not dividing threads).
@@ -210,7 +210,10 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
       throw std::runtime_error("Cannot allocate optical CPU probe workspace");
     for(int task=0;task<tasks;++task)if(!std::isfinite(b.mass[task]))
       throw std::runtime_error("Non-finite optical CPU batch trace norm");
-    if(kpm_optical_cpu_validate_history(std::size_t(pitch)*m,b.left.data(),b.right.data()))
+    // FastCheb (mode 1) retains 14ab2172: its FFT input preparation
+    // validates every history value, with no separate pre-projection pass.
+    // Mode 2 is the newer exact two-energy grid and keeps its bulk check.
+    if(photon!=1 && kpm_optical_cpu_validate_history(std::size_t(pitch)*m,b.left.data(),b.right.data()))
       throw std::runtime_error("Non-finite optical CPU recurrence history");
     if(fast && prepare)prepare(count,int(stride),b.left.data(),b.right.data(),prepare_state);
     if(!fast) {

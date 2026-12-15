@@ -256,10 +256,8 @@ int fast_photon_record(kpm::FastCheb& transform,OpticalHistory& history,const st
           starts.data(),left,right,masses.data(),error.data(),int(error.size()),o.workspace_mb,operator_tag,
           transform.gpu_data(first==0,first+batch==o.probes));
       if(!code && !gpu) {
-        if(kpm_optical_cpu_validate_history(std::size_t(rows)*o.moments,left,right))
-          throw std::runtime_error("Non-finite optical CPU recurrence history.");
         kpm::PhaseTimer fft(kpm::FastChebTransform);
-        transform.add(rows,left,right,0,0,0,true);
+        transform.add(rows,left,right);
         kpm_profile_count(kpm::FastChebRows,rows);
       }
       return code;
@@ -1074,7 +1072,7 @@ void Kpm::solve_optics()
             kpm::PhaseTimer fft(kpm::FastChebTransform);
             fast_transform->reset();fast_transform->add(dimension*o.probes,
                 static_cast<const Complex*>(left),static_cast<const Complex*>(right),
-                cpu_pitch,cpu_projected?cpu_pitch:0,index*dimension*o.probes,true);
+                cpu_pitch,cpu_projected?cpu_pitch:0,index*dimension*o.probes);
             kpm_profile_count(kpm::FastChebRows,static_cast<long long>(dimension)*o.probes);
           }
           consume(index,mass);
@@ -1132,7 +1130,7 @@ void Kpm::solve_optics()
           batch_capacity=_use_gpu?
               kpm_optical_gpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0,maximum_row):
               kpm_optical_cpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,
-                  (cpu_grid || (fastcheb && fast_transform->cpu_bin_projection()))?2:(fastcheb?1:0),
+                  cpu_grid?2:(fastcheb?1:0),
                   int(std::count(need.begin(),need.end(),true)));
           if(cpu_grid)batch_capacity=std::min(batch_capacity,cpu_grid->rows_limit()/dimension/o.probes);
           batch_capacity=std::max(1,batch_capacity);

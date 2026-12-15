@@ -24,9 +24,11 @@ extern "C" {
 // Check both complex histories without modifying values; profile validation separately.
 int kpm_optical_cpu_validate_history(std::size_t count,const void* left,const void* right);
 // Status 6 requests the history-backed path before any record is accumulated.
-// Capacity modes: 0 moment tables, 1 angular projection, 2 analytic bin projection.
+// CPU modes: 0 moment tables, 1 baseline FastCheb, 2 exact two-energy grid.
 int kpm_optical_cpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int weights);
-// A nonzero fast flag returns validated vector histories through callbacks.
+// Modes 1/2 return vector histories through callbacks. Mode 1 preserves the
+// baseline contract: FastCheb validates its record view while preparing FFT
+// input. Mode 2 validates the full batch before the projection callback.
 int kpm_optical_cpu_batch(int n,int orders,int probes,int capacity,int count,
     const kpm::OpticalBatchRecord*,double workspace_mb,int fast,double* const* totals,
     kpm::OpticalCpuPrepare,void*,kpm::OpticalCpuConsumer,void*,char* error,int error_size);

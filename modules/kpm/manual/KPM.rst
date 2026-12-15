@@ -1063,10 +1063,11 @@ provider/MPI work and result callbacks stay on the root thread. FFT and BLAS
 run after the recurrence team has joined, avoiding nested numerical teams.
 
 The CPU batch size follows the thread/probe ratio, workspace and BLAS index
-limits. Vector-to-bin paths target two waves of probe tasks, then prefer a
-smaller batch when it avoids an underfilled final CPU wave. They do not enlarge
-the history merely to meet a BLAS row target. For explicit moment-table
-contractions,
+limits. FastCheb CPU retains the batch rule from commit 14ab2172:
+two times the number of records needed to cover the CPU probe team, capped by
+workspace and BLAS index limits. The exact two-energy grid path additionally
+prefers a smaller batch when it avoids an underfilled final CPU wave.
+For explicit moment-table contractions,
 the geometry target considers the requested weights and GEMM reduction rows.
 These heuristics remain bounded by workspace; they do not guarantee the fastest
 batch size for every BLAS library.
@@ -1124,18 +1125,24 @@ division pass.
 CPU filtering, probe recurrences and row-block recurrences retain the
 implementation benchmarked in commit 14ab2172. Probe-private workspace is
 allocated locally, keeping the filter/compiler data layout of that version.
-Finite checks run outside the recurrence loops: a contiguous OpenMP SIMD scan
-checks both components of every history value before projection or contraction.
-On IEEE binary64 it classifies exponent bits through alias-safe byte copies,
-without floating-point arithmetic, changes to values, or fast-math flags.
-Other double representations use the standard finite classifier. The scan
-detects all NaNs and infinities; it does not sample orders or omit small carrier
-weights. Its wall time is reported separately as validation, and the log counts
-complex values checked. FastCheb reuses this validation for grouped, strided
-and standalone CPU histories, avoiding a second scan during FFT input
-preparation. Numerical validation failures abort without replaying records.
-The CPU model and available BLAS thread-query API are logged to help compare
-runs on different cluster nodes.
+FastCheb CPU also restores that version's complete projection/FFT pipeline:
+grouped projection when possible, strided record views otherwise, and validation
+of both components of every history value while preparing each record's FFT
+input. It performs no separate pre-projection history scan. This applies to
+resident batches, partial batches, standalone records and mapped histories.
+Validation is included in FastCheb projection/FFT/correlation time, as in the
+baseline; a zero separate validation subtime does not mean checks are disabled.
+
+The two-energy CPU paths retain a separate contiguous OpenMP SIMD scan before
+projection or contraction. On IEEE binary64 it classifies exponent bits through
+alias-safe byte copies, without floating-point arithmetic, changes to values,
+or fast-math flags. Other double representations use the standard finite
+classifier. The scan detects all NaNs and infinities; it does not sample orders
+or omit small carrier weights. Its wall time is reported separately as
+validation, and the log counts complex values checked.
+Numerical validation failures abort without replaying records.
+The CPU model and available BLAS thread-query API remain in the log to help
+compare runs on different cluster nodes.
 Uncached moment totals receive one final validation per weight rather than a
 full M*M scan after every grouped GEMM; cache-producing record tables keep
 their validation.
