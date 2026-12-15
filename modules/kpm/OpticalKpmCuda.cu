@@ -45,6 +45,7 @@ struct Context {
   Matrix* hamiltonian=nullptr;
   SmallBuffers* small=nullptr;
   FastFFT* fast=nullptr;
+  FastFFT* auxiliary_fast=nullptr;
   BatchBuffers* batch=nullptr;
   StreamBuffers* streaming=nullptr;
   std::int64_t h_tag=0;
@@ -1002,7 +1003,7 @@ struct StreamBuffers {
   }
 };
 
-void fast_cuda_add(Context& context,const kpm::FastChebData& d,int rows,
+void fast_cuda_add_one(Context& context,const kpm::FastChebData& d,int rows,
     const Z* left,const Z* right,bool resident) {
   kpm::PhaseTimer whole(kpm::FastChebTransform);(void)whole;
   const auto q=context.stream;
@@ -1098,11 +1099,29 @@ void fast_cuda_add(Context& context,const kpm::FastChebData& d,int rows,
   if(invalid_host)throw std::runtime_error("Non-finite CUDA FastCheb contraction.");
   kpm_profile_count(kpm::FastChebRows,rows);
 }
+void fast_cuda_add(Context& context,const kpm::FastChebData& d,int rows,
+    const Z* left,const Z* right,bool resident) {
+  fast_cuda_add_one(context,d,rows,left,right,resident);
+  if(d.auxiliary) {
+    // A streamed/preprojected bin grid no longer contains Chebyshev orders.
+    if(d.preprojected || d.auxiliary->orders>d.orders)
+      throw std::runtime_error("Invalid CUDA auxiliary FastCheb history.");
+    auto auxiliary=*d.auxiliary;
+    auxiliary.auxiliary=nullptr;auxiliary.reset=d.reset;auxiliary.download=d.download;
+    // Keep both plans resident. Replacing the main plan with the guide on
+    // every record would repeatedly recreate FFT plans and projection bases.
+    std::swap(context.fast,context.auxiliary_fast);
+    try {fast_cuda_add_one(context,auxiliary,rows,left,right,resident);}
+    catch(...){std::swap(context.fast,context.auxiliary_fast);throw;}
+    std::swap(context.fast,context.auxiliary_fast);
+  }
+}
 
 Context::~Context() {
   delete streaming;
   delete batch;
   delete fast;
+  delete auxiliary_fast;
   delete small;
   delete hamiltonian;
   if(blas)cublasDestroy(blas);if(upload)cudaStreamDestroy(upload);if(stream)cudaStreamDestroy(stream);

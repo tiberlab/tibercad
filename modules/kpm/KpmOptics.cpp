@@ -9,6 +9,7 @@
 #include "KpmTiming.h"
 #include "KpmOpticalBatch.h"
 #include "KpmOptions.h"
+#include "KpmAdaptiveK.h"
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/base/InitFailedException.h"
 #include "tibercad/base/SolveFailedException.h"
@@ -494,6 +495,21 @@ void Kpm::init_optics()
       "fermi_num_random_vectors", "fermi_max_lanczos_steps", "fermi_tolerance",
       "fermi_density_tolerance"});
   const auto cache=kpm::grouped_options(input, "cache", {"save_cache", "load_cache_from"});
+  if(const auto* sampling=kpm::option_block(input,"k-sampling")) {
+    const auto method=sampling->get_option("method",std::string("fixed"));
+    if(method!="fixed" && method!="iai")
+      throw InitFailedException("optics.k-sampling.method must be fixed or iai.");
+    _optics.adaptive_k=method=="iai";
+    _optics.k_tolerance=sampling->get_option("relative_tolerance",0.02);
+    _optics.k_max_points=sampling->get_option("max_k_points",4096);
+    _optics.k_max_depth=sampling->get_option("max_depth",12);
+    if(!std::isfinite(_optics.k_tolerance) || _optics.k_tolerance<1e-8 || _optics.k_tolerance>=1 ||
+        _optics.k_max_points<343 || _optics.k_max_points>10000000 ||
+        _optics.k_max_depth<1 || _optics.k_max_depth>24)
+      throw InitFailedException("Invalid optical IAI tolerance/work limits: tolerance in [1e-8,1), max_k_points >= 343, max_depth in [1,24].");
+  }
+  if(_optics.adaptive_k && _plot_optical_transitions)
+    throw InitFailedException("Optical IAI currently integrates photon spectra. Use fixed k-sampling for optical_transitions.");
   const auto read_window=[&](const std::string& name,std::array<double,2>& target){
     std::vector<double> v;input.get_option(name,v);
     if(v.size()!=2 || !std::isfinite(v[0]) || !std::isfinite(v[1]) || v[0]>=v[1])
@@ -596,6 +612,10 @@ void Kpm::solve_optics()
   auto& o=_optics;
   const int channels=o.isotropic?3:1;
   const bool fastcheb=o.method=="fastcheb";
+  const bool adaptive=o.adaptive_k,photon_output=fastcheb || adaptive;
+  kpm::AdaptiveK::Result adaptive_result;
+  std::size_t adaptive_evaluations=0,adaptive_hits=0;
+  int adaptive_restarts=0;
   const bool need_net=_plot_optical_absorption || _plot_optical_gain;
   const auto directory=get_output_directory();
   const auto started=std::chrono::steady_clock::now();
@@ -656,8 +676,31 @@ void Kpm::solve_optics()
         "KPM optics emission: isotropic average; output is integrated over emission directions and polarizations." :
         "KPM optics emission: selected real polarization; output is differential per solid angle and polarization.");
   });
+  std::array<libMesh::RealVectorValue,3> reciprocal;
+  const auto make_adaptive_point=[&](const kpm::AdaptiveK::Point& fraction){
+    const auto cartesian=reciprocal[0]*fraction[0]+reciprocal[1]*fraction[1]+reciprocal[2]*fraction[2];
+    return KPoint{libMesh::Point(cartesian),libMesh::Point(fraction[0],fraction[1],fraction[2]),1.0};
+  };
+  if(adaptive) {
+    const auto& cell=_hamiltonian->get_atomistic_structure()->get_lattice_vectors();
+    const double factor=20*pi/(cell[0]*cell[1].cross(cell[2])); // angstrom -> nm^-1
+    reciprocal={cell[1].cross(cell[2])*factor,cell[2].cross(cell[0])*factor,cell[0].cross(cell[1])*factor};
+    on_root([&]{
+      Messages::info("KPM optics k-sampling: experimental nested IAI, embedded G3/K7; common probes; broadened auxiliary spectra.");
+      Messages::info("KPM IAI tolerance controls k quadrature of the finite-M, finite-probe spectra; converge moments, probes and energy bins separately.");
+      if(o.auto_fermi && o.temperature>0)
+        Messages::info("KPM IAI: automatic Fermi uses the independently configured fixed k-grid; its k convergence remains separate.");
+    });
+  }
   std::vector<Tetrahedron> unused;
-  const auto points=build_k_grid(unused,true,"optics");
+  std::vector<KPoint> points;
+  if(!adaptive || (o.auto_fermi && o.temperature>0))points=build_k_grid(unused,true,"optics");
+  else {
+    // A cheap bounds prepass, not the optical quadrature. Newly sampled bounds
+    // are checked too; an expansion restarts ALL spectra on the new scale.
+    for(double x:{-0.5,0.0,0.5})for(double y:{-0.5,0.0,0.5})for(double z:{-0.5,0.0,0.5})
+      points.push_back(make_adaptive_point({x,y,z}));
+  }
   if(points.empty())throw SolveFailedException("KPM optics k-grid is empty.");
   Tables densities;
   double weight_sum=0;
@@ -669,7 +712,7 @@ void Kpm::solve_optics()
     if(!std::isfinite(weight_sum) || weight_sum<=0)throw std::runtime_error("Invalid KPM optics quadrature normalization.");
     const auto count=std::uint64_t(o.initial_bins)*o.final_bins;
     if(count>std::numeric_limits<std::size_t>::max()/sizeof(double))throw std::runtime_error("Optical energy grid is too large.");
-    Messages::info("KPM optics integration k-points: "+std::to_string(points.size())+
+    Messages::info(std::string(adaptive?"KPM IAI bounds/Fermi prepass k-points: ":"KPM optics integration k-points: ")+std::to_string(points.size())+
         "; Jackson order count = "+std::to_string(o.moments)+".");
   });
 
@@ -681,23 +724,32 @@ void Kpm::solve_optics()
   const bool no_reverse=filled || (o.temperature==0 && (o.mu_v>o.valence[1] || o.mu_c<o.conduction[0]));
   const std::array<bool,3> need{{_plot_optical_transitions || (need_net && filled),
       need_net && !filled,(_plot_spontaneous_emission || need_net) && !no_reverse}};
-  const bool reconstruct_net=need_net && need[forward_index] && !_plot_spontaneous_emission;
+  const bool reconstruct_net=need_net && need[forward_index] && (adaptive || !_plot_spontaneous_emission);
   on_root([&]{
-    for(int kind=0;kind<3;++kind)if(need[kind] && (kind!=reverse_index || !reconstruct_net))
+    for(int kind=0;kind<3;++kind)if(need[kind] && (kind!=reverse_index || !reconstruct_net || _plot_spontaneous_emission))
       densities[kind].assign(fastcheb?std::size_t(o.photon_points)+1:std::size_t(o.initial_bins)*o.final_bins,0);
   });
   // Assembly is collective. All numerical work below is on the provider root.
   bool common=false;
   double common_center=0,common_half=0;
+  double required_lower=0,required_upper=0;
+  int expand_bounds=0;
   const auto read_h=[&](const libMesh::Point& k,OpticalMatrix& h,kpm::Fingerprint& hash,double& center,double& half,bool scale=true){
     std::vector<int> rows,cols;std::vector<Complex> values;
     const int n=assemble_csr(k,rows,cols,values);
     on_root([&]{h=full_matrix(n,rows,cols,values);hash=kpm::Fingerprint();hash_matrix(hash,h);
       const auto local=optical_bounds(h);
       center=common?common_center:local.first;half=common?common_half:local.second;
-      if(common && std::abs(local.first-center)+local.second>half*(1+1e-12))
-        throw std::runtime_error("Optical spectral bounds changed after prepass.");
-      if(scale)scale_hamiltonian(h,center,half);});
+      if(common && std::abs(local.first-center)+local.second>half*(1+1e-12)) {
+        if(!adaptive)throw std::runtime_error("Optical spectral bounds changed after prepass.");
+        required_lower=std::min(center-half,local.first-local.second);
+        required_upper=std::max(center+half,local.first+local.second);expand_bounds=1;
+      }
+      if(scale && !expand_bounds)scale_hamiltonian(h,center,half);});
+    if(adaptive) {
+      comm.broadcast(expand_bounds);
+      if(expand_bounds)throw kpm::AdaptiveK::BoundsChanged{};
+    }
   };
   const auto read_operator=[&](const libMesh::Point& k,int channel,int expected_dimension,OpticalMatrix& matrix){
     on_root([&]{matrix=OpticalMatrix();});
@@ -725,13 +777,23 @@ void Kpm::solve_optics()
   };
   std::vector<Source> sources;
   kpm::MomentFileConfig config{};
-  const auto cache_path=directory+(fastcheb?"/kpm_optics_fastcheb_cache.bin":"/kpm_optics_cache.bin");
+  const auto cache_path=directory+(adaptive?
+      (fastcheb?"/kpm_optics_iai_fastcheb_cache.bin":"/kpm_optics_iai_cache.bin"):
+      (fastcheb?"/kpm_optics_fastcheb_cache.bin":"/kpm_optics_cache.bin"));
   bool saving=o.save_cache!="none";
   std::unique_ptr<kpm::MomentFileLock> lock;
   std::unique_ptr<kpm::MomentFileWriter> writer;
   OpticalHistory history;
   std::unique_ptr<kpm::FastCheb> fast_transform;
   std::unique_ptr<CpuTwoEnergyGrid> cpu_grid;
+  std::unique_ptr<kpm::FastCheb> guide_transform;
+  OpticalHistory guide_history;
+  auto guide_options=o;
+  int guide_batch=1;
+  double guide_history_budget=0;
+  Tables guide_sums;
+  bool guide_gpu=false;
+  std::vector<double> guide_ai,guide_af;
   int fast_batch=1;
   double history_budget=0;
   std::set<kpm::MomentKey> stored;
@@ -748,6 +810,8 @@ void Kpm::solve_optics()
   bool has_emission_operator=false;
   int dimension=0,tile=1;
   double minimum_resolution=std::numeric_limits<double>::infinity(),maximum_resolution=0;
+  if(adaptive && !need[bare_index] && !need[forward_index] && !need[reverse_index])
+    adaptive_result.converged=true; // Analytically empty occupations need no quadrature.
   if(need[bare_index] || need[forward_index] || need[reverse_index]) {
     try {
       // Establish the provider dimension before opening caches. This preflight
@@ -784,7 +848,7 @@ void Kpm::solve_optics()
         });
       }
       if(o.auto_fermi && o.temperature>0)solve_equilibrium_fermi(points,volume,weight_sum,center,half);
-      on_root([&]{
+      const auto prepare_scale=[&]{on_root([&]{
         if(!refresh_first)scale_hamiltonian(preflight,center,half);
         kpm::Fingerprint system;
         const std::string version=fastcheb?"KPM-optics-fastcheb-v1-bin-overlap":"KPM-optics-v4-projected-Jackson";
@@ -797,7 +861,12 @@ void Kpm::solve_optics()
           for(double e:o.photon)system.add(e);
           system.add(o.photon_points);
         }
-        system.append(version.data(),version.size());system.add(o.isotropic);
+        system.append(version.data(),version.size());
+        if(adaptive) {
+          const std::string probes="IAI-common-probes-v1";
+          system.append(probes.data(),probes.size());
+        }
+        system.add(o.isotropic);
         for(double p:o.polarization)system.add(p);
         const auto* structure=_hamiltonian->get_atomistic_structure();
         const auto& cell=structure->get_lattice_vectors();
@@ -847,10 +916,38 @@ void Kpm::solve_optics()
                 <<" Bin averages use exact interval overlaps; converge num_energy_bins separately.";
             Messages::info(fast.str());
           }
+          if(adaptive) {
+            guide_options=o;guide_options.method="fastcheb";
+            guide_options.moments=std::min(64,o.moments);
+            guide_options.initial_bins=std::min(64,o.initial_bins);
+            guide_options.final_bins=std::min(64,o.final_bins);
+            guide_options.photon_points=17;
+            guide_options.workspace_mb=0.02*o.workspace_mb;
+            guide_history_budget=0.25*guide_options.workspace_mb*1048576.0;
+            if(16.0*dimension*8>guide_history_budget)
+              throw std::runtime_error("optics.workspace_mb is too small for the IAI auxiliary recurrence.");
+            guide_batch=std::max(1,int(std::min(double(o.probes),
+                std::floor(guide_history_budget/(16.0*dimension*(2.0*guide_options.moments+8))))));
+            if(guide_batch>std::numeric_limits<int>::max()/2/dimension)
+              throw std::runtime_error("IAI auxiliary probe batch dimension exceeds 32 bits.");
+            auto guide_fft=guide_options;guide_fft.workspace_mb*=0.75;
+            guide_gpu=_use_gpu && fastcheb && dimension<=64 && o.save_cache=="none" && o.load_cache_from.empty();
+            guide_transform=std::make_unique<kpm::FastCheb>(guide_fft,center,half,dimension*guide_batch,guide_gpu);
+            if(guide_gpu)fast_transform->gpu_data(true,true)->auxiliary=guide_transform->gpu_data(true,true);
+            if(!fastcheb) {
+              guide_ai=integrated_basis(guide_options.moments,guide_options.initial_bins,o.valence,center,half);
+              guide_af=integrated_basis(guide_options.moments,guide_options.final_bins,o.conduction,center,half);
+            }
+            // CPU batches and small-H CUDA FastCheb reuse their histories.
+            // Full two-energy tables supply the retained low-order block.
+            // Remaining streaming paths use a short CPU guide recurrence.
+            for(int kind=0;kind<3;++kind)if(need[kind])guide_sums[kind].assign(18,0);
+          }
           if(o.temperature==0 && !filled)Messages::info("KPM optics: T=0 steps use Jackson polynomial filters. Check convergence in num_moments.");
         }
         if(saving)try {
-          lock=std::make_unique<kpm::MomentFileLock>(directory+(fastcheb?"/.kpm_optics_fastcheb_cache.lock":"/.kpm_optics_cache.lock"));
+          lock=std::make_unique<kpm::MomentFileLock>(adaptive?cache_path+".lock":
+              directory+(fastcheb?"/.kpm_optics_fastcheb_cache.lock":"/.kpm_optics_cache.lock"));
         }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
         if(o.save_cache=="append") {
           std::error_code error;
@@ -872,7 +969,8 @@ void Kpm::solve_optics()
             source.reader.reset();if(source.previous)saving=false;
           }
         }
-      });
+      });};
+      prepare_scale();
       // All ranks participate in validation assembly, although readers live on root.
       unsigned int source_count=root?static_cast<unsigned int>(sources.size()):0;
       comm.broadcast(source_count);
@@ -916,11 +1014,14 @@ void Kpm::solve_optics()
               std::to_string(source.reader->size())+"; one seeded k-point; H/P fingerprints match.");
         });
       }
-      on_root([&]{
+      const auto prepare_cache=[&]{on_root([&]{
         if(!saving){lock.reset();return;}
         // Atomic replacement needs the complete new file beside the old one.
         // Count the union for append; explicit input caches contribute only
         // records requested on this run, not their unrelated old grid points.
+        // Adaptive node counts are unknown. Per-append I/O guards and atomic
+        // replacement still protect the existing cache if storage runs out.
+        if(!adaptive) {
         const kpm::MomentFileReader* previous=nullptr;
         if(o.save_cache=="append")for(const auto& source:sources)
           if(source.previous && source.reader)previous=source.reader.get();
@@ -948,6 +1049,7 @@ void Kpm::solve_optics()
           }
         }else Messages::info("WARNING: KPM optics cache free-space check unavailable: "+error.message()+
             "; cache I/O failures will disable saving and preserve the old cache.");
+        }else Messages::info("KPM IAI cache: temporary storage grows with sampled nodes; per-record I/O guards remain active.");
         try {
           writer=kpm::timed_cache([&] { return std::make_unique<kpm::MomentFileWriter>(cache_path,config); });
           if(o.save_cache=="append")for(auto& source:sources)if(source.previous && source.reader) {
@@ -964,14 +1066,15 @@ void Kpm::solve_optics()
             }
           }
         }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
-      });
+      });};
+      prepare_cache();
       Tables sums;
       bool cpu_sum=false;
       struct DeviceSums {
         bool active=false;
         ~DeviceSums(){if(active)kpm_optical_gpu_end();}
       } device_sums;
-      on_root([&]{
+      const auto prepare_sums=[&]{on_root([&]{
         if(!_use_gpu && !fastcheb && !writer && sources.empty() && CpuTwoEnergyGrid::eligible(o,dimension)) {
           try{cpu_grid=std::make_unique<CpuTwoEnergyGrid>(o,dimension,center,half);}
           catch(const std::bad_alloc&) {
@@ -989,14 +1092,15 @@ void Kpm::solve_optics()
         // and only used for fresh, weighted, resident two-energy runs.
         const double fused_bytes=16.0*dimension*o.probes*(2.0*o.moments+1+(dimension>64?4:0))+
             8.0*(double(config.orders)+o.probes);
-        if(_use_gpu && !fastcheb && !writer && sources.empty() &&
+        if(!adaptive && _use_gpu && !fastcheb && !writer && sources.empty() &&
             fused_bytes<=0.5*o.workspace_mb*1048576.0) {
           int mask=0;for(int kind=0;kind<3;++kind)if(need[kind])mask|=1<<kind;
           device_sums.active=kpm_optical_gpu_begin(config.orders,mask,o.workspace_mb)!=0;
           if(device_sums.active)
             Messages::info("KPM optics: accumulate weighted moments on CUDA; download totals once per weight.");
         }
-      });
+      });};
+      prepare_sums();
       struct PendingOptical {
         OpticalMatrix h,p;
         const kpm::OccupationFilters* filter;
@@ -1022,6 +1126,31 @@ void Kpm::solve_optics()
           relative_emission_mass=std::max(relative_emission_mass,std::abs(mean)/norm_squared);
         }
       };
+      const auto add_guide=[&](const PendingOptical& job,const std::vector<double>& values){
+        kpm_optical_add(18,job.factor,values.data(),guide_sums[job.kind].data());
+      };
+      const auto serial_guide_values=[&](const OpticalMatrix& h,const OpticalMatrix& p,
+          const kpm::OccupationFilters& filter,std::int64_t seed,std::int64_t tag,int kind,double factor){
+        if(!adaptive || (!fastcheb && !cpu_grid) ||
+            (filter.initial.size()==1 && filter.initial[0]==0) ||
+            (filter.final.size()==1 && filter.final[0]==0))return;
+        std::vector<double> values;std::array<char,512> error{};
+        kpm::PhaseTimer optical_time(kpm::OpticalWall);
+        const int status=fast_photon_record(*guide_transform,guide_history,directory,h,p,guide_options,
+            filter,seed,guide_batch,guide_gpu,guide_history_budget,tag,values,error);
+        if(status)throw std::runtime_error(error[0]?error.data():"IAI auxiliary spectrum failed.");
+        kpm_optical_add(18,factor,values.data(),guide_sums[kind].data());
+      };
+      const auto serial_guide=[&](const PendingOptical& job){
+        if(guide_gpu)add_guide(job,guide_transform->finish(moments[0]*o.probes,o.probes));
+        else serial_guide_values(job.h,job.p,*job.filter,job.seed,job.tag,job.kind,job.factor);
+      };
+      const auto probe_seed=[&](const libMesh::Point& k,int channel){
+        kpm::Fingerprint random;random.add(o.seed);
+        if(adaptive)random.add(channel);
+        else {const auto key=optical_key(k,channel);random.append(key.data(),sizeof(key));}
+        return static_cast<std::int64_t>(random.value()&UINT64_C(0x7fffffffffffffff))|INT64_C(1);
+      };
       const auto flush_records=[&]{
         if(pending.empty())return;
         kpm::PhaseTimer optical_time(kpm::OpticalWall);
@@ -1042,6 +1171,7 @@ void Kpm::solve_optics()
             kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
             kpm_optical_add(config.orders,job.factor,result.data(),sums[job.kind].data());
           }
+          if(guide_gpu)add_guide(job,guide_transform->finish(mass,o.probes));
           update_mass(job,mass/o.probes);
         };
         const auto callback=[](int index,double mass,void* state){
@@ -1049,7 +1179,7 @@ void Kpm::solve_optics()
         };
         std::array<char,512> error{};
         int cpu_pitch=0;
-        bool cpu_projected=false;
+        bool cpu_projected=false,guide_projected=false;
         auto cpu_prepare=[&](int count,int rows,const void* left,const void* right){
           cpu_pitch=count*rows;
           if(cpu_grid)cpu_grid->prepare(cpu_pitch,static_cast<const Complex*>(left),static_cast<const Complex*>(right));
@@ -1058,6 +1188,8 @@ void Kpm::solve_optics()
             cpu_projected=fast_transform->project_batch(cpu_pitch,
                 static_cast<const Complex*>(left),static_cast<const Complex*>(right));
           }
+          if(adaptive)guide_projected=guide_transform->project_batch(cpu_pitch,
+              static_cast<const Complex*>(left),static_cast<const Complex*>(right));
         };
         const kpm::OpticalCpuPrepare cpu_prepare_callback=[](int count,int rows,const void* left,const void* right,void* state){
           (*static_cast<decltype(cpu_prepare)*>(state))(count,rows,left,right);
@@ -1074,6 +1206,13 @@ void Kpm::solve_optics()
                 static_cast<const Complex*>(left),static_cast<const Complex*>(right),
                 cpu_pitch,cpu_projected?cpu_pitch:0,index*dimension*o.probes);
             kpm_profile_count(kpm::FastChebRows,static_cast<long long>(dimension)*o.probes);
+          }
+          if(adaptive && (fastcheb || cpu_grid)) {
+            const auto& job=pending.at(std::size_t(index));
+            guide_transform->reset();guide_transform->add(dimension*o.probes,
+                static_cast<const Complex*>(left),static_cast<const Complex*>(right),
+                cpu_pitch,guide_projected?cpu_pitch:0,index*dimension*o.probes);
+            add_guide(job,guide_transform->finish(mass,o.probes));
           }
           consume(index,mass);
         };
@@ -1119,9 +1258,11 @@ void Kpm::solve_optics()
               kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
               kpm_optical_add(config.orders,job.factor,moments.data(),sums[job.kind].data());
             }
-            update_mass(job,moments[0]);
+            update_mass(job,moments[0]);serial_guide(job);
           }
         }else if(status)throw std::runtime_error(error[0]?error.data():"Optical record batch failed.");
+        else if(adaptive && _use_gpu && !guide_gpu && fastcheb)
+          for(const auto& job:pending)serial_guide(job);
         pending.clear();pending_bytes=0;
       };
       const auto configure_batches=[&](int maximum_row){
@@ -1135,7 +1276,7 @@ void Kpm::solve_optics()
           if(cpu_grid)batch_capacity=std::min(batch_capacity,cpu_grid->rows_limit()/dimension/o.probes);
           batch_capacity=std::max(1,batch_capacity);
           // Do not reserve a full batch for a smaller requested mesh.
-          const auto requested=std::min<std::size_t>(batch_capacity,points.size())*channels*
+          const auto requested=std::min<std::size_t>(batch_capacity,adaptive?1:points.size())*channels*
               std::count(need.begin(),need.end(),true);
           batch_capacity=int(std::min<std::size_t>(batch_capacity,requested));
           batch_scope.active=batch_capacity>1;
@@ -1145,37 +1286,46 @@ void Kpm::solve_optics()
               (_use_gpu?"; recurrences share one launch.":"; record/probe tasks share one CPU team."));
         }
       };
-      on_root([&]{if(!_use_gpu)configure_batches(0);});
-      for(std::size_t k=0;k<points.size();++k) {
+      bool batches_configured=false,first_evaluation=true;
+      on_root([&]{if(!_use_gpu){configure_batches(0);batches_configured=true;}});
+      const auto compute_nodes=[&](const std::vector<KPoint>& nodes){
+      std::vector<kpm::AdaptiveK::Values> responses;
+      if(adaptive)responses.reserve(nodes.size());
+      for(std::size_t k=0;k<nodes.size();++k) {
+        if(adaptive)on_root([&]{
+          for(auto& values:sums)std::fill(values.begin(),values.end(),0);
+          for(auto& values:guide_sums)std::fill(values.begin(),values.end(),0);
+        });
         OpticalMatrix h;kpm::Fingerprint h_hash;double c=0,a=0;
-        if(k==0 && !refresh_first) {
+        if(first_evaluation && !refresh_first) {
           h=std::move(preflight);h_hash=unused_hash;c=center;a=half;
-        }else read_h(points[k].cartesian,h,h_hash,c,a);
+        }else read_h(nodes[k].cartesian,h,h_hash,c,a);
+        first_evaluation=false;
         on_root([&]{
           if(h.n!=dimension)throw std::runtime_error("Hamiltonian dimension changed across the optical k-grid.");
-          if(k==0 && _use_gpu && dimension<=64) {
+          if(!batches_configured && _use_gpu && dimension<=64) {
             int maximum_row=0;
             for(int row=0;row<dimension;++row)maximum_row=std::max(maximum_row,h.rows[row+1]-h.rows[row]);
-            configure_batches(maximum_row);
+            configure_batches(maximum_row);batches_configured=true;
           }
           minimum_resolution=std::min(minimum_resolution,pi*a/o.moments);
           maximum_resolution=std::max(maximum_resolution,pi*a/o.moments);
-          std::ostringstream line;line<<"KPM optics k-point ("<<points[k].scaled(0)<<", "<<points[k].scaled(1)<<", "
-            <<points[k].scaled(2)<<") ("<<k+1<<'/'<<points.size()<<")";kpm::progress(line.str());
+          std::ostringstream line;line<<(adaptive?"KPM IAI sample (":"KPM optics k-point (")<<nodes[k].scaled(0)<<", "<<nodes[k].scaled(1)<<", "
+            <<nodes[k].scaled(2)<<") ("<<k+1<<'/'<<nodes.size()<<")";kpm::progress(line.str());
         });
         for(int channel=0;channel<channels;++channel) {
           OpticalMatrix p;
-          read_operator(points[k].cartesian,channel,root?h.n:0,p);
+          read_operator(nodes[k].cartesian,channel,root?h.n:0,p);
           on_root([&]{
             auto hash=h_hash;hash_matrix(hash,p);
             kpm::MomentFileRecord record;record.hamiltonian=hash.value();record.center=c;record.half_width=a;
             record.dimension=dimension;
-            for(int axis=0;axis<3;++axis)record.folded_k[axis]=points[k].cartesian(axis);
+            for(int axis=0;axis<3;++axis)record.folded_k[axis]=nodes[k].cartesian(axis);
             for(int kind=0;kind<3;++kind) {
               if(!need[kind])continue;
-              const auto key=kind==bare_index?optical_key(points[k].cartesian,channel):
-                  population_key(points[k].cartesian,channel,o,kind);
-              const double factor=points[k].weight/(weight_sum*channels);
+              const auto key=kind==bare_index?optical_key(nodes[k].cartesian,channel):
+                  population_key(nodes[k].cartesian,channel,o,kind);
+              const double factor=adaptive?1.0/channels:nodes[k].weight/(weight_sum*channels);
               if(device_sums.active)kpm_optical_gpu_select(kind,factor);
               bool found=false,record_reduced=false;
               for(auto& source:sources) {
@@ -1202,9 +1352,7 @@ void Kpm::solve_optics()
                   kpm::progress(std::string("KPM ")+weight_name(kind)+" filter orders: initial = "+
                       std::to_string(filter->initial.size())+", final = "+std::to_string(filter->final.size()));
                 }
-                const auto random_key=optical_key(points[k].cartesian,channel);
-                kpm::Fingerprint random;random.add(o.seed);random.append(random_key.data(),sizeof(random_key));
-                const auto seed=static_cast<std::int64_t>(random.value()&UINT64_C(0x7fffffffffffffff))|INT64_C(1);
+                const auto seed=probe_seed(nodes[k].cartesian,channel);
                 auto device_key=h_hash;device_key.add(c);device_key.add(a);
                 const auto tag=static_cast<std::int64_t>(device_key.value());
                 const bool zero=(filter->initial.size()==1 && filter->initial.front()==0) ||
@@ -1272,6 +1420,20 @@ void Kpm::solve_optics()
                 }
                 ++computed;
               }
+              if(adaptive) {
+                auto& filter=filters[kind];
+                if(!filter)filter=std::make_unique<kpm::OccupationFilters>(kpm::optical_filters(o,c,a,Weight(kind)));
+                auto tag=h_hash;tag.add(c);tag.add(a);
+                if(guide_gpu) {
+                  const bool empty=(filter->initial.size()==1 && filter->initial[0]==0) ||
+                      (filter->final.size()==1 && filter->final[0]==0);
+                  if(!empty) {
+                    const auto values=guide_transform->finish(moments[0]*o.probes,o.probes);
+                    kpm_optical_add(18,factor,values.data(),guide_sums[kind].data());
+                  }
+                }else serial_guide_values(h,p,*filter,probe_seed(nodes[k].cartesian,channel),
+                    static_cast<std::int64_t>(tag.value()),kind,factor);
+              }
               if(kind==reverse_index && _plot_spontaneous_emission) {
                 double norm_squared=0;
                 for(const auto& value:p.values)norm_squared+=std::norm(value);
@@ -1294,9 +1456,9 @@ void Kpm::solve_optics()
           });
         }
         on_root([&]{
-          if(k+1<points.size())return;
+          if(!adaptive && k+1<nodes.size())return;
           flush_records();
-          batch_scope.release();
+          if(!adaptive)batch_scope.release();
           if(device_sums.active) {
             kpm::PhaseTimer optical_time(kpm::OpticalWall);
             for(int kind=0;kind<3;++kind)if(need[kind]) {
@@ -1307,6 +1469,29 @@ void Kpm::solve_optics()
               kpm_optical_add(config.orders,1,moments.data(),sums[kind].data());
             }
             kpm_optical_gpu_end();device_sums.active=false;
+          }
+          if(adaptive && !fastcheb && !cpu_grid) {
+            // The aggregate table already contains the same filtered probes
+            // and polarization weights. Reconstruct only its low-order block;
+            // this guide needs neither another recurrence nor another M*M GEMM.
+            const int m=guide_options.moments;
+            std::vector<double> block(std::size_t(m)*m);
+            std::vector<double> density(std::size_t(guide_options.initial_bins)*guide_options.final_bins);
+            const double area=(o.valence[1]-o.valence[0])/guide_options.initial_bins*
+                ((o.conduction[1]-o.conduction[0])/guide_options.final_bins);
+            for(int kind=0;kind<3;++kind)if(need[kind]) {
+              for(int j=0;j<m;++j)std::copy_n(sums[kind].data()+std::size_t(j)*o.moments,m,
+                  block.data()+std::size_t(j)*m);
+              if(kpm_optical_reconstruct(m,guide_options.initial_bins,guide_options.final_bins,
+                  block.data(),guide_ai.data(),guide_af.data(),density.data()))
+                throw std::runtime_error("IAI low-order moment guide reconstruction failed.");
+              for(auto& value:density)value/=area;
+              const std::vector<double> empty;
+              for(int i=0;i<17;++i) {
+                const double photon=o.photon[0]+double(i)/16*(o.photon[1]-o.photon[0]);
+                guide_sums[kind][i+1]=photon_integrals(density,empty,guide_options,photon).first;
+              }
+            }
           }
           if(!_use_gpu && !fastcheb) {
             kpm::PhaseTimer cpu(kpm::OpticalCpu),optical_time(kpm::OpticalWall),validation(kpm::OpticalCpuValidation);
@@ -1343,6 +1528,114 @@ void Kpm::solve_optics()
             }
           }
         });
+        if(adaptive) {
+          std::vector<double> response;
+          on_root([&]{
+            response.assign(3*std::size_t(o.photon_points)+51,0);
+            const std::vector<double> empty;
+            const int net_kind=filled?bare_index:forward_index;
+            for(int i=0;i<o.photon_points;++i) {
+              if(fastcheb) {
+                for(int kind=0;kind<3;++kind)if(!densities[kind].empty())
+                  response[std::size_t(kind)*o.photon_points+i]=densities[kind][std::size_t(i)+1];
+              }else {
+                const double photon=o.photon[0]+double(i)/(o.photon_points-1)*(o.photon[1]-o.photon[0]);
+                const auto integral=photon_integrals(need_net?densities[net_kind]:empty,
+                    _plot_spontaneous_emission?densities[reverse_index]:empty,o,photon);
+                if(need_net)response[std::size_t(net_kind)*o.photon_points+i]=integral.first;
+                if(_plot_spontaneous_emission)response[std::size_t(reverse_index)*o.photon_points+i]=integral.second;
+              }
+            }
+            for(int kind=0;kind<3;++kind) {
+              if(!guide_sums[kind].empty()) {
+                // A signed net response is monitored separately from emission.
+                for(int i=0;i<17;++i) {
+                  double value=guide_sums[kind][i+1];
+                  if(kind==forward_index && reconstruct_net && need[reverse_index])
+                    value-=guide_sums[reverse_index][i+1];
+                  response[3*std::size_t(o.photon_points)+17*kind+i]=value/volume;
+                }
+              }
+            }
+          });
+          comm.broadcast(response);responses.push_back(std::move(response));
+        }
+      }
+      return responses;
+      };
+      if(!adaptive)compute_nodes(points);
+      else {
+        const auto width=3*std::size_t(o.photon_points)+51;
+        std::uint64_t cache_entries=343;
+        on_root([&]{
+          const double bytes=std::min(128.0*1048576,0.02*o.workspace_mb*1048576);
+          const double per_entry=sizeof(double)*double(width)+256;
+          if(343*per_entry>bytes)
+            throw std::runtime_error("optics.workspace_mb is too small for 343 cached IAI photon spectra; reduce the photon grid or increase workspace.");
+          cache_entries=std::uint64_t(std::min(double(o.k_max_points),std::floor(bytes/per_entry)));
+        });
+        comm.broadcast(cache_entries);
+        std::vector<kpm::AdaptiveK::Group> groups;
+        for(int kind=0;kind<3;++kind) {
+          groups.push_back({std::size_t(kind)*o.photon_points,std::size_t(o.photon_points),o.k_tolerance});
+          groups.push_back({3*std::size_t(o.photon_points)+17*kind,17,std::max(0.05,o.k_tolerance)});
+        }
+        const auto evaluate=[&](const std::vector<kpm::AdaptiveK::Point>& fractions){
+          std::vector<KPoint> nodes;nodes.reserve(fractions.size());
+          for(const auto& fraction:fractions)nodes.push_back(make_adaptive_point(fraction));
+          return compute_nodes(nodes);
+        };
+        for(;;) {
+          const auto remaining=std::size_t(o.k_max_points)-adaptive_evaluations;
+          if(remaining<343)throw SolveFailedException("IAI work limit exhausted while expanding spectral bounds; increase max_k_points.");
+          kpm::AdaptiveK integration(width,groups,remaining,o.k_max_depth,std::size_t(cache_entries),evaluate);
+          try {
+            adaptive_result=integration.run();
+            adaptive_evaluations+=adaptive_result.evaluations;
+            adaptive_hits+=adaptive_result.cache_hits;
+            break;
+          }catch(const kpm::AdaptiveK::BoundsChanged&) {
+            adaptive_evaluations+=integration.evaluations();
+            if(++adaptive_restarts>8)throw SolveFailedException("IAI spectral bounds did not stabilize after eight expansions.");
+            on_root([&]{
+              batch_scope.release();pending.clear();pending_bytes=0;
+              writer.reset();lock.reset();sources.clear();stored.clear();
+              history=OpticalHistory();guide_history=OpticalHistory();
+              fast_transform.reset();guide_transform.reset();cpu_grid.reset();
+              for(auto& filter:filters)filter.reset();
+              common_center=center=0.5*required_lower+0.5*required_upper;
+              common_half=half=0.575*(required_upper-required_lower);
+              if(!std::isfinite(center) || !std::isfinite(half) || half<=0)
+                throw std::runtime_error("Invalid expanded IAI spectral bounds.");
+              expand_bounds=0;refresh_first=true;first_evaluation=true;
+              saving=o.save_cache!="none";minimum_resolution=std::numeric_limits<double>::infinity();
+              maximum_resolution=relative_emission_mass=0;has_emission_operator=false;
+              Messages::info("KPM IAI: expanded spectral bounds with 15% headroom; restarting scale-dependent spectra with remaining work budget.");
+            });
+            comm.broadcast(expand_bounds);comm.broadcast(center);comm.broadcast(half);
+            if(o.auto_fermi && o.temperature>0)solve_equilibrium_fermi(points,volume,weight_sum,center,half);
+            prepare_scale();prepare_cache();prepare_sums();
+            on_root([&]{
+              batch_capacity=1;batches_configured=false;
+              if(!_use_gpu){configure_batches(0);batches_configured=true;}
+            });
+          }
+        }
+        on_root([&]{
+          batch_scope.release();
+          for(int kind=0;kind<3;++kind)if(!densities[kind].empty()) {
+            densities[kind].assign(std::size_t(o.photon_points)+1,0);
+            for(int i=0;i<o.photon_points;++i)
+              densities[kind][std::size_t(i)+1]=adaptive_result.value[std::size_t(kind)*o.photon_points+i];
+          }
+          std::ostringstream line;line<<"KPM IAI: "<<(adaptive_result.converged?"quadrature converged":"QUADRATURE NOT CONVERGED")
+              <<"; evaluated k-points = "<<adaptive_evaluations<<"; reused samples = "<<adaptive_hits
+              <<"; spectral-bound restarts = "<<adaptive_restarts<<"; relative tolerance = "<<o.k_tolerance;
+          if(!adaptive_result.converged)line<<"; reason = "<<adaptive_result.reason;
+          Messages::info(line.str());
+          if(!adaptive_result.converged)Messages::info("WARNING: IAI outputs contain the last complete quadrature rule, with convergence=false. Increase max_k_points/max_depth or relax relative_tolerance.");
+
+        });
       }
       restore_h();
     }catch(...) {
@@ -1353,14 +1646,33 @@ void Kpm::solve_optics()
       std::rethrow_exception(failure);
     }
   }
-  history=OpticalHistory();
+  history=OpticalHistory();guide_history=OpticalHistory();guide_transform.reset();
   const bool cpu_grid_used=bool(cpu_grid);cpu_grid.reset();
   std::vector<double>().swap(moments);
   on_root([&]{
+    if(adaptive) {
+      if(adaptive_result.error.empty()) {
+        adaptive_result.error.assign(3*std::size_t(o.photon_points),0);
+        Messages::info("KPM IAI: analytically empty occupations; no k quadrature required.");
+      }
+      std::ofstream out(directory+"/kpm_optics_k_quadrature.dat");
+      if(!out)throw std::runtime_error("Cannot write kpm_optics_k_quadrature.dat.");
+      out.exceptions(std::ios::badbit|std::ios::failbit);
+      out<<std::setprecision(16)<<"# IAI k quadrature of finite-M, fixed-probe spectra; errors exclude stochastic and Jackson errors.\n"
+          <<"# converged: "<<(adaptive_result.converged?"true":"false")
+          <<"\n# evaluated_k_points: "<<adaptive_evaluations<<"\n# cache_hits: "<<adaptive_hits
+          <<"\n# columns: E_photon_eV bare_error net_error emission_error [velocity_density_per_eV]\n";
+      for(int i=0;i<o.photon_points;++i) {
+        out<<o.photon[0]+double(i)/(o.photon_points-1)*(o.photon[1]-o.photon[0]);
+        for(int kind=0;kind<3;++kind)out<<' '<<adaptive_result.error[std::size_t(kind)*o.photon_points+i];
+        out<<'\n';
+      }
+      out.close();
+    }
     const double di=(o.valence[1]-o.valence[0])/o.initial_bins,df=(o.conduction[1]-o.conduction[0])/o.final_bins;
     const auto diagnose=[&](const std::vector<double>& data,const std::string& label,bool signed_density=false){
       std::size_t negative=0;double minimum=0,maximum=0,negative_mass=0,absolute_mass=0;
-      const auto begin=data.begin()+((fastcheb && !data.empty())?1:0);
+      const auto begin=data.begin()+((photon_output && !data.empty())?1:0);
       for(auto it=begin;it!=data.end();++it) {
         const double value=*it;
         if(!std::isfinite(value))throw std::runtime_error("Non-finite "+label+" transition density.");
@@ -1408,6 +1720,9 @@ void Kpm::solve_optics()
       out<<"# Independent-electron interband KPM; energies in eV; no extra spin degeneracy factor.\n"
          <<"# method: "<<o.method<<(fastcheb?" (experimental finite-frequency extension)":"")<<"\n"
          <<"# num_energy_bins: "<<o.initial_bins<<' '<<o.final_bins<<"\n";
+      if(adaptive)out<<"# k_quadrature: nested_IAI_G3_K7; common probes; broadened auxiliary spectra\n"
+          <<"# k_quadrature_converged: "<<(adaptive_result.converged?"true":"false")
+          <<"\n# k_relative_tolerance: "<<o.k_tolerance<<"\n# k_evaluations: "<<adaptive_evaluations<<"\n";
       if(fastcheb)out<<"# quadrature: exact overlaps of constant vector bin averages\n"
           <<"# common_energy_step_eV: "<<std::min((o.valence[1]-o.valence[0])/o.initial_bins,
               (o.conduction[1]-o.conduction[0])/o.final_bins)
@@ -1471,7 +1786,7 @@ void Kpm::solve_optics()
       }
       for(int i=0;i<o.photon_points;++i) {
         const double photon=o.photon[0]+(double(i)/(o.photon_points-1))*(o.photon[1]-o.photon[0]);
-        const auto integrals=fastcheb?std::make_pair(net.empty()?0.0:net[std::size_t(i)+1],
+        const auto integrals=photon_output?std::make_pair(net.empty()?0.0:net[std::size_t(i)+1],
             emission_density.empty()?0.0:emission_density[std::size_t(i)+1]):
             photon_integrals(net,_plot_spontaneous_emission?emission_density:empty,o,photon);
         const double emission_integral=integrals.second;
@@ -1500,6 +1815,7 @@ void Kpm::solve_optics()
     if(_plot_optical_absorption)outputs+=" kpm_optical_absorption.dat";
     if(_plot_spontaneous_emission)outputs+=" kpm_spontaneous_emission.dat";
     if(_plot_optical_gain)outputs+=" kpm_optical_gain.dat";
+    if(adaptive)outputs+=" kpm_optics_k_quadrature.dat";
     Messages::info("KPM optics outputs:"+outputs);
     Messages::info("KPM optics completed in "+std::to_string(std::chrono::duration<double>(
         std::chrono::steady_clock::now()-started).count())+" s.");

@@ -8,7 +8,9 @@ struct OpticalOptions {
   std::array<double,2> valence{},conduction{},photon{};
   std::array<double,3> polarization{1,0,0};
   bool isotropic=true,ground_state=true,auto_fermi=false,fermi_probes_explicit=false;
-  bool workspace_auto=true,block_auto=true;
+  bool workspace_auto=true,block_auto=true,adaptive_k=false;
+  double k_tolerance=0.02;
+  int k_max_points=4096,k_max_depth=12;
   int fermi_probes=8,fermi_max_steps=512;
   double ionized_doping=0,fermi_tolerance=1e-6,density_tolerance=1e-3;
   double electron_density=0,hole_density=0,log_electron_density=0,log_hole_density=0;

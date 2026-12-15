@@ -811,6 +811,101 @@ The background-index approximation excludes excitons, phonon-assisted
 transitions, cavities, extraction and local-field corrections.
 This is an independent-particle interband spectrum, not a full PL model.
 
+Adaptive optical k integration (experimental)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Photon spectra can use nested iterated adaptive integration (IAI), following
+the integration strategy of [KPMIAI]_. Enable it inside the optics block::
+
+  optics
+  {
+    # Keep the existing windows, occupations and Solver settings.
+    k-sampling
+    {
+      method = iai
+      relative_tolerance = 0.02
+      max_k_points = 4096
+      max_depth = 12
+    }
+  }
+
+The default is ``method = fixed``, which retains the module's configured
+integration grid. This optical-only block does not change DOS, spectral
+functions or unfolding. IAI supports photon absorption, gain and spontaneous
+emission with either optical solver on CPU or CUDA. The full
+``optical_transitions`` energy-energy map currently requires fixed sampling.
+
+IAI integrates the full primitive reciprocal parallelepiped in fractional
+coordinates, with unit normalized measure and no spatial symmetry reduction.
+It nests adaptive one-dimensional Gauss(3)/Kronrod(7) rules in the three
+coordinates. Every sampled k evaluates all requested photon energies and
+polarizations together; all photon outputs share that adaptive computation.
+The first complete rule uses 343 k points. A small fixed bounds prepass is
+additional work. This can cost more than an intentionally coarse uniform
+grid; the intended comparison is at the same converged spectral accuracy.
+
+``relative_tolerance`` defaults to 0.02 and must lie in [1e-8,1). For each
+requested spectrum, the maximum estimated photon-transition-density error
+must be below this fraction of that spectrum's maximum absolute integrated
+value. Net absorption and emission have independent scales, so absorption
+cannot hide a weak thermal-emission response. This is a whole-spectrum
+maximum-norm criterion, not a relative accuracy guarantee for each weak bin
+or for the final frequency-dependent optical prefactors. Inner quadrature
+errors are propagated through the outer rules.
+
+``max_k_points`` defaults to 4096 (range 343--10000000) and bounds attempted
+optical sample evaluations, including recomputation after cache eviction or
+spectral-bound expansion. ``max_depth`` defaults to 12 (range 1--24) per
+one-dimensional interval. Exhaustion retains the last complete covering
+quadrature and explicitly reports ``QUADRATURE NOT CONVERGED``; output
+headers then contain ``k_quadrature_converged: false``. An insufficient
+budget to complete a new spectral-scale restart produces an error.
+
+A second, broader response guides refinement to reduce the risk of missing
+narrow transitions between nodes. It uses Jackson order min(M,64), at most
+64 bins per energy axis, 17 photon nodes, and the same population filters
+and probes. Its independent relative quadrature tolerance is max(0.05,
+relative_tolerance). CPU FastCheb/exact-grid batches and uncached small-H CUDA FastCheb project
+the already computed histories for this guide, with no second recurrence.
+CUDA retains separate main/guide FFT plans. Full two-energy tables supply
+their low-order moment block, without repeating the recurrence or large
+moment contraction. The remaining streaming/cache paths use a short CPU
+guide recurrence after the main record or batch completes. This is a KPM
+adaptation of auxiliary integration, not the paper's Green-function
+auxiliary or a rigorous peak-exclusion guarantee.
+
+Random probes are identical across k for a given seed/polarization, making
+the finite-probe integrand smooth enough for adaptive quadrature. Converge
+probe count separately and vary seeds to assess stochastic uncertainty.
+IAI's quadrature error excludes probe noise, occupation-filter error,
+Jackson broadening and energy-bin discretization. The published small-
+broadening performance estimates for Green-function integrands do not
+establish a KPM speedup.
+
+Spectral bounds are checked at every new k. If the enclosing interval needs
+expansion, all scale-dependent quadrature values, plans, filters and staged
+cache records are discarded and the calculation restarts on the enlarged
+common interval. At most eight expansions are allowed, and they share the
+same work budget. This avoids mixing different finite-M kernels across k.
+Automatic Fermi neutrality, when requested, still uses the independently
+configured fixed module k grid and needs its own k-convergence check.
+
+A bounded in-memory LRU cache reuses photon samples; it uses at most the
+smaller of 128 MiB and 2% of the optical workspace and must hold at least
+343 spectra. IAI disk records have their own common-probe signature and
+files ``kpm_optics_iai_fastcheb_cache.bin`` or ``kpm_optics_iai_cache.bin``.
+Fixed-grid cache files retain their existing formats. Per-record disk
+caching retains the existing moment/history fallback rules, which can be
+slower than the uncached CPU grouped/grid path.
+
+``kpm_optics_k_quadrature.dat`` reports the convergence flag, evaluation
+count, cache hits and per-photon estimated errors for bare, net and reverse
+transition densities. Units are (m/s)^2/(m^3 eV). The bare column controls
+filled-VB absorption; a zero unused column carries no convergence claim.
+For an analytically empty response, no quadrature is needed and the
+ordinary output is zero. Compare IAI against a converged fixed-grid run,
+then tighten tolerance and check probes/moments/energy bins independently.
+
 FastCheb photon contraction
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1281,9 +1376,8 @@ Energy/photon grid refinement alone cannot remove Jackson tails. Fermi-root
 tolerances do not remove probe noise. No default parameter set guarantees
 a converged band gap or optical onset.
 
-Project follow-up: after validating the optical algorithms, return to
-k-sampling convergence. That study is deferred while the optical
-implementation and its benchmarks are being established.
+Experimental optical IAI supplies an optional k-convergence diagnostic;
+fixed-grid and stochastic convergence checks remain necessary.
 
 Existing inputs
 ---------------
@@ -1338,3 +1432,8 @@ References
 .. [KPMSLQ] S. Ubaru, J. Chen and Y. Saad, *Fast Estimation of tr(f(A)) via
    Stochastic Lanczos Quadrature*, SIAM J. Matrix Anal. Appl. 38, 1075 (2017).
    https://doi.org/10.1137/16M1104974
+
+.. [KPMIAI] L. Van Muñoz, J. Kaye, A. Barnett and S. Beck,
+   *High-order and adaptive optical conductivity calculations using Wannier
+   interpolation*, Phys. Rev. B 111, 195162 (2025).
+   https://doi.org/10.1103/PhysRevB.111.195162
