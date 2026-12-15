@@ -1,6 +1,6 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
-! Two-energy CPU extensions. Keep OpticalKpm.f90 byte-identical to 14ab2172
-! for the FastCheb CPU reference path. These routines retain the HEAD formulas.
+! Two-energy CPU bin contraction and bounded-memory streaming helpers.
+! Shared probe recurrences and moment contractions are in OpticalKpm.f90.
 
 recursive subroutine kpm_local_filter_work(n,hr,hc,hv,count,coeff,x,y,b)
   use, intrinsic :: iso_c_binding
@@ -69,50 +69,6 @@ recursive subroutine kpm_local_filter_work(n,hr,hc,hv,count,coeff,x,y,b)
 !$omp end parallel
   y=b(:,a)
 end subroutine
-
-function kpm_optical_cpu_two_energy_contract(rows,leading,orders,alpha,left,right,total) result(status) bind(C)
-  use, intrinsic :: iso_c_binding
-  implicit none
-  integer(c_int) :: status
-  integer(c_int),value :: rows,leading,orders
-  real(c_double),value :: alpha
-  real(c_double),intent(in) :: left(leading,*),right(leading,*)
-  real(c_double),intent(inout) :: total(orders,orders)
-  integer :: workers,tile,first,count
-  interface
-    function kpm_blas_outer_threads() result(threads) bind(C)
-      import c_int
-      integer(c_int) :: threads
-    end function
-  end interface
-  workers=min(kpm_blas_outer_threads(),max(1,(orders+63)/64))
-  tile=orders
-  if(workers>1)tile=64*((1+(orders-1)/workers+63)/64)
-!$omp parallel do schedule(static) private(count) num_threads(workers) if(workers>1)
-  do first=1,orders,tile
-    count=min(tile,orders-first+1)
-    call dgemm('T','N',orders,count,rows,alpha,left,leading,right(1,first),leading, &
-        1.0_c_double,total(1,first),orders)
-  end do
-!$omp end parallel do
-  status=0
-end function
-
-function kpm_optical_cpu_validate_vectors(count,left,right) result(status) bind(C)
-  use, intrinsic :: iso_c_binding
-  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-  implicit none
-  integer(c_int) :: status
-  integer(c_size_t),value :: count
-  real(c_double),intent(in) :: left(*),right(*)
-  integer(c_size_t) :: i
-  status=0
-!$omp parallel do simd schedule(static) reduction(max:status) if(count>=32768)
-  do i=1,2*count
-    if(.not.ieee_is_finite(left(i)) .or. .not.ieee_is_finite(right(i)))status=3
-  end do
-!$omp end parallel do simd
-end function
 
 function kpm_optical_cpu_validate(count,values) result(status) bind(C)
   use, intrinsic :: iso_c_binding

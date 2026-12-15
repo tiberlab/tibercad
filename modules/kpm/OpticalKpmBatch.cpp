@@ -6,6 +6,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -46,6 +47,7 @@ class History {
   std::size_t count=0;
  public:
   explicit History(std::size_t size):count(size) {
+    if(!count)return;
     values=allocator.allocate(count);
 #pragma omp parallel for schedule(static)
     for(std::size_t i=0;i<count;++i)::new(static_cast<void*>(values+i)) Z;
@@ -74,9 +76,38 @@ struct Buffers {
     return n==dim && m==count && r==probes && capacity==cap && fast==photon;
   }
 };
+// Integer classification avoids changing floating-point state or using fast
+// math. memcpy preserves aliasing rules and allows vectorized binary64 loads.
+// Other double representations retain the standard classifier.
+inline unsigned non_finite(const double& value) {
+  if(std::numeric_limits<double>::is_iec559 && sizeof(double)==sizeof(std::uint64_t) &&
+      std::numeric_limits<double>::digits==53 && std::numeric_limits<double>::max_exponent==1024) {
+    std::uint64_t bits=0;
+    std::memcpy(&bits,&value,std::min(sizeof(bits),sizeof(value)));
+    const std::uint64_t exponent=UINT64_C(0x7ff0000000000000);
+    return (bits&exponent)==exponent;
+  }
+  return !std::isfinite(value);
+}
 thread_local std::unique_ptr<Buffers> storage;
 }
+extern "C" int kpm_optical_cpu_validate_history(std::size_t count,const void* left,const void* right) {
+  if(!count)return 0;
+  if(!left || !right || count>std::numeric_limits<std::size_t>::max()/(2*sizeof(double)) ||
+      count>std::uint64_t(std::numeric_limits<long long>::max()/2))return 1;
+  kpm::PhaseTimer cpu(kpm::OpticalCpu),validation(kpm::OpticalCpuValidation);
+  (void)cpu;(void)validation;
+  const auto* a=reinterpret_cast<const double*>(left);
+  const auto* b=reinterpret_cast<const double*>(right);
+  unsigned invalid=0;
+#pragma omp parallel for simd schedule(static) reduction(|:invalid) if(count>=32768)
+  for(std::size_t i=0;i<2*count;++i)
+    invalid|=non_finite(a[i])|non_finite(b[i]);
+  kpm_profile_count(kpm::OpticalCpuHistoryValues,static_cast<long long>(2*count));
+  return invalid?3:0;
+}
 extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace_mb,int fast,int weights) {
+  if(fast<0 || fast>2)return 1;
   if(n<1 || m<2 || r<1 || !std::isfinite(workspace_mb) || workspace_mb<=0)return 1;
   const int workers=cpu_threads();
   auto desired=std::max(2LL,2*((static_cast<long long>(workers)+r-1)/r));
@@ -90,7 +121,22 @@ extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace
   const double budget=(fast?0.2:0.85)*workspace_mb*1048576.0;
   const auto max_blas=std::numeric_limits<int>::max()/2/n/r;
   if(max_blas<2 || budget<batch_bytes(n,m,r,2))return 1;
-  const int capacity=int(std::min({double(desired),double(max_blas),std::floor(budget/batch_bytes(n,m,r,1))}));
+  int capacity=int(std::min({double(desired),double(max_blas),std::floor(budget/batch_bytes(n,m,r,1))}));
+  if(fast==2 && n<8LL*workers) {
+    // Histories are large and recurrence costs dominate short rows. Do not
+    // enlarge them solely to satisfy a BLAS row target. Prefer complete CPU
+    // waves, avoiding a nearly empty last wave (e.g. R not dividing threads).
+    int best=capacity;
+    long long best_waves=(1LL*capacity*r+workers-1)/workers;
+    for(int candidate=2;candidate<capacity;++candidate) {
+      if(1LL*candidate*r<workers && 1LL*capacity*r>=workers)continue;
+      const long long waves=(1LL*candidate*r+workers-1)/workers;
+      if(waves*best<best_waves*candidate || (waves*best==best_waves*candidate && candidate>best)) {
+        best=candidate;best_waves=waves;
+      }
+    }
+    capacity=best;
+  }
   return capacity;
 }
 extern "C" void kpm_optical_cpu_batch_release(){storage.reset();}
@@ -101,6 +147,7 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
   try {
     if(n<1 || m<2 || r<1 || capacity<2 || count<1 || count>capacity ||
         !records || !consume || capacity>std::numeric_limits<int>::max()/2/n/r)return 6;
+    if(photon<0 || photon>2 || (photon==2 && !prepare))return 6;
     const bool fast=photon!=0;
     if(!std::isfinite(workspace_mb) || workspace_mb<=0)return 6;
     if(batch_bytes(n,m,r,capacity)>(fast?0.2:0.85)*workspace_mb*1048576.0)return 6;
@@ -165,6 +212,10 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
       throw std::runtime_error("Cannot allocate optical CPU probe workspace");
     for(int task=0;task<tasks;++task)if(!std::isfinite(b.mass[task]))
       throw std::runtime_error("Non-finite optical CPU batch trace norm");
+    // FastCheb validates its record view while preparing FFT input.
+    // Two-energy moment/grid modes validate the complete batch here.
+    if(photon!=1 && kpm_optical_cpu_validate_history(std::size_t(pitch)*m,b.left.data(),b.right.data()))
+      throw std::runtime_error("Non-finite optical CPU recurrence history");
     if(fast && prepare)prepare(count,int(stride),b.left.data(),b.right.data(),prepare_state);
     if(!fast) {
       kpm::PhaseTimer cpu(kpm::OpticalCpu),contract(kpm::OpticalCpuContract);
@@ -196,7 +247,7 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
           auto* target=totals[kind];const double old_mass=target[0];
           const int status=kpm_optical_cpu_contract(2*int(stride)*(end-first),2*pitch,m,scale/r,
               b.left.data()+std::size_t(first)*stride,b.right.data()+std::size_t(first)*stride,target);
-          if(status)throw std::runtime_error("Non-finite grouped CPU optical moments");
+          if(status || !std::isfinite(target[0]))throw std::runtime_error("Non-finite grouped CPU optical moments");
           target[0]=old_mass+mass;
           if(!std::isfinite(target[0]))throw std::runtime_error("Non-finite grouped CPU trace mass");
           kpm_profile_count(kpm::OpticalCpuContractionGroups,1);

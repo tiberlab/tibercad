@@ -1009,17 +1009,11 @@ void Kpm::solve_optics()
       std::size_t pending_bytes=0;
       const double queue_budget=(_use_gpu?0.1:0.05)*o.workspace_mb*1048576.0;
       struct BatchScope {
-        bool active=false,gpu=false,fast=false;
-        void release(){
-          if(!active)return;
-          if(gpu)kpm_optical_gpu_batch_release();
-          else if(fast)kpm_optical_cpu_batch_release();
-          else kpm_optical_cpu_two_energy_batch_release();
-          active=false;
-        }
+        bool active=false,gpu=false;
+        void release(){if(active){if(gpu)kpm_optical_gpu_batch_release();else kpm_optical_cpu_batch_release();active=false;}}
         ~BatchScope(){release();}
       } batch_scope;
-      batch_scope.gpu=_use_gpu;batch_scope.fast=fastcheb;
+      batch_scope.gpu=_use_gpu;
       const auto update_mass=[&](const PendingOptical& job,double mean) {
         if(job.kind!=reverse_index || !_plot_spontaneous_emission)return;
         double norm_squared=0;for(const auto& v:job.p.values)norm_squared+=std::norm(v);
@@ -1092,14 +1086,10 @@ void Kpm::solve_optics()
             kpm_optical_gpu_batch(dimension,o.moments,o.probes,batch_capacity,int(pending.size()),
                 records.data(),o.workspace_mb,fastcheb?fast_transform->gpu_data(true,true):nullptr,
                 callback,&consume,error.data(),int(error.size())):
-            (fastcheb?
-              kpm_optical_cpu_batch(dimension,o.moments,o.probes,batch_capacity,int(pending.size()),
-                  records.data(),o.workspace_mb,1,targets.data(),
-                  cpu_prepare_callback,&cpu_prepare,cpu_callback,&cpu_consume,error.data(),int(error.size())):
-              kpm_optical_cpu_two_energy_batch(dimension,o.moments,o.probes,batch_capacity,int(pending.size()),
-                  records.data(),o.workspace_mb,cpu_grid?2:0,targets.data(),
-                  cpu_grid?cpu_prepare_callback:nullptr,&cpu_prepare,cpu_callback,&cpu_consume,
-                  error.data(),int(error.size())));
+            kpm_optical_cpu_batch(dimension,o.moments,o.probes,batch_capacity,int(pending.size()),
+                records.data(),o.workspace_mb,cpu_grid?2:(fastcheb?1:0),targets.data(),
+                (fastcheb || cpu_grid)?cpu_prepare_callback:nullptr,&cpu_prepare,cpu_callback,&cpu_consume,
+                error.data(),int(error.size()));
         if(status==6) {
           // No contraction/callback has run: replay every queued record exactly
           // once through the serial path after returning the batch allocation.
@@ -1139,11 +1129,9 @@ void Kpm::solve_optics()
             (!_use_gpu || (dimension<=64 && (fastcheb || device_sums.active)))) {
           batch_capacity=_use_gpu?
               kpm_optical_gpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0,maximum_row):
-              (fastcheb?
-                kpm_optical_cpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,1,
-                    int(std::count(need.begin(),need.end(),true))):
-                kpm_optical_cpu_two_energy_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,cpu_grid?2:0,
-                    int(std::count(need.begin(),need.end(),true))));
+              kpm_optical_cpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,
+                  cpu_grid?2:(fastcheb?1:0),
+                  int(std::count(need.begin(),need.end(),true)));
           if(cpu_grid)batch_capacity=std::min(batch_capacity,cpu_grid->rows_limit()/dimension/o.probes);
           batch_capacity=std::max(1,batch_capacity);
           // Do not reserve a full batch for a smaller requested mesh.
@@ -1265,7 +1253,7 @@ void Kpm::solve_optics()
                   if(cpu_grid) {
                     // A serial tile uses the history fraction of workspace.
                     // Release an earlier completed batch before allocating it.
-                    kpm_optical_cpu_two_energy_batch_release();
+                    kpm_optical_cpu_batch_release();
                     moments[0]=cpu_grid->stream(h,p,*filter,seed,o.probes,factor,sums[kind].data());
                     record_reduced=true;
                   }else status=fastcheb?fast_photon_record(*fast_transform,history,directory,h,p,o,*filter,

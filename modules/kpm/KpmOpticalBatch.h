@@ -24,22 +24,15 @@ extern "C" {
 // Check both complex histories without modifying values; profile validation separately.
 int kpm_optical_cpu_validate_history(std::size_t count,const void* left,const void* right);
 // Status 6 requests the history-backed path before any record is accumulated.
-// Baseline CPU modes: 0 moment tables, 1 FastCheb. FastCheb retains the
-// complete 14ab2172 batch implementation; two-energy uses the API below.
-int kpm_optical_cpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int weights);
-// Mode 1 returns strided histories through callbacks. FastCheb validates
-// each record view while preparing FFT input, as in 14ab2172.
+// CPU modes: 0 grouped moment tables, 1 FastCheb, 2 exact two-energy grid.
+// Modes 1/2 return strided histories through callbacks; mode 2 requires prepare.
+// FastCheb validates its record view during FFT input preparation. Two-energy
+// validates the full batch before projection/contraction.
+int kpm_optical_cpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int mode,int weights);
 int kpm_optical_cpu_batch(int n,int orders,int probes,int capacity,int count,
-    const kpm::OpticalBatchRecord*,double workspace_mb,int fast,double* const* totals,
-    kpm::OpticalCpuPrepare,void*,kpm::OpticalCpuConsumer,void*,char* error,int error_size);
-void kpm_optical_cpu_batch_release();
-// Optimized two-energy CPU modes: 0 moment tables, 2 projected energy grid.
-// This backend has its own batch state and full-history validation pass.
-int kpm_optical_cpu_two_energy_batch_capacity(int n,int orders,int probes,double workspace_mb,int mode,int weights);
-int kpm_optical_cpu_two_energy_batch(int n,int orders,int probes,int capacity,int count,
     const kpm::OpticalBatchRecord*,double workspace_mb,int mode,double* const* totals,
     kpm::OpticalCpuPrepare,void*,kpm::OpticalCpuConsumer,void*,char* error,int error_size);
-void kpm_optical_cpu_two_energy_batch_release();
+void kpm_optical_cpu_batch_release();
 int kpm_optical_gpu_stream(int n,int orders,int probes,const kpm::OpticalBatchRecord*,
     double workspace_mb,const kpm::FastChebData*,double* trace_mass,char* error,int error_size);
 int kpm_optical_gpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int fast,int maximum_row);

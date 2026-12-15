@@ -1079,14 +1079,13 @@ end function
 ! Groups occupy contiguous rows within each shared order column.
 function kpm_optical_cpu_contract(rows,leading,orders,alpha,left,right,total) result(status) bind(C)
   use, intrinsic :: iso_c_binding
-  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
   integer(c_int) :: status
   integer(c_int),value :: rows,leading,orders
   real(c_double),value :: alpha
   real(c_double),intent(in) :: left(leading,*),right(leading,*)
   real(c_double),intent(inout) :: total(orders,orders)
-  integer :: workers,tile,first,count,i,j
+  integer :: workers,tile,first,count
   interface
     function kpm_blas_outer_threads() result(threads) bind(C)
       import c_int
@@ -1104,11 +1103,4 @@ function kpm_optical_cpu_contract(rows,leading,orders,alpha,left,right,total) re
   end do
 !$omp end parallel do
   status=0
-!$omp parallel do collapse(2) schedule(static) reduction(max:status)
-  do j=1,orders
-    do i=1,orders
-      if(.not.ieee_is_finite(total(i,j)))status=3
-    end do
-  end do
-!$omp end parallel do
 end function

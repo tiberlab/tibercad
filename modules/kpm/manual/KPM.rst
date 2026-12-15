@@ -1063,7 +1063,7 @@ provider/MPI work and result callbacks stay on the root thread. FFT and BLAS
 run after the recurrence team has joined, avoiding nested numerical teams.
 
 The CPU batch size follows the thread/probe ratio, workspace and BLAS index
-limits. FastCheb CPU retains the batch rule from commit 14ab2172:
+limits. FastCheb CPU sizes each resident batch using
 two times the number of records needed to cover the CPU probe team, capped by
 workspace and BLAS index limits. The exact two-energy grid path additionally
 prefers a smaller batch when it avoids an underfilled final CPU wave.
@@ -1122,37 +1122,19 @@ full batched contraction instead of repeated narrow calls when block sizing
 is automatic. Explicit CPU block sizes retain their contraction tile limit.
 Weighted CPU batched moments are normalized in DGEMM, avoiding a separate
 division pass.
-FastCheb CPU uses the complete reference sources from commit
-14ab2172a8a94b3f86291ac883f728e0158d699c: OpticalKpm.f90,
-OpticalKpmBatch.cpp and KpmFastCheb.h are kept byte-identical to that revision.
-This preserves the original filter/recurrence allocation, record/probe team,
-batch sizing, history layout, grouped/strided BLAS projection, OpenMP wrapper,
-FFT plans, validation and correlation. No deferred optical operator is used.
-FastCheb validates every history value during FFT input preparation; its
-validation time is included in projection/FFT/correlation. A zero separate
-validation subtime does not mean checks are disabled.
+Both optical methods use one shared driver and CPU batch implementation.
+Filtering and probe recurrences use probe-private workspace; larger systems
+retain row-parallel block recurrences. CPU batching reuses history storage
+and groups moment-table contractions by weight. Exact two-energy grid
+contraction and bounded-memory streaming are implemented in
+OpticalKpmTwoEnergy.f90 and avoid forming the full moment table when eligible.
 
-New two-energy CPU kernels and batch state live in OpticalKpmTwoEnergy.f90
-and OpticalKpmTwoEnergyBatch.cpp. Two-energy dispatches to separate batch,
-capacity and release entry points; its exact grid, streaming and grouped
-moment-contraction optimizations are retained. The original source units can
-therefore be compared directly to the reference without removing two-energy
-features. This source comparison is not a claim of identical generated machine
-code or a measured performance result.
-
-CPU FastCheb additionally dispatches to KpmFastChebCpu.cpp, a frozen copy of
-the complete optical driver and its anonymous-namespace helpers from the same
-reference commit. Only the member entry-point name differs. Initialization
-and automatic-Fermi routines are shared because their source is identical to
-the reference. This includes the original provider/queue work, matrix and
-history allocation, callbacks, batch preparation, fallback, reconstruction
-and output. The log announces ``complete 14ab2172 reference path``.
-Two-energy CPU and all GPU optics continue through KpmOptics.cpp, retaining
-their current optimizations. This dispatch introduces no input keyword.
-
-For oneMKL diagnostics, enable MKL_VERBOSE=1 for a diagnostic run to inspect
-the library version, DGEMM parameters and per-call reports. Disable verbose
-mode for timing comparisons: printing each BLAS call can change runtime.
+FastCheb retains grouped analytic-bin projection, strided record views when
+needed, reusable FFT plans and finite checks during FFT input preparation.
+Its validation time is included in projection/FFT/correlation; a zero
+separate validation subtime does not mean checks are disabled. Original
+occupation factors, random probes, positive trace norms and physical
+normalization apply to all execution paths.
 
 The two-energy CPU paths retain a separate contiguous OpenMP SIMD scan before
 projection or contraction. On IEEE binary64 it classifies exponent bits through
