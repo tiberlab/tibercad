@@ -1122,16 +1122,23 @@ full batched contraction instead of repeated narrow calls when block sizing
 is automatic. Explicit CPU block sizes retain their contraction tile limit.
 Weighted CPU batched moments are normalized in DGEMM, avoiding a separate
 division pass.
-CPU filtering, probe recurrences and row-block recurrences retain the
-implementation benchmarked in commit 14ab2172. Probe-private workspace is
-allocated locally, keeping the filter/compiler data layout of that version.
-FastCheb CPU also restores that version's complete projection/FFT pipeline:
-grouped projection when possible, strided record views otherwise, and validation
-of both components of every history value while preparing each record's FFT
-input. It performs no separate pre-projection history scan. This applies to
-resident batches, partial batches, standalone records and mapped histories.
-Validation is included in FastCheb projection/FFT/correlation time, as in the
-baseline; a zero separate validation subtime does not mean checks are disabled.
+FastCheb CPU uses the complete reference sources from commit
+14ab2172a8a94b3f86291ac883f728e0158d699c: OpticalKpm.f90,
+OpticalKpmBatch.cpp and KpmFastCheb.h are kept byte-identical to that revision.
+This preserves the original filter/recurrence allocation, record/probe team,
+batch sizing, history layout, grouped/strided BLAS projection, OpenMP wrapper,
+FFT plans, validation and correlation. No deferred optical operator is used.
+FastCheb validates every history value during FFT input preparation; its
+validation time is included in projection/FFT/correlation. A zero separate
+validation subtime does not mean checks are disabled.
+
+New two-energy CPU kernels and batch state live in OpticalKpmTwoEnergy.f90
+and OpticalKpmTwoEnergyBatch.cpp. Two-energy dispatches to separate batch,
+capacity and release entry points; its exact grid, streaming and grouped
+moment-contraction optimizations are retained. The original source units can
+therefore be compared directly to the reference without removing two-energy
+features. This source comparison is not a claim of identical generated machine
+code or a measured performance result.
 
 The two-energy CPU paths retain a separate contiguous OpenMP SIMD scan before
 projection or contraction. On IEEE binary64 it classifies exponent bits through

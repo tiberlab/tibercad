@@ -6,7 +6,7 @@ include $(topdir)/Make.common
 target := modules
 
 core := $(dll_prefix)tckpm_core$(shared_libext)
-core_objects := .$(ARCH)/KpmTiming$(obj-suffix) .$(ARCH)/ChebyshevKpm$(obj-suffix) .$(ARCH)/OpticalKpm$(obj-suffix) .$(ARCH)/OpticalKpmBatch$(obj-suffix)
+core_objects := .$(ARCH)/KpmTiming$(obj-suffix) .$(ARCH)/ChebyshevKpm$(obj-suffix) .$(ARCH)/OpticalKpm$(obj-suffix) .$(ARCH)/OpticalKpmBatch$(obj-suffix) .$(ARCH)/OpticalKpmTwoEnergy$(obj-suffix) .$(ARCH)/OpticalKpmTwoEnergyBatch$(obj-suffix)
 # The numeric core is linked by FC, so include the host C++ runtime explicitly.
 # Honor an explicit clang runtime choice; Darwin defaults to libc++.
 ifneq ($(filter -stdlib=libc++,$(CXXFLAGS)),)
@@ -26,7 +26,7 @@ installed_core := $(topdir)/$(ARCH)/modules/kpm/$(core)
 # an updated class layout can otherwise leave Kpm.o older than KpmOptics.o.
 # Invalidate the module's C++ objects together after local-header/config changes.
 # build_module always names C++ objects .o (independent of obj-suffix).
-cxx_objects := $(patsubst %.cpp,.$(ARCH)/%.o,$(filter-out KpmTiming.cpp OpticalKpmBatch.cpp,$(wildcard *.cpp)))
+cxx_objects := $(patsubst %.cpp,.$(ARCH)/%.o,$(filter-out KpmTiming.cpp OpticalKpmBatch.cpp OpticalKpmTwoEnergyBatch.cpp,$(wildcard *.cpp)))
 cxx_headers := $(wildcard *.h)
 cxx_header_stamp := .$(ARCH)/kpm-cxx-headers.stamp
 
@@ -66,6 +66,13 @@ $(cxx_header_stamp): $(cxx_headers) module.conf Makefile $(topdir)/Make.common $
 	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -fopenmp -c $< -o $@
 
 .$(ARCH)/OpticalKpm$(obj-suffix): OpticalKpm.f90 KpmTiming.fh Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
+	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -fopenmp -c $< -o $@
+
+# Keep optimized two-energy kernels out of the baseline FastCheb source units.
+.$(ARCH)/OpticalKpmTwoEnergyBatch$(obj-suffix): OpticalKpmTwoEnergyBatch.cpp KpmOpticalBatch.h KpmTiming.h KpmFastChebData.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
+	$(CXX) $(CXXFLAGS) -O3 -fopenmp $(core_cppflags) -c $< -o $@
+
+.$(ARCH)/OpticalKpmTwoEnergy$(obj-suffix): OpticalKpmTwoEnergy.f90 KpmTiming.fh Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
 	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -fopenmp -c $< -o $@
 
 $(core): $(core_objects)
