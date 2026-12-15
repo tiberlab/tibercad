@@ -22,7 +22,6 @@ extern "C" int kpm_optical_cpu_probe_work(int,const int*,const int*,const void*,
 extern "C" int kpm_optical_cpu_block(int,const int*,const int*,const void*,
     const int*,const int*,const void*,int,int,int,int,const double*,int,const double*,
     const void*,void*,void*,double*);
-extern "C" int kpm_optical_cpu_validate_vectors(std::size_t,const void*,const void*);
 extern "C" int kpm_optical_cpu_contract(int,int,int,double,const void*,const void*,double*);
 namespace {
 using Z=std::complex<double>;
@@ -83,13 +82,6 @@ extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace
   if(n<1 || m<2 || r<1 || !std::isfinite(workspace_mb) || workspace_mb<=0)return 1;
   const int workers=cpu_threads();
   auto desired=std::max(2LL,2*((static_cast<long long>(workers)+r-1)/r));
-  if(fast>1) {
-    // Reuse a large analytic basis across enough rows to amortize BLAS packing.
-    // This mode is requested only for analytic vector-to-bin projection.
-    const auto target=std::min(2LL*m,std::max(4096LL,256LL*workers));
-    const auto rows=2LL*n*r;
-    desired=std::max(desired,(target+rows-1)/rows);
-  }
   if(!fast) {
     // A longer reduction amortizes repeatedly reading/writing a large M*M
     // output. This is a geometry target, always bounded by actual memory.
@@ -100,7 +92,22 @@ extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace
   const double budget=(fast?0.2:0.85)*workspace_mb*1048576.0;
   const auto max_blas=std::numeric_limits<int>::max()/2/n/r;
   if(max_blas<2 || budget<batch_bytes(n,m,r,2))return 1;
-  const int capacity=int(std::min({double(desired),double(max_blas),std::floor(budget/batch_bytes(n,m,r,1))}));
+  int capacity=int(std::min({double(desired),double(max_blas),std::floor(budget/batch_bytes(n,m,r,1))}));
+  if(fast && n<8LL*workers) {
+    // Histories are large and recurrence costs dominate short rows. Do not
+    // enlarge them solely to satisfy a BLAS row target. Prefer complete CPU
+    // waves, avoiding a nearly empty last wave (e.g. R not dividing threads).
+    int best=capacity;
+    long long best_waves=(1LL*capacity*r+workers-1)/workers;
+    for(int candidate=2;candidate<capacity;++candidate) {
+      if(1LL*candidate*r<workers && 1LL*capacity*r>=workers)continue;
+      const long long waves=(1LL*candidate*r+workers-1)/workers;
+      if(waves*best<best_waves*candidate || (waves*best==best_waves*candidate && candidate>best)) {
+        best=candidate;best_waves=waves;
+      }
+    }
+    capacity=best;
+  }
   return capacity;
 }
 extern "C" void kpm_optical_cpu_batch_release(){storage.reset();}
@@ -175,16 +182,15 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
         }
       }
     }
+    if(std::any_of(b.status.begin(),b.status.begin()+tasks,[](int s){return s==3;}))
+      throw std::runtime_error("Non-finite optical CPU recurrence history");
     if(std::any_of(b.status.begin(),b.status.begin()+tasks,[](int s){return s!=0;}))
       throw std::runtime_error("Cannot allocate optical CPU probe workspace");
     for(int task=0;task<tasks;++task)if(!std::isfinite(b.mass[task]))
       throw std::runtime_error("Non-finite optical CPU batch trace norm");
-    {
-      kpm::PhaseTimer cpu(kpm::OpticalCpu),validation(kpm::OpticalCpuValidation);
-      (void)cpu;(void)validation;
-      if(kpm_optical_cpu_validate_vectors(std::size_t(pitch)*m,b.left.data(),b.right.data()))
-        throw std::runtime_error("Non-finite optical CPU recurrence history");
-    }
+    // Probe and row-block kernels validate every complex value as it is
+    // written. No second read of both N*R*M histories is needed.
+    kpm_profile_count(kpm::OpticalCpuFusedHistoryValues,2LL*pitch*m);
     if(fast && prepare)prepare(count,int(stride),b.left.data(),b.right.data(),prepare_state);
     if(!fast) {
       kpm::PhaseTimer cpu(kpm::OpticalCpu),contract(kpm::OpticalCpuContract);

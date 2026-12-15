@@ -347,8 +347,8 @@ public:
           w.left_coeff[std::size_t(r)*orders_+m]=a;
           w.right_coeff[std::size_t(r)*orders_+m]=b;
         }
-        if(!std::isfinite(a.real()) || !std::isfinite(a.imag()) ||
-           !std::isfinite(b.real()) || !std::isfinite(b.imag()))w.invalid=true;
+        if(!history_validated && (!std::isfinite(a.real()) || !std::isfinite(a.imag()) ||
+            !std::isfinite(b.real()) || !std::isfinite(b.imag())))w.invalid=true;
       }
       for(int r=0;r<count;++r) {
         if(direct_bins_) {

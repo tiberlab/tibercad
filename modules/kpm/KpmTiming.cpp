@@ -286,6 +286,10 @@ std::vector<std::string> kpm::timing_report() {
         <<", cooperative launches="<<counts[OpticalCooperativeLaunches]
         <<", FastCheb streaming records="<<counts[OpticalStreamRecords];result.push_back(s.str());
   }
+  if(counts[OpticalCpuFusedHistoryValues]) {
+    std::ostringstream s;s<<"KPM CPU history validation: fused with recurrence; complex values="
+        <<counts[OpticalCpuFusedHistoryValues];result.push_back(s.str());
+  }
   if(counts[OpticalCpuGridRecords]) {
     std::ostringstream s;s<<"KPM CPU exact two-energy grid: records="<<counts[OpticalCpuGridRecords]
         <<", streamed probes="<<counts[OpticalCpuGridStreamProbes];result.push_back(s.str());

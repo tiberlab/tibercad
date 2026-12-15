@@ -257,7 +257,8 @@ int fast_photon_record(kpm::FastCheb& transform,OpticalHistory& history,const st
           transform.gpu_data(first==0,first+batch==o.probes));
       if(!code && !gpu) {
         kpm::PhaseTimer fft(kpm::FastChebTransform);
-        transform.add(rows,left,right);
+        transform.add(rows,left,right,0,0,0,true);
+        kpm_profile_count(kpm::OpticalCpuFusedHistoryValues,2LL*rows*o.moments);
         kpm_profile_count(kpm::FastChebRows,rows);
       }
       return code;

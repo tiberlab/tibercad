@@ -1063,8 +1063,10 @@ provider/MPI work and result callbacks stay on the root thread. FFT and BLAS
 run after the recurrence team has joined, avoiding nested numerical teams.
 
 The CPU batch size follows the thread/probe ratio, workspace and BLAS index
-limits. Analytic vector-to-bin projection also targets enough rows to amortize
-packing and reuse of the shared basis. For explicit moment-table contractions,
+limits. Vector-to-bin paths target two waves of probe tasks, then prefer a
+smaller batch when it avoids an underfilled final CPU wave. They do not enlarge
+the history merely to meet a BLAS row target. For explicit moment-table
+contractions,
 the geometry target considers the requested weights and GEMM reduction rows.
 These heuristics remain bounded by workspace; they do not guarantee the fastest
 batch size for every BLAS library.
@@ -1120,11 +1122,18 @@ is automatic. Explicit CPU block sizes retain their contraction tile limit.
 Weighted CPU batched moments are normalized in DGEMM, avoiding a separate
 division pass.
 Probe workers reuse caller-owned recurrence and Clenshaw scratch across
-records, avoiding repeated allocation inside long occupation filters. Batched
-histories receive one contiguous finite-value validation before projection or
-contraction. FastCheb then skips its duplicate history scan. Uncached moment
-totals receive one final validation per weight rather than a full M*M scan
-after every grouped GEMM; cache-producing record tables keep their validation.
+records, avoiding repeated allocation inside long occupation filters. The
+recurrence uses explicit state columns rather than TARGET/pointer aliases.
+Both CPU probe and row-block kernels check every complex history value as it
+is stored, including both real and imaginary components. OpenMP reductions
+combine failures without a shared-flag race. This removes the separate full
+history read before projection; FastCheb also skips its duplicate history scan
+for CPU-generated vectors. Numerical failures abort rather than request an
+allocation fallback. The log counts values checked during recurrence; this cost
+is included in probe-vector time, not the separate validation subtime.
+Uncached moment totals receive one final validation per weight rather than a
+full M*M scan after every grouped GEMM; cache-producing record tables keep
+their validation.
 Additional timing separates probe vectors, GEMM, validation and exact two-energy
 bin projection. BLAS thread counts are reported when the library exposes a
 known query API.
