@@ -709,13 +709,15 @@ Physical and output settings in ``optics``:
      - Initial/final reconstruction bins. One integer uses the same count
        on both axes; each >= 2. M is the optical moment count.
        FastCheb derives a common step as the smaller requested bin width;
-       the wider window may therefore use more bins than requested.
+       the wider window may therefore use more bins than requested. Unused by TBPM.
 
 The default ``optics.Solver.method = auto`` selects FastCheb for photon
 spectra (absorption, gain and spontaneous emission), and ``two_energy``
 when the full ``optical_transitions`` map is requested. Explicit
 ``method = two_energy`` retains the general two-energy benchmark;
-``method = fastcheb`` requests the photon-only path. The finite-frequency
+``method = fastcheb`` requests the photon-only path. ``method = tbpm`` selects
+Chebyshev time propagation and Fourier reconstruction on CPU or CUDA.
+The finite-frequency
 FastCheb extension still requires the convergence checks below.
 
 Numerical settings in ``optics.Solver``:
@@ -729,10 +731,17 @@ Numerical settings in ``optics.Solver``:
      - Use
    * - ``method``
      - ``auto``
-     - Select by requested outputs, or explicitly ``two_energy`` / ``fastcheb``.
+     - Select by requested outputs, or explicitly ``two_energy`` / ``fastcheb`` / ``tbpm``.
    * - ``num_moments``
      - ``256``
      - Optical order, 2--46340; independent of scalar KPM order.
+   * - ``tbpm_broadening_eV``
+     - ``0`` (automatic)
+     - TBPM Gaussian energy standard deviation sigma; 0 uses pi*half_width/M.
+   * - ``tbpm_time_step_fs``
+     - ``0`` (automatic)
+     - TBPM time step in fs; 0 selects a Nyquist-safe step. Explicit values
+       must satisfy the shared spectral-bound and Gaussian-tail limit.
    * - ``num_random_vectors``
      - ``8``
      - Optical probes per k/channel; integer >= 1.
@@ -1084,6 +1093,108 @@ validation protocol, not a claim that those runs have been performed.
 .. [FastCheb2024] S. Gimenez de Castro et al.,
    *Fast Fourier-Chebyshev Approach to Real-Space Simulations of the Kubo Formula*,
    Phys. Rev. Lett. **132**, 076302 (2024), doi:10.1103/PhysRevLett.132.076302.
+
+TBPM time propagation
+---------------------
+
+Set ``optics.Solver.method = tbpm`` to compute absorption, gain and
+spontaneous emission by time propagation, following the general TBPM/Kubo
+approach of [TBPM2010]_. This implementation supports CPU OpenMP and CUDA.
+It uses the same Hamiltonian/velocity providers, occupations, normalized
+k/polarization weights and physical optical prefactors as the other solvers.
+The full ``optical_transitions`` energy-energy map is unavailable.
+Use fixed optical k-sampling; combining TBPM with IAI is currently rejected.
+
+For each occupation weight, let A and B be the initial/final polynomial
+amplitudes, including band separation, square-root occupation and interval
+window filters. For a random phase probe r, form a=A r and b=B^2 v a, then
+propagate both with U(tau)=exp(-i H tau), where tau=t/hbar. The sampled
+correlation is <a(tau)|v|b(tau)>. Both positive and negative time directions
+are evaluated and combined to retain real stochastic spectral weights.
+This avoids assuming that an individual finite-probe correlation already
+has exact trace symmetry. The positive trace mass is ||B v A r||^2.
+
+A Chebyshev/Bessel expansion applies each time step. A factorial majorant
+bounds its omitted coefficient tail with a total-run budget of 1e-13;
+the polynomial degree is independent of ``num_moments``. Common-center
+phases cancel in the correlation. Endpoint norms are checked against the
+initial propagated-vector norms (relative threshold 1e-7), without
+renormalizing the vectors. A failed check is an error.
+
+The Fourier integral uses a Gaussian time window exp[-(sigma*tau)^2/2].
+Consequently sigma is an energy standard deviation, with Gaussian FWHM
+2*sqrt(2*ln(2))*sigma. Automatic sigma=pi*half_width/M is a resolution
+heuristic, not a match to a finite-M two-energy Jackson kernel.
+Automatic time sampling places Nyquist above
+1.1*max(2*half_width+8*sigma, maximum_requested_photon_energy).
+The time range extends to at least 8/sigma; a radix-2 FFT grid of at least
+eight times the positive-time sample count is linearly interpolated onto the
+requested photon grid. Both backends use the same dt/(2*pi*R)
+normalization in tau units. Increasing photon output points alone does
+not increase time/Fourier resolution.
+
+``num_moments`` sets the Jackson interval-window filters, controls sharp
+occupation steps as before, and determines automatic sigma. Interval
+amplitudes W_M(H) occur on both trace legs, giving window weights W_M(H)^2.
+This approaches the declared sharp windows as M increases; at finite M
+it differs from the energy-bin integration in two_energy/FastCheb.
+Occupation amplitudes are the existing filters and enter squared exactly
+once per side of a transition. Gaussian and polynomial-window tails are
+preserved, including outside nominal window differences.
+``num_energy_bins`` and ``block_size`` do not control TBPM propagation.
+No diagonalization, moment-table contraction or vector-history disk
+backing is used.
+
+CPU work uses independent probe workers for small H and a persistent
+OpenMP row team for large H. CUDA keeps operator/vector workspaces and
+cuFFT plans resident across compatible records: small H uses one fused
+CTA per probe, while large H captures the fixed step in a CUDA Graph.
+Only scalar time correlations, not orbital-vector histories, are stored.
+Probe batching is bounded by the workspace, giving O(N*B+B*N_t+N_FFT)
+working storage plus operators and FFT-plan overhead. The CUDA workspace
+check also accounts for the resident CSR operators. Additional probes
+are accumulated before a single Fourier transform per record.
+
+TBPM retains the normal output filenames/columns and writes sigma, time
+step/sample count, FFT size and propagation order into headers and logs.
+Dedicated compute timings separate filter/propagation/correlation from
+window/FFT time. Its cache is ``kpm_optics_tbpm_cache.bin``, with a separate
+method signature containing moments, photon grid, both windows and time
+settings. It cannot consume two_energy/FastCheb records as TBPM records.
+
+Minimal change to an existing optical input::
+
+  optics
+  {
+    # Keep windows, refractive index and occupations.
+    Solver
+    {
+      method = tbpm
+      num_moments = 10000
+      num_random_vectors = 10
+      # Optional: tbpm_broadening_eV = 0.02
+      # Optional: tbpm_time_step_fs = 0   # automatic
+    }
+    k-sampling { method = fixed }
+  }
+
+For a benchmark, use identical fixed k grids, probes, seed, occupations,
+windows and polarization, separate output directories and no cache reads.
+First compare CPU/CUDA results, including forward-minus-reverse absorption,
+zero ground-state emission, finite-temperature emission and window edges.
+Include n<=64, 65<=n<1024, n>=1024 and a workspace-limited multi-batch run
+to exercise fused CUDA, graph CUDA and both CPU threading modes.
+Then compare with converged two_energy/FastCheb reference spectra at a
+common effective broadening; equal M does not imply equal broadening.
+At fixed explicit sigma, converge window order and reduce the time step
+independently. Compare integrated weights as well as near-edge shapes.
+These are validation instructions, not a claim that benchmarks/tests have
+been executed. No speedup is assumed merely from lower memory use.
+
+.. [TBPM2010] S. Yuan, H. De Raedt and M. I. Katsnelson,
+   *Modeling electronic structure and transport properties of graphene with
+   resonant scattering centers*, Phys. Rev. B **82**, 115448 (2010),
+   doi:10.1103/PhysRevB.82.115448.
 
 Cache and reproducibility
 -------------------------

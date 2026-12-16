@@ -326,6 +326,9 @@ std::vector<std::string> kpm::timing_report() {
     std::ostringstream s;s<<"KPM CUDA optical device accumulation: records="<<counts[OpticalDeviceRecords]
         <<", downloaded total tables="<<counts[OpticalDeviceTables];result.push_back(s.str());
   }
+  if(times[TbpmPropagation] || times[TbpmFourier])
+    line("KPM TBPM compute times (s, included in optical CPU/CUDA): ",
+        {{"filter/propagation/correlation",times[TbpmPropagation]},{"window/FFT",times[TbpmFourier]}});
   if(times[FastChebTransform])
     line("KPM FastCheb projection/FFT/correlation (included in optical/CUDA times): ",
         {{"seconds",times[FastChebTransform]},{"orbital/probe rows",double(counts[FastChebRows])}});

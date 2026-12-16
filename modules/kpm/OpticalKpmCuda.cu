@@ -7,6 +7,7 @@
 #include <cufft.h>
 #include "KpmFastChebData.h"
 #include "KpmOpticalBatch.h"
+#include "KpmTbpmCore.h"
 #include <string>
 #include <algorithm>
 #include <cstdint>
@@ -36,6 +37,8 @@ template<class T> struct Device {
   void put(const void* v,std::size_t n,cudaStream_t q) { if(n) cuda_check(cudaMemcpyAsync(p,v,n*sizeof(T),cudaMemcpyHostToDevice,q)); }
 };
 struct Matrix;
+struct TbpmBuffers;
+void release_tbpm(TbpmBuffers*);
 struct SmallBuffers;
 struct FastFFT;
 struct BatchBuffers;
@@ -43,6 +46,7 @@ struct StreamBuffers;
 struct Context {
   // One H per K, shared by polarization/occupation channels; never a k-grid cache.
   Matrix* hamiltonian=nullptr;
+  TbpmBuffers* tbpm=nullptr;
   SmallBuffers* small=nullptr;
   FastFFT* fast=nullptr;
   FastFFT* auxiliary_fast=nullptr;
@@ -1118,6 +1122,7 @@ void fast_cuda_add(Context& context,const kpm::FastChebData& d,int rows,
 }
 
 Context::~Context() {
+  release_tbpm(tbpm);
   delete streaming;
   delete batch;
   delete fast;
@@ -2054,3 +2059,323 @@ extern "C" double kpm_optical_cuda_memory_mb() {
   return double(free)/1048576.0;
 }
 extern "C" void kpm_optical_cuda_release_workspace() { release_context(); }
+
+// TBPM keeps only four propagated legs (+/- time, two vectors each), not
+// Chebyshev/time vector histories. Scalar correlations are retained for FFT.
+namespace {
+__global__ void tbpm_recur(CsrView h,CsrView p,int n,std::size_t count,const Z* x,
+    const Z* previous,Z* y,double a,double b,const Z* source,double c,bool momentum) {
+  const auto i=(std::size_t(blockIdx.x)*blockDim.x+threadIdx.x)/32;
+  const int lane=threadIdx.x&31;
+  if(i>=count)return;
+  const auto matrix=momentum?p:h;const int row=int(i%n);const auto base=i-row;
+  Z sum=make_cuDoubleComplex(0,0);
+  for(int k=matrix.rows[row]-1+lane;k<matrix.rows[row+1]-1;k+=32)
+    sum=cuCadd(sum,cuCmul(matrix.values[k],x[base+matrix.cols[k]-1]));
+  for(int shift=16;shift;shift/=2) {
+    sum.x+=__shfl_down_sync(0xffffffff,sum.x,shift);
+    sum.y+=__shfl_down_sync(0xffffffff,sum.y,shift);
+  }
+  if(!lane) {
+    sum.x*=a;sum.y*=a;
+    if(b!=0){sum.x+=b*previous[i].x;sum.y+=b*previous[i].y;}
+    if(source){sum.x+=c*source[i].x;sum.y+=c*source[i].y;}
+    y[i]=sum;
+  }
+}
+__global__ void tbpm_combine(std::size_t count,std::size_t leg_size,const Z* x,Z* y,
+    double re,double im,bool first) {
+  const auto i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  if(i<count) {
+    const auto c=make_cuDoubleComplex(re,i>=2*leg_size?-im:im);
+    const auto value=cuCmul(c,x[i]);
+    y[i]=first?value:cuCadd(y[i],value);
+  }
+}
+__global__ void tbpm_norm(int n,int count,const Z* x,double* norms,bool check,int* invalid) {
+  const int r=blockIdx.x;
+  __shared__ double sum[256];
+  double value=0;
+  for(int i=threadIdx.x;i<n;i+=blockDim.x) {
+    const auto z=x[std::size_t(r)*n+i];value+=z.x*z.x+z.y*z.y;
+  }
+  sum[threadIdx.x]=value;__syncthreads();
+  for(int d=128;d;d/=2){if(threadIdx.x<d)sum[threadIdx.x]+=sum[threadIdx.x+d];__syncthreads();}
+  if(!threadIdx.x) {
+    if(!check)norms[r]=sum[0];
+    else if(!isfinite(sum[0]) || fabs(sum[0]-norms[r])>1e-7*fmax(norms[r],1e-300))atomicExch(invalid,1);
+  }
+  (void)count;
+}
+__global__ void tbpm_measure(CsrView p,int n,int batch,int steps,int time,const Z* states,
+    Z* correlation,const double* mass) {
+  const int r=blockIdx.x;const auto leg_size=std::size_t(n)*batch;
+  __shared__ Z partial[256];Z value=make_cuDoubleComplex(0,0);
+  for(int i=threadIdx.x;i<n;i+=blockDim.x) {
+    Z vp=make_cuDoubleComplex(0,0),vm=vp;
+    for(int k=p.rows[i]-1;k<p.rows[i+1]-1;++k) {
+      vp=cuCadd(vp,cuCmul(p.values[k],states[leg_size+std::size_t(r)*n+p.cols[k]-1]));
+      vm=cuCadd(vm,cuCmul(p.values[k],states[3*leg_size+std::size_t(r)*n+p.cols[k]-1]));
+    }
+    const auto forward=cuCmul(cuConj(states[std::size_t(r)*n+i]),vp);
+    const auto backward=cuConj(cuCmul(cuConj(states[2*leg_size+std::size_t(r)*n+i]),vm));
+    value=cuCadd(value,cuCadd(forward,backward));
+  }
+  partial[threadIdx.x]=value;__syncthreads();
+  for(int d=128;d;d/=2){if(threadIdx.x<d)partial[threadIdx.x]=cuCadd(partial[threadIdx.x],partial[threadIdx.x+d]);__syncthreads();}
+  if(!threadIdx.x)correlation[std::size_t(r)*steps+time]=time?
+      make_cuDoubleComplex(0.5*partial[0].x,0.5*partial[0].y):make_cuDoubleComplex(mass[r],0);
+}
+struct TbpmOps {
+  using Value=Z;
+  CsrView h,p;int n;cudaStream_t q;int* invalid;
+  void zero(std::size_t count,Z* y){cuda_check(cudaMemsetAsync(y,0,count*sizeof(Z),q));}
+  void copy(std::size_t count,const Z* x,Z* y){cuda_check(cudaMemcpyAsync(y,x,count*sizeof(Z),cudaMemcpyDeviceToDevice,q));}
+  void recur(bool momentum,std::size_t count,const Z* x,const Z* previous,Z* y,
+      double a,double b,const Z* source,double c) {
+    tbpm_recur<<<unsigned((count+7)/8),256,0,q>>>(h,p,n,count,x,previous,y,a,b,source,c,momentum);
+    cuda_check(cudaGetLastError());
+  }
+  void combine(std::size_t count,std::size_t leg_size,const Z* x,Z* y,std::complex<double> c,bool first) {
+    tbpm_combine<<<unsigned((count+255)/256),256,0,q>>>(count,leg_size,x,y,c.real(),c.imag(),first);
+    cuda_check(cudaGetLastError());
+  }
+  void mass(int dimension,int batch,const Z* x,double* mass) {
+    tbpm_norm<<<batch,256,0,q>>>(dimension,batch,x,mass,false,invalid);cuda_check(cudaGetLastError());
+  }
+};
+struct TbpmSmallOps {
+  CsrView h,p;int n;
+  __device__ void copy(int count,const Z* x,Z* y) {
+    for(int i=threadIdx.x;i<count;i+=blockDim.x)y[i]=x[i];__syncthreads();
+  }
+  __device__ void zero(int count,Z* y) {
+    for(int i=threadIdx.x;i<count;i+=blockDim.x)y[i]=make_cuDoubleComplex(0,0);__syncthreads();
+  }
+  __device__ void recur(bool momentum,int count,const Z* x,const Z* previous,Z* y,
+      double a,double b,const Z* source,double c) {
+    const auto matrix=momentum?p:h;
+    for(int i=threadIdx.x;i<count;i+=blockDim.x) {
+      const int row=i%n,base=i-row;Z sum=make_cuDoubleComplex(0,0);
+      for(int k=matrix.rows[row]-1;k<matrix.rows[row+1]-1;++k)
+        sum=cuCadd(sum,cuCmul(matrix.values[k],x[base+matrix.cols[k]-1]));
+      sum.x*=a;sum.y*=a;
+      if(b!=0){sum.x+=b*previous[i].x;sum.y+=b*previous[i].y;}
+      if(source){sum.x+=c*source[i].x;sum.y+=c*source[i].y;}
+      y[i]=sum;
+    }__syncthreads();
+  }
+  __device__ void combine(int count,const Z* x,Z* y,Z c,bool first) {
+    for(int i=threadIdx.x;i<count;i+=blockDim.x) {
+      const auto value=cuCmul(i>=2*n?cuConj(c):c,x[i]);
+      y[i]=first?value:cuCadd(y[i],value);
+    }__syncthreads();
+  }
+  __device__ void filter(const Z* source,Z* output,const double* c,int orders,Z* scratch) {
+    auto *b1=scratch,*b2=scratch+n,*b0=scratch+2*n;
+    zero(2*n,b1);
+    for(int m=orders-1;m>=1;--m) {
+      recur(false,n,b1,b2,b0,2,-1,source,c[m]);auto* spare=b2;b2=b1;b1=b0;b0=spare;
+    }
+    recur(false,n,b1,b2,output,1,-1,source,c[0]);
+  }
+};
+// One CTA per probe avoids thousands of tiny launches for primitive cells.
+__global__ void tbpm_small(CsrView h,CsrView p,int n,int steps,int orders,const Z* coefficients,
+    const double* initial,int ni,const double* final,int nf,const double* wi,const double* wf,int nw,
+    const Z* seeds,Z* correlation,double* mass,int* invalid) {
+  __shared__ Z values[25*64];
+  __shared__ double norms[4];
+  auto* states=values;auto* scratch=values+20*n;
+  auto *temp=scratch+3*n,*other=scratch+4*n;
+  const int r=blockIdx.x;TbpmSmallOps ops{h,p,n};
+  ops.filter(seeds+std::size_t(r)*n,temp,wi,nw,scratch);
+  ops.filter(temp,states,initial,ni,scratch);
+  ops.recur(true,n,states,nullptr,states+n,1,0,nullptr,0);
+  ops.filter(states+n,temp,wf,nw,scratch);ops.filter(temp,other,final,nf,scratch);
+  if(!threadIdx.x) {
+    double sum=0;for(int i=0;i<n;++i)sum+=other[i].x*other[i].x+other[i].y*other[i].y;
+    mass[r]=sum;
+  }__syncthreads();
+  ops.filter(other,temp,final,nf,scratch);ops.filter(temp,states+n,wf,nw,scratch);
+  ops.copy(2*n,states,states+2*n);
+  if(!threadIdx.x)for(int leg=0;leg<4;++leg) {
+    double sum=0;for(int i=0;i<n;++i){const auto z=states[leg*n+i];sum+=z.x*z.x+z.y*z.y;}norms[leg]=sum;
+  }__syncthreads();
+  for(int t=0;t<steps;++t) {
+    for(int i=threadIdx.x;i<n;i+=blockDim.x) {
+      Z vp=make_cuDoubleComplex(0,0),vm=vp;
+      for(int k=p.rows[i]-1;k<p.rows[i+1]-1;++k) {
+        vp=cuCadd(vp,cuCmul(p.values[k],states[n+p.cols[k]-1]));
+        vm=cuCadd(vm,cuCmul(p.values[k],states[3*n+p.cols[k]-1]));
+      }
+      temp[i]=cuCadd(cuCmul(cuConj(states[i]),vp),cuConj(cuCmul(cuConj(states[2*n+i]),vm)));
+    }__syncthreads();
+    if(!threadIdx.x) {
+      Z sum=make_cuDoubleComplex(0,0);for(int i=0;i<n;++i)sum=cuCadd(sum,temp[i]);
+      correlation[std::size_t(r)*steps+t]=t?make_cuDoubleComplex(0.5*sum.x,0.5*sum.y):make_cuDoubleComplex(mass[r],0);
+    }__syncthreads();
+    if(t+1==steps)break;
+    auto *previous=values+4*n,*current=values+8*n,*next=values+12*n,*sum=values+16*n;
+    ops.copy(4*n,states,previous);ops.recur(false,4*n,states,nullptr,current,1,0,nullptr,0);
+    ops.combine(4*n,previous,sum,coefficients[0],true);
+    ops.combine(4*n,current,sum,coefficients[1],false);
+    for(int m=2;m<orders;++m) {
+      ops.recur(false,4*n,current,previous,next,2,-1,nullptr,0);
+      ops.combine(4*n,next,sum,coefficients[m],false);
+      auto* spare=previous;previous=current;current=next;next=spare;
+    }
+    ops.copy(4*n,sum,states);
+  }
+  if(!threadIdx.x)for(int leg=0;leg<4;++leg) {
+    double sum=0;for(int i=0;i<n;++i){const auto z=states[leg*n+i];sum+=z.x*z.x+z.y*z.y;}
+    if(!isfinite(sum) || fabs(sum-norms[leg])>1e-7*fmax(norms[leg],1e-300))atomicExch(invalid,1);
+  }
+}
+__global__ void tbpm_accumulate(int steps,int batch,int fft_size,const Z* values,Z* total) {
+  const int t=blockIdx.x*blockDim.x+threadIdx.x;if(t>=steps)return;
+  Z sum=make_cuDoubleComplex(0,0);
+  for(int r=0;r<batch;++r)sum=cuCadd(sum,values[std::size_t(r)*steps+t]);
+  total[t]=cuCadd(total[t],sum);(void)fft_size;
+}
+__global__ void tbpm_window(int steps,int fft_size,double sigma_dt,Z* values) {
+  const int t=blockIdx.x*blockDim.x+threadIdx.x;if(t>=steps)return;
+  const double u=sigma_dt*t,w=exp(-0.5*u*u);
+  const auto x=make_cuDoubleComplex(w*values[t].x,w*values[t].y);
+  values[t]=x;if(t)values[fft_size-t]=cuConj(x);
+}
+struct TbpmGraph {
+  cudaGraph_t graph=nullptr;cudaGraphExec_t executable=nullptr;
+  ~TbpmGraph(){if(executable)cudaGraphExecDestroy(executable);if(graph)cudaGraphDestroy(graph);}
+};
+struct TbpmBuffers {
+  int n,batch,steps,fft_size,filter_capacity,propagation_count;
+  std::unique_ptr<Matrix> p;
+  Device<Z> work,seeds,correlation,fft,propagation;
+  Device<double> filters,mass,norms;
+  Device<int> invalid;
+  std::unique_ptr<Device<char>> fft_work;
+  cufftHandle plan=0;std::size_t plan_bytes=0;
+  TbpmBuffers(int dimension,int capacity,const kpm::TbpmData& d,int coefficients,cudaStream_t q)
+      :n(dimension),batch(capacity),steps(d.steps),fft_size(d.fft_size),filter_capacity(coefficients),propagation_count(d.orders),
+       work(dimension<=64?0:25*std::size_t(dimension)*capacity),seeds(std::size_t(dimension)*capacity),
+       correlation(std::size_t(capacity)*d.steps),fft(d.fft_size),propagation(d.orders),
+       filters(coefficients),mass(capacity),norms(4*std::size_t(capacity)),invalid(1) {
+    fft_check(cufftCreate(&plan));
+    try {
+      fft_check(cufftSetAutoAllocation(plan,0));fft_check(cufftMakePlan1d(plan,d.fft_size,CUFFT_Z2Z,1,&plan_bytes));
+      fft_work.reset(new Device<char>(plan_bytes));fft_check(cufftSetWorkArea(plan,fft_work->p));
+      fft_check(cufftSetStream(plan,q));
+    }catch(...){cufftDestroy(plan);plan=0;throw;}
+  }
+  ~TbpmBuffers(){if(plan)cufftDestroy(plan);}
+  bool matches(int dimension,int capacity,const kpm::TbpmData& d,int coefficients)const {
+    return n==dimension && batch==capacity && steps==d.steps && fft_size==d.fft_size &&
+        filter_capacity>=coefficients && propagation_count>=d.orders;
+  }
+
+};
+void release_tbpm(TbpmBuffers* buffers){delete buffers;}
+}
+extern "C" int kpm_tbpm_cuda(int n,const kpm::OpticalBatchRecord* record,const kpm::TbpmData* data,
+    int probes,double workspace,void* spectrum,double* trace_mass,char* error,int error_size) {
+  try {
+    kpm::PhaseTimer whole(kpm::GpuWall),task(kpm::GpuWork),setup(kpm::GpuSetup);
+    auto& context=get_context();const auto q=context.stream;StreamFence fence{q,nullptr};
+    delete context.small;context.small=nullptr;
+    delete context.fast;context.fast=nullptr;
+    delete context.auxiliary_fast;context.auxiliary_fast=nullptr;
+    delete context.batch;context.batch=nullptr;
+    delete context.streaming;context.streaming=nullptr;
+    const auto& d=*data;const auto& r=*record;
+    // Keep at least 20% for matrices, coefficient arrays, plan workspace and driver allocations.
+    const double per_probe=16.0*((n<=64?1.0:26.0)*n+d.steps)+40;
+    const double fixed=32.0*d.fft_size+8.0*(r.ni+r.nf+2.0*d.window_orders)+4096;
+    const auto h_capacity=context.hamiltonian && context.hamiltonian->dimension==n?
+        std::max(r.hr[n]-1,context.hamiltonian->capacity):r.hr[n]-1;
+    const auto p_capacity=context.tbpm && context.tbpm->p && context.tbpm->p->dimension==n?
+        std::max(r.pr[n]-1,context.tbpm->p->capacity):r.pr[n]-1;
+    const double matrix_bytes=20.0*(double(h_capacity)+p_capacity)+8.0*(n+1.0);
+    const double available=0.8*workspace*1048576-fixed-matrix_bytes;
+    if(available<per_probe)throw std::runtime_error("TBPM CUDA workspace cannot hold one probe and Fourier grid.");
+    const int capacity=int(std::min(double(probes),std::floor(available/per_probe)));
+    const int filter_count=r.ni+r.nf+2*d.window_orders;
+    if(context.tbpm && !context.tbpm->matches(n,capacity,d,filter_count)){delete context.tbpm;context.tbpm=nullptr;}
+    if(!context.tbpm)context.tbpm=new TbpmBuffers(n,capacity,d,filter_count,q);
+    auto& b=*context.tbpm;
+    if(b.plan_bytes+16.0*b.fft_size+per_probe*capacity+8.0*filter_count+matrix_bytes>workspace*1048576)
+      throw std::runtime_error("TBPM CUDA FFT workspace exceeds optics.workspace_mb.");
+    if(!context.hamiltonian || !context.hamiltonian->fits(n,r.hr)) {
+      delete context.hamiltonian;context.hamiltonian=nullptr;context.h_valid=false;
+      context.hamiltonian=new Matrix(n,r.hr);
+    }
+    if(!b.p || !b.p->fits(n,r.pr))b.p.reset(new Matrix(n,r.pr));
+    setup.stop();
+    kpm::CudaTimeline timing(q,context.events);
+    timing.begin(kpm::GpuUpload);
+    if(!context.h_valid || context.h_tag!=r.operator_tag || context.h_dimension!=n || context.h_nonzeros!=r.hr[n]-1) {
+      context.hamiltonian->put(n,r.hr,r.hc,r.hv,q);context.h_tag=r.operator_tag;
+      context.h_dimension=n;context.h_nonzeros=r.hr[n]-1;context.h_valid=true;
+    }
+    b.p->put(n,r.pr,r.pc,r.pv,q);b.propagation.put(d.propagation,d.orders,q);
+    std::vector<double> coefficients;coefficients.reserve(filter_count);
+    coefficients.insert(coefficients.end(),r.initial,r.initial+r.ni);
+    coefficients.insert(coefficients.end(),r.final,r.final+r.nf);
+    coefficients.insert(coefficients.end(),d.initial_window,d.initial_window+d.window_orders);
+    coefficients.insert(coefficients.end(),d.final_window,d.final_window+d.window_orders);
+    b.filters.put(coefficients.data(),filter_count,q);
+    cuda_check(cudaMemsetAsync(b.fft.p,0,std::size_t(d.fft_size)*sizeof(Z),q));
+    cuda_check(cudaMemsetAsync(b.invalid.p,0,sizeof(int),q));timing.end();
+    std::vector<Z> seeds(std::size_t(n)*capacity);std::vector<double> mass(capacity);
+    std::uint64_t state=std::uint64_t(r.seed);if(!state)state=1;
+    const Z phases[4]={{1,0},{0,1},{-1,0},{0,-1}};
+    double total_mass=0;
+    for(int first=0;first<probes;first+=capacity) {
+      const int batch=std::min(capacity,probes-first);const auto count=std::size_t(n)*batch;
+      for(std::size_t i=0;i<count;++i){state^=state<<13;state^=state>>7;state^=state<<17;seeds[i]=phases[state>>62];}
+      timing.begin(kpm::GpuUpload);b.seeds.put(seeds.data(),count,q);timing.end();
+      TbpmGraph graph;
+      timing.begin(kpm::TbpmPropagation,kpm::GpuKernels);
+      if(n<=64) {
+        tbpm_small<<<batch,128,0,q>>>(view(*context.hamiltonian),view(*b.p),n,d.steps,d.orders,b.propagation.p,
+            b.filters.p,r.ni,b.filters.p+r.ni,r.nf,b.filters.p+r.ni+r.nf,
+            b.filters.p+r.ni+r.nf+d.window_orders,d.window_orders,b.seeds.p,b.correlation.p,b.mass.p,b.invalid.p);
+        cuda_check(cudaGetLastError());
+      }else {
+        TbpmOps ops{view(*context.hamiltonian),view(*b.p),n,q,b.invalid.p};
+        auto *values=b.work.p,*scratch=values+20*count,*recurrence=values+4*count;
+        kpm::tbpm_detail::initialize(ops,n,batch,r,d,b.seeds.p,values,scratch,b.mass.p);
+        tbpm_norm<<<4*batch,256,0,q>>>(n,4*batch,values,b.norms.p,false,b.invalid.p);
+        // Capture the fixed propagation step once; all its vector addresses
+        // and matrix storage stay resident until the synchronous call returns.
+        cuda_check(cudaStreamBeginCapture(q,cudaStreamCaptureModeThreadLocal));
+        try {kpm::tbpm_detail::step(ops,count,d,values,recurrence);}
+        catch(...){cudaGraph_t failed=nullptr;cudaStreamEndCapture(q,&failed);if(failed)cudaGraphDestroy(failed);throw;}
+        cuda_check(cudaStreamEndCapture(q,&graph.graph));
+        cuda_check(cudaGraphInstantiate(&graph.executable,graph.graph,nullptr,nullptr,0));
+        for(int t=0;t<d.steps;++t) {
+          tbpm_measure<<<batch,256,0,q>>>(view(*b.p),n,batch,d.steps,t,values,b.correlation.p,b.mass.p);
+          cuda_check(cudaGetLastError());
+          if(t+1<d.steps)cuda_check(cudaGraphLaunch(graph.executable,q));
+        }
+        tbpm_norm<<<4*batch,256,0,q>>>(n,4*batch,values,b.norms.p,true,b.invalid.p);
+        cuda_check(cudaGetLastError());
+      }
+      tbpm_accumulate<<<(d.steps+255)/256,256,0,q>>>(d.steps,batch,d.fft_size,b.correlation.p,b.fft.p);
+      cuda_check(cudaGetLastError());timing.end();
+      timing.begin(kpm::GpuDownload);
+      cuda_check(cudaMemcpyAsync(mass.data(),b.mass.p,batch*sizeof(double),cudaMemcpyDeviceToHost,q));
+      timing.end();cuda_check(cudaStreamSynchronize(q));
+      for(int i=0;i<batch;++i)total_mass+=mass[i];
+    }
+    timing.begin(kpm::TbpmFourier,kpm::GpuKernels);
+    tbpm_window<<<(d.steps+255)/256,256,0,q>>>(d.steps,d.fft_size,d.sigma*d.dt,b.fft.p);
+    cuda_check(cudaGetLastError());fft_check(cufftExecZ2Z(b.plan,b.fft.p,b.fft.p,CUFFT_INVERSE));timing.end();
+    int invalid=0;timing.begin(kpm::GpuDownload);
+    cuda_check(cudaMemcpyAsync(spectrum,b.fft.p,std::size_t(d.fft_size)*sizeof(Z),cudaMemcpyDeviceToHost,q));
+    cuda_check(cudaMemcpyAsync(&invalid,b.invalid.p,sizeof(int),cudaMemcpyDeviceToHost,q));
+    timing.end();cuda_check(cudaStreamSynchronize(q));
+    if(invalid)throw std::runtime_error("TBPM CUDA propagator failed the endpoint norm check; check spectral bounds/time step.");
+    *trace_mass=total_mass;return 0;
+  }catch(const std::exception& e){if(error && error_size>0)std::snprintf(error,error_size,"%s",e.what());return 1;}
+}

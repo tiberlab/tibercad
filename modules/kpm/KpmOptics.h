@@ -18,6 +18,7 @@ struct OpticalOptions {
   double fermi_sampling_error=0;
   int moments=256,probes=8,seed=12345,initial_bins=512,final_bins=512,photon_points=501,block_size=0;
   double temperature=300,mu_v=0,mu_c=0,refractive_index=1,workspace_mb=0;
+  double tbpm_broadening=0,tbpm_time_step=0; // 0 selects spectral-bound defaults; eV and fs.
   std::string method="auto",save_cache="none",load_cache_from;
 };
 }
