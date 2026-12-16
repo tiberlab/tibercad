@@ -261,7 +261,8 @@ Use ``k-sampling`` for integration, independently of the spectral path.
    * - ``method``
      - ``wedge``
      - TiberCAD irreducible-wedge mesh, or ``gmp`` periodic generalized
-       Monkhorst--Pack grid [KPMGmp]_.
+       Monkhorst--Pack grid [KPMGmp]_. ``iai`` selects adaptive optical photon
+       integration; other observables and automatic Fermi retain a fixed grid.
    * - ``atomistic_structure``
      - Inferred
      - Provider structure, or the sole device structure if the provider has none.
@@ -823,14 +824,24 @@ the integration strategy of [KPMIAI]_. Enable it inside the optics block::
     k-sampling
     {
       method = iai
+      refinement_target = band_edge  # automatic absorption-onset priority (default with absorption/gain)
       relative_tolerance = 0.02
       max_k_points = 4096
       max_depth = 12
     }
   }
 
-The default is ``method = fixed``, which retains the module's configured
-integration grid. This optical-only block does not change DOS, spectral
+The same IAI settings may instead be placed in the module-level
+``k-sampling`` block, alongside ``optics``. There, ``method = iai``
+selects adaptive optics and retains the fixed wedge/periodic grid for other
+observables and automatic Fermi. It requires a requested optical photon
+output. Explicit ``optics.k-sampling`` entries take precedence over the
+module-level IAI settings, including an explicit ``method = fixed``.
+To retain GMP for the independent fixed-grid work, keep ``method = gmp``
+at module scope and select IAI inside ``optics.k-sampling``.
+
+The optical default is ``method = fixed``, which retains the module's
+configured integration grid. Optical IAI does not change DOS, spectral
 functions or unfolding. IAI supports photon absorption, gain and spontaneous
 emission with either optical solver on CPU or CUDA. The full
 ``optical_transitions`` energy-energy map currently requires fixed sampling.
@@ -840,24 +851,77 @@ coordinates, with unit normalized measure and no spatial symmetry reduction.
 It nests adaptive one-dimensional Gauss(3)/Kronrod(7) rules in the three
 coordinates. Every sampled k evaluates all requested photon energies and
 polarizations together; all photon outputs share that adaptive computation.
-The first complete rule uses 343 k points. A small fixed bounds prepass is
-additional work. This can cost more than an intentionally coarse uniform
-grid; the intended comparison is at the same converged spectral accuracy.
+The first complete rule uses 343 k points. A persistent tree retains every
+accepted nested one-dimensional rule. Refinement is scheduled by its
+contribution to the global error per estimated new k evaluation, across all
+three coordinates. An inner slice is not forced to converge before other
+parts of the BZ can improve. A completed interval split updates all ancestor
+marginals immediately; a work limit therefore returns the current committed
+3D rule rather than reverting to the initial 343-point tensor rule.
 
-``relative_tolerance`` defaults to 0.02 and must lie in [1e-8,1). For each
-requested spectrum, the maximum estimated photon-transition-density error
-must be below this fraction of that spectrum's maximum absolute integrated
-value. Net absorption and emission have independent scales, so absorption
-cannot hide a weak thermal-emission response. This is a whole-spectrum
-maximum-norm criterion, not a relative accuracy guarantee for each weak bin
-or for the final frequency-dependent optical prefactors. Inner quadrature
-errors are propagated through the outer rules.
+A small fixed bounds prepass is additional work. IAI can cost more than an
+intentionally coarse uniform grid; compare at the same converged accuracy.
+
+``refinement_target = band_edge`` is the default when absorption or gain
+is requested. It automatically estimates an optical onset from the current
+net absorption, then concentrates the quadrature error norm on the edge.
+No photon sub-window or guessed gap is required:
+
+* Each complete rule updates the onset estimate. The detector smooths only
+  a private, positive-part copy of net absorption, using a resolution scale
+  equal to the largest of the photon spacing, energy-bin widths and twice
+  the approximate Jackson width per energy axis.
+* It selects the first feature reaching 0.1% of the largest smoothed signal
+  and followed by a 20% decline; a monotone response uses its largest signal.
+  The onset proxy is the interpolated rising crossing of 1% of that feature.
+  These thresholds suppress small tails but do not define a fundamental gap.
+* The edge interval extends from the lower photon boundary through onset
+  plus max(8 resolution widths, 20% of the onset energy). Keeping the lower
+  part in the error norm guards against discovery of a lower onset.
+  The primary norm includes the 1/photon-energy absorption prefactor;
+  larger peaks outside the current interval cannot set its error scale.
+* Both primary and broadened auxiliary edge errors must pass their
+  tolerances. The onset must stay within one resolution width, and the
+  maximum change of the unsmoothed edge spectrum must stay below
+  ``relative_tolerance`` of its edge maximum for three accepted refinements.
+  Comparisons use the same reference spectrum until it changes significantly,
+  rather than allowing repeated small changes to accumulate unnoticed.
+* After the edge stabilizes, successive photon-energy bands are added
+  above it, with independent error scales. Previously covered bands stay
+  controlled. A significant onset/edge-spectrum change returns priority
+  to the edge. All requested channels must pass the full-range criterion
+  before the entire calculation reports convergence.
+
+Every sampled k still evaluates the full requested photon range; this
+strategy changes which k-interval is refined next, not the physical
+integrand or the output range. It does not choose k points from band
+eigenvalues or explicitly construct an isoenergy surface. If positive
+absorption is absent or the estimated onset reaches the lower photon
+boundary, the onset is reported as unresolved and refinement uses the
+whole range. Gain-dominated spectra, weak/disorder tails and very weak
+allowed transitions can make this heuristic unsuitable: inspect the live
+spectrum and converge moments, probes and energy bins separately.
+
+Use ``refinement_target = all`` for the whole-spectrum criterion. This is
+also the default for emission-only runs; ``band_edge`` requires an absorption
+or gain output. The option is inherited/overridden in the same way as other
+IAI settings at module and optics scope.
+
+``relative_tolerance`` defaults to 0.02 and must lie in [1e-8,1). Each active
+spectrum/window uses a maximum norm relative to its own maximum absolute
+integrated value. This does not guarantee relative accuracy in each weak
+bin. With ``all``, these norms use photon-transition densities before optical
+prefactors. Net absorption and emission have independent full-range scales;
+both are checked before full convergence. Inner errors are propagated
+through the outer rules.
 
 ``max_k_points`` defaults to 4096 (range 343--10000000) and bounds attempted
 optical sample evaluations, including recomputation after cache eviction or
 spectral-bound expansion. ``max_depth`` defaults to 12 (range 1--24) per
-one-dimensional interval. Exhaustion retains the last complete covering
-quadrature and explicitly reports ``QUADRATURE NOT CONVERGED``; output
+one-dimensional interval. A split is started only if its complete replacement
+rules fit the remaining work and quadrature-memory budgets. Exhaustion
+retains the current committed covering quadrature and explicitly reports
+``QUADRATURE NOT CONVERGED``; output
 headers then contain ``k_quadrature_converged: false``. An insufficient
 budget to complete a new spectral-scale restart produces an error.
 
@@ -890,16 +954,53 @@ same work budget. This avoids mixing different finite-M kernels across k.
 Automatic Fermi neutrality, when requested, still uses the independently
 configured fixed module k grid and needs its own k-convergence check.
 
-A bounded in-memory LRU cache reuses photon samples; it uses at most the
-smaller of 128 MiB and 2% of the optical workspace and must hold at least
-343 spectra. IAI disk records have their own common-probe signature and
+The persistent quadrature tree and in-memory LRU share a budget of the
+smaller of 128 MiB and 2% of the optical workspace. Active spectra are held
+by the tree and shared with cache entries; cache eviction cannot discard an
+accepted quadrature leaf. Marginals and temporary replacement rules are
+also budgeted. If a replacement cannot fit, IAI tries smaller eligible
+refinements or stops with ``quadrature workspace limit``. The initial tree
+needs storage for 343 spectra, its marginals and scratch buffers.
+IAI disk records have their own common-probe signature and
 files ``kpm_optics_iai_fastcheb_cache.bin`` or ``kpm_optics_iai_cache.bin``.
 Fixed-grid cache files retain their existing formats. Per-record disk
 caching retains the existing moment/history fallback rules, which can be
 slower than the uncached CPU grouped/grid path.
 
-``kpm_optics_k_quadrature.dat`` reports the convergence flag, evaluation
-count, cache hits and per-photon estimated errors for bare, net and reverse
+IAI writes a complete live snapshot after the initial 343-point rule and
+after every committed interval refinement. Requested outputs use
+``kpm_optical_absorption_live.dat``, ``kpm_optical_gain_live.dat`` and
+``kpm_spontaneous_emission_live.dat``. Columns and normalization match the
+final spectra; negative finite-probe values are preserved. Each file is
+written to a temporary path and atomically renamed, so a plotting process
+does not read a half-written spectrum. Standard output files are still
+written at completion.
+
+``kpm_optics_iai_progress.dat`` is truncated at run start and appended/closed
+after all live files for each frame have been replaced. It records frame,
+restart, refinement/evaluation/active counts, elapsed time, estimated onset,
+resolution, onset shift, unsmoothed edge-spectrum change, primary/auxiliary
+edge errors, target-error/tolerance ratio, edge stability, current frontier
+and completion flags. A target ratio <=1 passes the current active error
+norms; edge stability additionally requires the three refinement checks.
+The same diagnostics are logged after each refinement. File headers carry
+the frame number and convergence state. A spectral-bound restart resets the
+onset/stability controller; the preceding live frame remains readable until
+the new scale has a complete rule. Compare frames within the same restart.
+
+To finish early while preserving normal final output and provider cleanup,
+create ``kpm_optics_iai.stop`` in the output directory. It is checked at
+complete-rule boundaries. A requested stop returns the current rule with
+full convergence false. Remove the stop file before the next run. Merely
+finding a stable edge does not imply convergence of higher energies or of
+emission; check ``band_edge_stable`` separately from ``converged``.
+
+``kpm_optics_k_quadrature.dat`` reports the convergence flag, evaluated and
+active quadrature k-point counts, committed refinements per coordinate,
+cache hits, onset/stability/frontier metadata and estimated full-range
+relative errors for each primary/auxiliary spectrum. Evaluated points include rejected/replaced rules and spectral
+restarts; active points describe the covering rule actually used in the
+output. Per-photon absolute errors are reported for bare, net and reverse
 transition densities. Units are (m/s)^2/(m^3 eV). The bare column controls
 filled-VB absorption; a zero unused column carries no convergence claim.
 For an analytically empty response, no quadrature is needed and the

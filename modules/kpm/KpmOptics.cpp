@@ -63,6 +63,212 @@ constexpr double ev_j = 1.602176634e-19, hbar = 1.054571817e-34;
 constexpr double epsilon0 = 8.8541878128e-12, light = 299792458.0;
 constexpr double kb_ev = 8.617333262145e-5;
 
+
+// Shared by final and live output: never maintain a second normalization path.
+struct OpticalPhoton {
+  double sigma,epsilon2,alpha,rate,power;
+};
+OpticalPhoton optical_photon(double photon,double net,double reverse,const kpm::OpticalOptions& o) {
+  const double omega=photon*ev_j/hbar;
+  const double sigma=pi*ev_j*ev_j*net/(omega*ev_j);
+  const double epsilon2=sigma/(epsilon0*omega);
+  const double alpha=sigma/(epsilon0*o.refractive_index*light)*0.01;
+  const double prefactor=o.refractive_index*ev_j*ev_j*omega/(epsilon0*hbar*light*light*light)*
+      (o.isotropic?1/pi:1/(8*pi*pi));
+  const double rate=prefactor*reverse*1e-6,power=rate*photon*ev_j;
+  if(!std::isfinite(sigma) || !std::isfinite(epsilon2) || !std::isfinite(alpha) ||
+      !std::isfinite(rate) || !std::isfinite(power))
+    throw std::runtime_error("Non-finite optical spectrum after occupation integration.");
+  return {sigma,epsilon2,alpha,rate,power};
+}
+
+// This is an optical-onset proxy for choosing quadrature work, not an
+// eigenvalue gap or a Tauc fit. No broadening is applied to output spectra.
+class OpticalEdgeRefinement {
+  using Values=kpm::AdaptiveK::Values;
+  using Group=kpm::AdaptiveK::Group;
+  std::size_t points_,net_offset_,edge_end_=0;
+  double lo_,hi_,step_,tolerance_;
+  bool enabled_,have_anchor_=false;
+  double anchor_onset_=0;
+  std::size_t anchor_end_=0;
+  Values anchor_;
+  std::vector<std::size_t> bands_;
+
+  double energy(std::size_t i)const{return lo_+double(i)*step_;}
+  double norm(const Values& v,std::size_t first,std::size_t last)const {
+    double peak=0;
+    for(auto i=first;i<=last;++i)peak=std::max(peak,std::abs(v[net_offset_+i])*lo_/energy(i));
+    return peak;
+  }
+  double relative_error(const kpm::AdaptiveK::Snapshot& s,std::size_t first,std::size_t last)const {
+    const double scale=norm(s.value,first,last),error=norm(s.error,first,last);
+    return scale>0?error/scale:(error>0?std::numeric_limits<double>::infinity():0.0);
+  }
+  Values smooth(Values v)const {
+    // Two box passes give a triangular detector of width ~2*resolution.
+    // Prefix sums make detection O(P), independent of the smoothing width.
+    const auto radius=std::size_t(std::min(double(points_-1),std::ceil(0.5*resolution/step_)));
+    for(int pass=0;pass<2;++pass) {
+      Values prefix(points_+1,0),out(points_);
+      for(std::size_t i=0;i<points_;++i)prefix[i+1]=prefix[i]+v[i];
+      for(std::size_t i=0;i<points_;++i) {
+        const auto first=i>radius?i-radius:0,last=std::min(points_-1,i+radius);
+        out[i]=(prefix[last+1]-prefix[first])/double(last-first+1);
+      }
+      v.swap(out);
+    }
+    return v;
+  }
+  bool detect(const kpm::AdaptiveK::Snapshot& s) {
+    Values positive(points_);
+    double scale=0;
+    for(std::size_t i=0;i<points_;++i) {
+      positive[i]=std::max(0.0,s.value[net_offset_+i])*lo_/energy(i);
+      scale=std::max(scale,positive[i]);
+    }
+    if(!(scale>0)){status="no_positive_absorption";return false;}
+    // Normalize before prefix sums to avoid overflow with physical SI densities.
+    for(auto& x:positive)x/=scale;
+    positive=smooth(std::move(positive));
+    const auto maximum=std::max_element(positive.begin(),positive.end());
+    const double peak=*maximum;
+    std::size_t feature=std::size_t(maximum-positive.begin()),running=0;
+    // First resolved feature: at least 0.1% of the largest smoothed signal,
+    // followed by a 20% fall. Monotone spectra use their largest signal.
+    for(std::size_t i=1;i<points_;++i) {
+      if(positive[i]>positive[running])running=i;
+      if(positive[running]>=1e-3*peak && positive[i]<0.8*positive[running] &&
+          energy(i)-energy(running)>=resolution) {feature=running;break;}
+    }
+    const double level=0.01*positive[feature];
+    std::size_t crossing=0;
+    while(crossing<feature && positive[crossing]<level)++crossing;
+    if(crossing==0){status="photon_lower_boundary";return false;}
+    const double rise=positive[crossing]-positive[crossing-1];
+    onset=energy(crossing-1)+step_*(rise>0?(level-positive[crossing-1])/rise:1);
+    status="estimated";return true;
+  }
+  void set_groups(std::vector<Group>& groups)const {
+    groups.resize(6);
+    for(auto& g:groups)g.control=false; // Retain full-range diagnostics.
+    const auto add=[&](std::size_t first,std::size_t last) {
+      Group primary{net_offset_+first,last-first+1,tolerance_};
+      for(auto i=first;i<=last;++i)primary.weights.push_back(lo_/energy(i));
+      groups.push_back(std::move(primary));
+      // Auxiliary nodes are fixed for the entire integration. Retarget only
+      // their error norm, never the meaning of cached response components.
+      const auto a=std::size_t(std::floor(16.0*first/double(points_-1)));
+      const auto b=std::min<std::size_t>(16,std::max(a+1,std::size_t(std::ceil(16.0*last/double(points_-1)))));
+      Group auxiliary{3*points_+17*(net_offset_/points_)+a,b-a+1,std::max(0.05,tolerance_)};
+      for(auto i=a;i<=b;++i)auxiliary.weights.push_back(lo_/(lo_+double(i)/16*(hi_-lo_)));
+      groups.push_back(std::move(auxiliary));
+    };
+    add(0,edge_end_); // Includes a guard below onset; a lower gap cannot be masked by a high-energy peak.
+    std::size_t first=edge_end_;
+    for(auto last:bands_){add(first,last);first=last;}
+    if(!bands_.empty() && bands_.back()==points_-1)
+      for(std::size_t i=0;i<6;++i)groups[i].control=true;
+  }
+  static double error_ratio(const kpm::AdaptiveK::Snapshot& s,const std::vector<Group>& groups) {
+    double worst=0;
+    for(const auto& g:groups)if(g.control) {
+      double value=0,error=0;
+      for(std::size_t i=0;i<g.count;++i) {
+        const double w=g.weights.empty()?1:g.weights[i];
+        value=std::max(value,std::abs(s.value[g.first+i])*w);
+        error=std::max(error,s.error[g.first+i]*w);
+      }
+      const double ratio=value>0?(error/value)/g.tolerance:
+          (error>0?std::numeric_limits<double>::infinity():0.0);
+      worst=std::max(worst,ratio);
+    }
+    return worst;
+  }
+  static bool errors_small(const kpm::AdaptiveK::Snapshot& s,const std::vector<Group>& groups) {
+    return error_ratio(s,groups)<=1;
+  }
+ public:
+  double resolution,onset=std::numeric_limits<double>::quiet_NaN();
+  double onset_shift=std::numeric_limits<double>::infinity();
+  double spectrum_change=std::numeric_limits<double>::infinity();
+  double edge_error=std::numeric_limits<double>::infinity();
+  double edge_aux_error=std::numeric_limits<double>::infinity(),target_error_ratio=0,frontier=0,edge_upper=0;
+  int confirmations=0;
+  bool edge_stable=false;
+  std::string stage="all",status="disabled";
+  OpticalEdgeRefinement(const kpm::OpticalOptions& o,int net_kind,double resolving_width)
+      :points_(o.photon_points),net_offset_(std::size_t(net_kind)*points_),
+       lo_(o.photon[0]),hi_(o.photon[1]),step_((hi_-lo_)/double(points_-1)),
+       tolerance_(o.k_tolerance),enabled_(o.k_refinement_target=="band_edge"),
+       resolution(std::max(step_,resolving_width)),frontier(hi_),edge_upper(hi_) {}
+
+  bool update(const kpm::AdaptiveK::Snapshot& s,std::vector<Group>& groups) {
+    if(!enabled_){target_error_ratio=error_ratio(s,groups);return true;}
+    if(!detect(s)) {
+      onset=std::numeric_limits<double>::quiet_NaN();
+      edge_stable=have_anchor_=false;confirmations=0;bands_.clear();
+      onset_shift=spectrum_change=edge_error=edge_aux_error=std::numeric_limits<double>::infinity();
+      stage="all_unresolved_onset";frontier=edge_upper=hi_;
+      groups.resize(6);for(auto& g:groups)g.control=true;
+      target_error_ratio=error_ratio(s,groups);return true;
+    }
+    const double width=std::max(8*resolution,0.2*std::max(onset,resolution));
+    const auto end=std::min(points_-1,std::max<std::size_t>(1,
+        std::size_t(std::ceil((std::min(hi_,onset+width)-lo_)/step_))));
+    const auto compare_end=std::max(end,anchor_end_);
+    const double scale=norm(s.value,0,compare_end);
+    onset_shift=have_anchor_?std::abs(onset-anchor_onset_):std::numeric_limits<double>::infinity();
+    spectrum_change=have_anchor_?0:std::numeric_limits<double>::infinity();
+    if(have_anchor_)for(std::size_t i=0;i<=compare_end;++i)
+      spectrum_change=std::max(spectrum_change,
+          std::abs(s.value[net_offset_+i]-anchor_[i])*lo_/energy(i)/
+          std::max(scale,std::numeric_limits<double>::min()));
+    edge_error=relative_error(s,0,end);
+    const bool unchanged=have_anchor_ && onset_shift<=resolution && spectrum_change<=tolerance_;
+    if(!unchanged) {
+      edge_stable=false;confirmations=0;bands_.clear();
+      anchor_.assign(s.value.begin()+net_offset_,s.value.begin()+net_offset_+points_);
+      anchor_onset_=onset;anchor_end_=end;have_anchor_=true;
+    }else if(!edge_stable) {
+      // Three accepted refinements against the SAME anchor prevent slow drift
+      // from passing a sequence of pairwise small changes.
+      if(edge_error<=tolerance_)++confirmations;
+      else confirmations=0;
+      edge_stable=confirmations>=3;
+    }
+    if(!edge_stable)edge_end_=end;
+    edge_upper=energy(edge_end_);
+    set_groups(groups);
+    // Primary AND broadened auxiliary edge errors must pass before moving up.
+    if(edge_stable && !errors_small(s,groups)) {
+      // Higher-energy groups may fail without invalidating the established edge.
+      const bool edge_ok=errors_small(s,{groups[6],groups[7]});
+      if(!edge_ok){edge_stable=false;confirmations=0;bands_.clear();set_groups(groups);}
+    }
+    if(edge_stable) {
+      while(errors_small(s,groups)) {
+        const auto last=bands_.empty()?edge_end_:bands_.back();
+        if(last==points_-1) {
+          // A window ending at the edge still needs all requested channels.
+          for(std::size_t i=0;i<6;++i)groups[i].control=true;
+          break;
+        }
+        const auto increment=bands_.size()>0?last-edge_end_:std::max<std::size_t>(2,
+            std::size_t(std::ceil(width/step_)));
+        bands_.push_back(std::min(points_-1,last+increment));
+        set_groups(groups);
+      }
+    }
+    edge_aux_error=error_ratio(s,{groups[7]})*groups[7].tolerance;
+    target_error_ratio=error_ratio(s,groups);
+    const auto frontier_index=bands_.empty()?edge_end_:bands_.back();
+    frontier=frontier_index==points_-1?hi_:energy(frontier_index);
+    stage=edge_stable?(frontier_index==points_-1?"full":"higher_energy"):"band_edge";
+    return edge_stable;
+  }
+};
+
 // Full, sorted, one-based CSR, including a diagonal entry in every row.
 struct OpticalMatrix {
   int n = 0;
@@ -485,7 +691,12 @@ void Kpm::init_optics()
     throw InitFailedException("KPM object files were compiled with different class sizes. "
         "Rebuild the complete kpm module using its Makefile (make -C modules/kpm). "
         "If invoking build_module directly, remove stale kpm C++ objects first.");
-  if(!(_plot_optical_transitions || _plot_optical_absorption || _plot_spontaneous_emission || _plot_optical_gain))return;
+  if(!(_plot_optical_transitions || _plot_optical_absorption || _plot_spontaneous_emission || _plot_optical_gain)) {
+    const auto* sampling=kpm::option_block(get_options(),"k-sampling");
+    if(sampling && sampling->get_option("method",std::string("wedge"))=="iai")
+      throw InitFailedException("KPM k-sampling.method = iai requires an optical photon output. Use wedge or gmp for other observables.");
+    return;
+  }
   if(!get_options().has_submodel("optics"))throw InitFailedException("KPM optical outputs require an optics block.");
   if(_hamiltonian->get_type()!="empirical_tb" || !_hamiltonian->get_atomistic_structure())
     throw InitFailedException("KPM optics currently requires an empirical_tb Hamiltonian and Atomistic structure.");
@@ -495,19 +706,34 @@ void Kpm::init_optics()
       "fermi_num_random_vectors", "fermi_max_lanczos_steps", "fermi_tolerance",
       "fermi_density_tolerance"});
   const auto cache=kpm::grouped_options(input, "cache", {"save_cache", "load_cache_from"});
-  if(const auto* sampling=kpm::option_block(input,"k-sampling")) {
-    const auto method=sampling->get_option("method",std::string("fixed"));
-    if(method!="fixed" && method!="iai")
-      throw InitFailedException("optics.k-sampling.method must be fixed or iai.");
-    _optics.adaptive_k=method=="iai";
-    _optics.k_tolerance=sampling->get_option("relative_tolerance",0.02);
-    _optics.k_max_points=sampling->get_option("max_k_points",4096);
-    _optics.k_max_depth=sampling->get_option("max_depth",12);
-    if(!std::isfinite(_optics.k_tolerance) || _optics.k_tolerance<1e-8 || _optics.k_tolerance>=1 ||
-        _optics.k_max_points<343 || _optics.k_max_points>10000000 ||
-        _optics.k_max_depth<1 || _optics.k_max_depth>24)
-      throw InitFailedException("Invalid optical IAI tolerance/work limits: tolerance in [1e-8,1), max_k_points >= 343, max_depth in [1,24].");
-  }
+  // Accept IAI at module scope as well as in optics.k-sampling. Import only
+  // its optical controls; wedge/GMP methods belong to the fixed grid.
+  // Explicit optics.k-sampling entries override the module-level IAI defaults.
+  const auto* module_sampling=kpm::option_block(get_options(),"k-sampling");
+  const ModelOptions empty_sampling;
+  const bool module_iai=module_sampling &&
+      module_sampling->get_option("method",std::string("wedge"))=="iai";
+  const auto sampling=kpm::inherited_options(module_iai?*module_sampling:empty_sampling,
+      kpm::option_block(input,"k-sampling"),
+      {"method","relative_tolerance","max_k_points","max_depth","refinement_target"});
+  const auto sampling_method=sampling.get_option("method",std::string("fixed"));
+  if(sampling_method!="fixed" && sampling_method!="iai")
+    throw InitFailedException("optics.k-sampling.method must be fixed or iai.");
+  _optics.adaptive_k=sampling_method=="iai";
+  _optics.k_tolerance=sampling.get_option("relative_tolerance",0.02);
+  _optics.k_max_points=sampling.get_option("max_k_points",4096);
+  _optics.k_max_depth=sampling.get_option("max_depth",12);
+  _optics.k_refinement_target=sampling.get_option("refinement_target",
+      std::string((_plot_optical_absorption || _plot_optical_gain)?"band_edge":"all"));
+  if(_optics.k_refinement_target!="band_edge" && _optics.k_refinement_target!="all")
+    throw InitFailedException("optics.k-sampling.refinement_target must be band_edge or all.");
+  if(_optics.adaptive_k && _optics.k_refinement_target=="band_edge" &&
+      !(_plot_optical_absorption || _plot_optical_gain))
+    throw InitFailedException("IAI band_edge refinement requires optical_absorption or optical_gain.");
+  if(!std::isfinite(_optics.k_tolerance) || _optics.k_tolerance<1e-8 || _optics.k_tolerance>=1 ||
+      _optics.k_max_points<343 || _optics.k_max_points>10000000 ||
+      _optics.k_max_depth<1 || _optics.k_max_depth>24)
+    throw InitFailedException("Invalid optical IAI tolerance/work limits: tolerance in [1e-8,1), max_k_points >= 343, max_depth in [1,24].");
   if(_optics.adaptive_k && _plot_optical_transitions)
     throw InitFailedException("Optical IAI currently integrates photon spectra. Use fixed k-sampling for optical_transitions.");
   const auto read_window=[&](const std::string& name,std::array<double,2>& target){
@@ -616,6 +842,8 @@ void Kpm::solve_optics()
   kpm::AdaptiveK::Result adaptive_result;
   std::size_t adaptive_evaluations=0,adaptive_hits=0;
   int adaptive_restarts=0;
+  std::unique_ptr<OpticalEdgeRefinement> edge_refinement;
+  std::size_t live_frame=0;
   const bool need_net=_plot_optical_absorption || _plot_optical_gain;
   const auto directory=get_output_directory();
   const auto started=std::chrono::steady_clock::now();
@@ -627,6 +855,17 @@ void Kpm::solve_optics()
   };
   double volume=0;
   on_root([&]{
+    if(adaptive) {
+      if(std::filesystem::exists(directory+"/kpm_optics_iai.stop"))
+        throw std::runtime_error("Remove kpm_optics_iai.stop before starting a new IAI run.");
+      std::ofstream progress(directory+"/kpm_optics_iai_progress.dat");
+      if(!progress)throw std::runtime_error("Cannot write kpm_optics_iai_progress.dat.");
+      progress.exceptions(std::ios::badbit|std::ios::failbit);
+      progress<<"# Snapshots contain complete rules; rows are appended after all live files are replaced.\n"
+          <<"# onset is a resolution-limited optical proxy; nan means unresolved.\n"
+          <<"# columns: frame restart refinements evaluations active_k elapsed_s onset_eV resolution_eV onset_shift_eV near_edge_change near_edge_error edge_aux_error target_error_ratio edge_stable frontier_eV finished converged stage\n";
+      progress.close();
+    }
     if(o.workspace_auto) {
       // Photon records are small. Two-energy retains one working table and
       // up to three accumulated weights; reserve these before choosing RAM.
@@ -686,8 +925,12 @@ void Kpm::solve_optics()
     const double factor=20*pi/(cell[0]*cell[1].cross(cell[2])); // angstrom -> nm^-1
     reciprocal={cell[1].cross(cell[2])*factor,cell[2].cross(cell[0])*factor,cell[0].cross(cell[1])*factor};
     on_root([&]{
-      Messages::info("KPM optics k-sampling: experimental nested IAI, embedded G3/K7; common probes; broadened auxiliary spectra.");
+      Messages::info("KPM optics k-sampling: experimental nested IAI, embedded G3/K7; persistent global refinement; common probes; broadened auxiliary spectra.");
       Messages::info("KPM IAI tolerance controls k quadrature of the finite-M, finite-probe spectra; converge moments, probes and energy bins separately.");
+      Messages::info("KPM IAI refinement target: "+o.k_refinement_target+
+          "; live spectra: *_live.dat; progress: kpm_optics_iai_progress.dat.");
+      if(o.k_refinement_target=="band_edge")
+        Messages::info("KPM IAI: track an estimated optical onset; require three stable refinements and small primary/auxiliary edge errors before extending to higher photon energies. The onset proxy is not an eigenvalue band gap.");
       if(o.auto_fermi && o.temperature>0)
         Messages::info("KPM IAI: automatic Fermi uses the independently configured fixed k-grid; its k convergence remains separate.");
     });
@@ -1566,13 +1809,15 @@ void Kpm::solve_optics()
       if(!adaptive)compute_nodes(points);
       else {
         const auto width=3*std::size_t(o.photon_points)+51;
-        std::uint64_t cache_entries=343;
+        std::uint64_t cache_entries=660;
         on_root([&]{
           const double bytes=std::min(128.0*1048576,0.02*o.workspace_mb*1048576);
           const double per_entry=sizeof(double)*double(width)+256;
-          if(343*per_entry>bytes)
-            throw std::runtime_error("optics.workspace_mb is too small for 343 cached IAI photon spectra; reduce the photon grid or increase workspace.");
-          cache_entries=std::uint64_t(std::min(double(o.k_max_points),std::floor(bytes/per_entry)));
+          // Active spectra, marginal estimates, temporary replacement panels
+          // and the LRU share this budget. Do not cap memory by evaluation count.
+          if(660*per_entry>bytes)
+            throw std::runtime_error("optics.workspace_mb is too small for the initial 343-point IAI tree and its marginals; reduce the photon grid or increase workspace.");
+          cache_entries=std::uint64_t(std::floor(bytes/per_entry));
         });
         comm.broadcast(cache_entries);
         std::vector<kpm::AdaptiveK::Group> groups;
@@ -1585,10 +1830,120 @@ void Kpm::solve_optics()
           for(const auto& fraction:fractions)nodes.push_back(make_adaptive_point(fraction));
           return compute_nodes(nodes);
         };
+        const auto observe=[&](const kpm::AdaptiveK::Snapshot& state) {
+          int stop=0;
+          on_root([&]{
+            const auto& edge=*edge_refinement;
+            const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+            const auto evaluated=adaptive_evaluations+state.evaluations;
+            ++live_frame;
+            const auto write=[&](const std::string& name,const auto& body) {
+              const auto path=directory+"/"+name,tmp=path+".tmp";
+              std::ofstream out(tmp);
+              if(!out)throw std::runtime_error("Cannot write "+tmp);
+              out.exceptions(std::ios::badbit|std::ios::failbit);out<<std::setprecision(16);
+              out<<"# Live IAI spectrum; complete committed rule; same normalization as final output.\n"
+                  <<"# frame: "<<live_frame<<"\n# spectral_bound_restart: "<<adaptive_restarts
+                  <<"\n# committed_refinements: "<<state.refinements
+                  <<"\n# evaluated_k_points: "<<evaluated<<"\n# active_k_points: "<<state.active_k_points
+                  <<"\n# elapsed_s: "<<elapsed<<"\n# refinement_target: "<<o.k_refinement_target
+                  <<"\n# stage: "<<edge.stage<<"\n# optical_onset_status: "<<edge.status
+                  <<"\n# estimated_optical_onset_eV: "<<edge.onset
+                  <<"\n# onset_resolution_eV: "<<edge.resolution
+                  <<"\n# edge_upper_eV: "<<edge.edge_upper<<"\n# frontier_eV: "<<edge.frontier
+                  <<"\n# onset_shift_from_anchor_eV: "<<edge.onset_shift
+                  <<"\n# near_edge_spectrum_change: "<<edge.spectrum_change
+                  <<"\n# near_edge_primary_relative_error: "<<edge.edge_error
+                  <<"\n# near_edge_auxiliary_relative_error: "<<edge.edge_aux_error
+                  <<"\n# target_error_ratio: "<<edge.target_error_ratio
+                  <<"\n# stable_edge_confirmations: "<<edge.confirmations
+                  <<"\n# band_edge_stable: "<<(edge.edge_stable?"true":"false")
+                  <<"\n# finished: "<<(state.finished?"true":"false")
+                  <<"\n# converged: "<<(state.converged?"true":"false")
+                  <<"\n# reason: "<<state.reason<<"\n# method: "<<o.method
+                  <<"\n# relative_tolerance: "<<o.k_tolerance
+                  <<"\n# num_moments: "<<o.moments<<"\n# num_random_vectors: "<<o.probes
+                  <<"\n# num_energy_bins: "<<o.initial_bins<<' '<<o.final_bins
+                  <<"\n# valence_window_eV: "<<o.valence[0]<<' '<<o.valence[1]
+                  <<"\n# conduction_window_eV: "<<o.conduction[0]<<' '<<o.conduction[1]
+                  <<"\n# cell_volume_m3: "<<volume<<"\n# refractive_index: "<<o.refractive_index
+                  <<"\n# occupation: "<<(o.ground_state?"filled_VB_empty_CB":(o.auto_fermi?"equilibrium_auto":"specified_fermi"))
+                  <<"\n# temperature_K: "<<o.temperature<<"\n# mu_valence_eV: "<<o.mu_v
+                  <<"\n# mu_conduction_eV: "<<o.mu_c
+                  <<"\n# polarization: "<<(o.isotropic?"isotropic":"selected_real")<<'\n';
+              body(out);out.close();
+              // POSIX rename replaces an old snapshot atomically. Do not remove
+              // the old file first: readers must never see a partially written rule.
+              std::filesystem::rename(tmp,path);
+            };
+            const auto sample=[&](int i) {
+              const double photon=o.photon[0]+double(i)/(o.photon_points-1)*(o.photon[1]-o.photon[0]);
+              const int net_kind=filled?bare_index:forward_index;
+              return optical_photon(photon,need_net?state.value[std::size_t(net_kind)*o.photon_points+i]:0,
+                  _plot_spontaneous_emission?state.value[2*std::size_t(o.photon_points)+i]:0,o);
+            };
+            if(_plot_optical_absorption)write("kpm_optical_absorption_live.dat",[&](std::ostream& out){
+              out<<"# Net absorption; negative alpha indicates gain; finite-probe values are preserved.\n"
+                  <<"# columns: E_photon_eV sigma1_S_per_m epsilon2 alpha_cm_inverse\n";
+              for(int i=0;i<o.photon_points;++i) {
+                const double photon=o.photon[0]+double(i)/(o.photon_points-1)*(o.photon[1]-o.photon[0]);
+                const auto p=sample(i);out<<photon<<' '<<p.sigma<<' '<<p.epsilon2<<' '<<p.alpha<<'\n';
+              }
+            });
+            if(_plot_optical_gain)write("kpm_optical_gain_live.dat",[&](std::ostream& out){
+              out<<"# columns: E_photon_eV gain_cm_inverse\n";
+              for(int i=0;i<o.photon_points;++i) {
+                const double photon=o.photon[0]+double(i)/(o.photon_points-1)*(o.photon[1]-o.photon[0]);
+                out<<photon<<' '<<-sample(i).alpha<<'\n';
+              }
+            });
+            if(_plot_spontaneous_emission)write("kpm_spontaneous_emission_live.dat",[&](std::ostream& out){
+              out<<(o.isotropic?"# Total spontaneous emission, integrated over directions and polarizations.\n# columns: E_photon_eV photons_per_s_cm3_eV power_W_per_cm3_eV\n":
+                  "# Differential spontaneous emission per selected polarization and solid angle.\n# columns: E_photon_eV photons_per_s_cm3_eV_sr power_W_per_cm3_eV_sr\n");
+              for(int i=0;i<o.photon_points;++i) {
+                const double photon=o.photon[0]+double(i)/(o.photon_points-1)*(o.photon[1]-o.photon[0]);
+                const auto p=sample(i);out<<photon<<' '<<p.rate<<' '<<p.power<<'\n';
+              }
+            });
+            std::ofstream progress(directory+"/kpm_optics_iai_progress.dat",std::ios::app);
+            if(!progress)throw std::runtime_error("Cannot append kpm_optics_iai_progress.dat.");
+            progress.exceptions(std::ios::badbit|std::ios::failbit);
+            progress<<std::setprecision(16)<<live_frame<<' '<<adaptive_restarts<<' '<<state.refinements
+                <<' '<<evaluated<<' '<<state.active_k_points<<' '<<elapsed<<' '<<edge.onset<<' '<<edge.resolution
+                <<' '<<edge.onset_shift<<' '<<edge.spectrum_change<<' '<<edge.edge_error
+                <<' '<<edge.edge_aux_error<<' '<<edge.target_error_ratio<<' '<<edge.edge_stable
+                <<' '<<edge.frontier<<' '<<state.finished<<' '<<state.converged<<' '<<edge.stage<<'\n';
+            progress.close();
+            std::ostringstream line;line<<"KPM IAI refinement "<<state.refinements<<" (restart "<<adaptive_restarts
+                <<"): evaluated/active k = "<<evaluated<<'/'<<state.active_k_points
+                <<"; stage = "<<edge.stage<<"; estimated optical onset = "<<edge.onset
+                <<" eV ("<<edge.status<<"); resolution = "<<edge.resolution
+                <<" eV; onset shift = "<<edge.onset_shift<<"; near-edge change/error = "
+                <<edge.spectrum_change<<'/'<<edge.edge_error<<"; edge auxiliary error = "<<edge.edge_aux_error
+                <<"; target error/tolerance = "<<edge.target_error_ratio<<"; edge stable = "<<edge.edge_stable
+                <<"; frontier = "<<edge.frontier<<" eV; elapsed = "<<elapsed<<" s";
+            if(state.finished)line<<"; "<<(state.converged?"converged":state.reason);
+            Messages::info(line.str());
+            if(!state.finished)stop=std::filesystem::exists(directory+"/kpm_optics_iai.stop")?1:0;
+          });
+          comm.broadcast(stop);
+          return stop==0;
+        };
         for(;;) {
+          // The controller runs on all provider ranks. Broadcast the root's
+          // scale-derived resolution before making any scheduling decisions.
+          double resolution=0;
+          on_root([&]{resolution=std::max({2*pi*half/o.moments,
+              (o.valence[1]-o.valence[0])/o.initial_bins,
+              (o.conduction[1]-o.conduction[0])/o.final_bins});});
+          comm.broadcast(resolution);
+          edge_refinement=std::make_unique<OpticalEdgeRefinement>(o,filled?bare_index:forward_index,resolution);
+          const auto control=[&](const kpm::AdaptiveK::Snapshot& state,std::vector<kpm::AdaptiveK::Group>& plan) {
+            return edge_refinement->update(state,plan);
+          };
           const auto remaining=std::size_t(o.k_max_points)-adaptive_evaluations;
           if(remaining<343)throw SolveFailedException("IAI work limit exhausted while expanding spectral bounds; increase max_k_points.");
-          kpm::AdaptiveK integration(width,groups,remaining,o.k_max_depth,std::size_t(cache_entries),evaluate);
+          kpm::AdaptiveK integration(width,groups,remaining,o.k_max_depth,std::size_t(cache_entries),evaluate,control,observe);
           try {
             adaptive_result=integration.run();
             adaptive_evaluations+=adaptive_result.evaluations;
@@ -1629,11 +1984,22 @@ void Kpm::solve_optics()
               densities[kind][std::size_t(i)+1]=adaptive_result.value[std::size_t(kind)*o.photon_points+i];
           }
           std::ostringstream line;line<<"KPM IAI: "<<(adaptive_result.converged?"quadrature converged":"QUADRATURE NOT CONVERGED")
-              <<"; evaluated k-points = "<<adaptive_evaluations<<"; reused samples = "<<adaptive_hits
+              <<"; evaluated k-points = "<<adaptive_evaluations
+              <<"; active quadrature k-points = "<<adaptive_result.active_k_points
+              <<"; committed refinements = "<<adaptive_result.refinements
+              <<" (kx/ky/kz = "<<adaptive_result.axis_refinements[0]<<'/'
+              <<adaptive_result.axis_refinements[1]<<'/'<<adaptive_result.axis_refinements[2]<<')'
+              <<"; reused samples = "<<adaptive_hits
               <<"; spectral-bound restarts = "<<adaptive_restarts<<"; relative tolerance = "<<o.k_tolerance;
           if(!adaptive_result.converged)line<<"; reason = "<<adaptive_result.reason;
           Messages::info(line.str());
-          if(!adaptive_result.converged)Messages::info("WARNING: IAI outputs contain the last complete quadrature rule, with convergence=false. Increase max_k_points/max_depth or relax relative_tolerance.");
+          std::ostringstream errors;
+          errors<<"KPM IAI maximum relative errors (bare/net/reverse): primary = ";
+          for(int kind=0;kind<3;++kind)errors<<(kind?"/":"")<<adaptive_result.group_relative_errors[2*kind];
+          errors<<"; auxiliary = ";
+          for(int kind=0;kind<3;++kind)errors<<(kind?"/":"")<<adaptive_result.group_relative_errors[2*kind+1];
+          Messages::info(errors.str());
+          if(!adaptive_result.converged)Messages::info("WARNING: IAI outputs retain the current complete rule, with convergence=false; reason: "+adaptive_result.reason+". Inspect edge stability and the full-range errors separately.");
 
         });
       }
@@ -1653,6 +2019,7 @@ void Kpm::solve_optics()
     if(adaptive) {
       if(adaptive_result.error.empty()) {
         adaptive_result.error.assign(3*std::size_t(o.photon_points),0);
+        adaptive_result.group_relative_errors.assign(6,0);
         Messages::info("KPM IAI: analytically empty occupations; no k quadrature required.");
       }
       std::ofstream out(directory+"/kpm_optics_k_quadrature.dat");
@@ -1660,8 +2027,28 @@ void Kpm::solve_optics()
       out.exceptions(std::ios::badbit|std::ios::failbit);
       out<<std::setprecision(16)<<"# IAI k quadrature of finite-M, fixed-probe spectra; errors exclude stochastic and Jackson errors.\n"
           <<"# converged: "<<(adaptive_result.converged?"true":"false")
+          <<"\n# scheduler: persistent_nested_tree"
           <<"\n# evaluated_k_points: "<<adaptive_evaluations<<"\n# cache_hits: "<<adaptive_hits
-          <<"\n# columns: E_photon_eV bare_error net_error emission_error [velocity_density_per_eV]\n";
+          <<"\n# active_quadrature_k_points: "<<adaptive_result.active_k_points
+          <<"\n# committed_refinements: "<<adaptive_result.refinements
+          <<"\n# interval_refinements_kx_ky_kz: "<<adaptive_result.axis_refinements[0]<<' '
+          <<adaptive_result.axis_refinements[1]<<' '<<adaptive_result.axis_refinements[2];
+      if(edge_refinement) {
+        const auto& edge=*edge_refinement;
+        out<<"\n# refinement_target: "<<o.k_refinement_target<<"\n# refinement_stage: "<<edge.stage
+            <<"\n# optical_onset_status: "<<edge.status<<"\n# estimated_optical_onset_eV: "<<edge.onset
+            <<"\n# onset_resolution_eV: "<<edge.resolution
+            <<"\n# band_edge_stable: "<<(edge.edge_stable?"true":"false")
+            <<"\n# near_edge_primary_relative_error: "<<edge.edge_error
+            <<"\n# near_edge_auxiliary_relative_error: "<<edge.edge_aux_error
+            <<"\n# target_error_ratio: "<<edge.target_error_ratio
+            <<"\n# refinement_frontier_eV: "<<edge.frontier;
+      }
+      out<<"\n# primary_relative_errors_bare_net_reverse:";
+      for(int kind=0;kind<3;++kind)out<<' '<<adaptive_result.group_relative_errors[2*kind];
+      out<<"\n# auxiliary_relative_errors_bare_net_reverse:";
+      for(int kind=0;kind<3;++kind)out<<' '<<adaptive_result.group_relative_errors[2*kind+1];
+      out<<"\n# columns: E_photon_eV bare_error net_error emission_error [velocity_density_per_eV]\n";
       for(int i=0;i<o.photon_points;++i) {
         out<<o.photon[0]+double(i)/(o.photon_points-1)*(o.photon[1]-o.photon[0]);
         for(int kind=0;kind<3;++kind)out<<' '<<adaptive_result.error[std::size_t(kind)*o.photon_points+i];
@@ -1723,6 +2110,14 @@ void Kpm::solve_optics()
       if(adaptive)out<<"# k_quadrature: nested_IAI_G3_K7; common probes; broadened auxiliary spectra\n"
           <<"# k_quadrature_converged: "<<(adaptive_result.converged?"true":"false")
           <<"\n# k_relative_tolerance: "<<o.k_tolerance<<"\n# k_evaluations: "<<adaptive_evaluations<<"\n";
+      if(adaptive && edge_refinement) {
+        const auto& edge=*edge_refinement;
+        out<<"# k_refinement_target: "<<o.k_refinement_target<<"\n# k_refinement_stage: "<<edge.stage
+            <<"\n# estimated_optical_onset_eV: "<<edge.onset<<"\n# optical_onset_status: "<<edge.status
+            <<"\n# onset_resolution_eV: "<<edge.resolution
+            <<"\n# band_edge_stable: "<<(edge.edge_stable?"true":"false")
+            <<"\n# refinement_frontier_eV: "<<edge.frontier<<"\n";
+      }
       if(fastcheb)out<<"# quadrature: exact overlaps of constant vector bin averages\n"
           <<"# common_energy_step_eV: "<<std::min((o.valence[1]-o.valence[0])/o.initial_bins,
               (o.conduction[1]-o.conduction[0])/o.final_bins)
@@ -1789,18 +2184,10 @@ void Kpm::solve_optics()
         const auto integrals=photon_output?std::make_pair(net.empty()?0.0:net[std::size_t(i)+1],
             emission_density.empty()?0.0:emission_density[std::size_t(i)+1]):
             photon_integrals(net,_plot_spontaneous_emission?emission_density:empty,o,photon);
-        const double emission_integral=integrals.second;
-        const double omega=photon*ev_j/hbar;
-        const double sigma=pi*ev_j*ev_j*integrals.first/(omega*ev_j);
-        const double eps2=sigma/(epsilon0*omega),alpha=sigma/(epsilon0*o.refractive_index*light)*0.01;
-        const double prefactor=o.refractive_index*ev_j*ev_j*omega/(epsilon0*hbar*light*light*light)*
-            (o.isotropic?1/pi:1/(8*pi*pi));
-        const double rate=prefactor*emission_integral*1e-6;
-        if(!std::isfinite(sigma) || !std::isfinite(eps2) || !std::isfinite(alpha) || !std::isfinite(rate))
-          throw std::runtime_error("Non-finite optical spectrum after occupation integration.");
-        if(absorption.is_open())absorption<<photon<<' '<<sigma<<' '<<eps2<<' '<<alpha<<'\n';
-        if(gain.is_open())gain<<photon<<' '<<-alpha<<'\n';
-        if(emission.is_open())emission<<photon<<' '<<rate<<' '<<rate*photon*ev_j<<'\n';
+        const auto p=optical_photon(photon,integrals.first,integrals.second,o);
+        if(absorption.is_open())absorption<<photon<<' '<<p.sigma<<' '<<p.epsilon2<<' '<<p.alpha<<'\n';
+        if(gain.is_open())gain<<photon<<' '<<-p.alpha<<'\n';
+        if(emission.is_open())emission<<photon<<' '<<p.rate<<' '<<p.power<<'\n';
       }
       if(absorption.is_open())absorption.close();
       if(gain.is_open())gain.close();
@@ -1815,7 +2202,14 @@ void Kpm::solve_optics()
     if(_plot_optical_absorption)outputs+=" kpm_optical_absorption.dat";
     if(_plot_spontaneous_emission)outputs+=" kpm_spontaneous_emission.dat";
     if(_plot_optical_gain)outputs+=" kpm_optical_gain.dat";
-    if(adaptive)outputs+=" kpm_optics_k_quadrature.dat";
+    if(adaptive) {
+      outputs+=" kpm_optics_k_quadrature.dat kpm_optics_iai_progress.dat";
+      if(live_frame) {
+        if(_plot_optical_absorption)outputs+=" kpm_optical_absorption_live.dat";
+        if(_plot_optical_gain)outputs+=" kpm_optical_gain_live.dat";
+        if(_plot_spontaneous_emission)outputs+=" kpm_spontaneous_emission_live.dat";
+      }
+    }
     Messages::info("KPM optics outputs:"+outputs);
     Messages::info("KPM optics completed in "+std::to_string(std::chrono::duration<double>(
         std::chrono::steady_clock::now()-started).count())+" s.");

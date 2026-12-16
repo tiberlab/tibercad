@@ -862,8 +862,10 @@ Kpm::do_init()
 
   const auto method = get_options().has_submodel("k-sampling") ?
       sampling.get_option("method", std::string("wedge")) : std::string("wedge");
-  if (method != "wedge" && method != "gmp")
-    throw InitFailedException("KPM k-sampling method must be 'wedge' or 'gmp'.");
+  if (method != "wedge" && method != "gmp" && method != "iai")
+    throw InitFailedException("KPM k-sampling method must be 'wedge', 'gmp' or 'iai' (optical photon spectra).");
+  // Module-level IAI selects optical quadrature. Other observables and the
+  // automatic-Fermi prepass retain the configured fixed wedge/periodic grid.
   _gmp_sampling = method == "gmp";
   _write_k_mesh = sampling_option("write_k_mesh", false);
 
