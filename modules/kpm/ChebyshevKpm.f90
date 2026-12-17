@@ -69,12 +69,10 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     trace_weight, lanczos_steps, color_period, color, block_size, prepared, gpu_devices, &
     fixed_center, fixed_width) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_double_complex, c_sizeof
-#ifdef KPM_WITH_CUDA
   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_null_ptr
-#endif
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use kpm_prepared_state
-!$ use omp_lib, only: omp_get_max_threads
+!$ use omp_lib, only: omp_get_max_threads, omp_get_num_threads
   implicit none
 
   integer(c_int) :: status
@@ -97,21 +95,28 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   integer, parameter :: max_block_width = 16, min_tile_rows = 512, max_tiles = 128
   integer, parameter :: min_entries_per_tile = 4096
   ! Match Kpm::CpuParallel at the C interface.
-  integer(c_int), parameter :: cpu_parallel_auto = 0, cpu_parallel_block = 2
+  integer(c_int), parameter :: cpu_parallel_auto = 0, cpu_parallel_probe = 1, cpu_parallel_block = 2
   integer(c_int64_t), parameter :: cpu_workspace_bytes = 256_c_int64_t * 1024 * 1024
   complex(c_double_complex), parameter :: phases(0:3) = [ &
       (1.0_c_double, 0.0_c_double), (0.0_c_double, 1.0_c_double), &
       (-1.0_c_double, 0.0_c_double), (0.0_c_double, -1.0_c_double)]
+  integer(c_int64_t) :: effective_cpu_workspace
   integer :: i, j, entry, alloc_status, read_begin, read_end, write_entry, total_probes
   integer :: thread_limit, probe_workers, row_workers, block_width, tile_rows, num_tiles, work_tiles, workspace_lanes
   integer(c_int), allocatable, target :: mirror_rows(:), mirror_columns(:), mirror_entries(:)
   integer, allocatable :: tile_begin(:), tile_end(:)
-  logical :: has_lower, has_upper, triangular, reuse_gpu
+  logical :: has_lower, has_upper, triangular, reuse_gpu, soa_done
   real(c_double) :: lower, upper, span, padding, magnitude
   real(c_double) :: safe_center, safe_width, trial_center, trial_width
   real(c_double), allocatable :: diagonal(:), radius(:)
   integer(c_int64_t), allocatable :: rng_states(:), cycle_seeds(:)
 #include "KpmTiming.fh"
+  interface
+    function kpm_cpu_workspace_budget() result(bytes) bind(C)
+      import c_int64_t
+      integer(c_int64_t) :: bytes
+    end function
+  end interface
 #ifdef KPM_WITH_CUDA
   type(c_ptr) :: gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries
 
@@ -424,7 +429,8 @@ contains
     thread_limit = 1
 !$ thread_limit = omp_get_max_threads()
     ! Reuse a bounded set of recurrence vectors even for many probes or threads.
-    workspace_lanes = int(max(1_c_int64_t, cpu_workspace_bytes / (48_c_int64_t * n)))
+    effective_cpu_workspace = min(cpu_workspace_bytes, kpm_cpu_workspace_budget())
+    workspace_lanes = int(max(1_c_int64_t, effective_cpu_workspace / (48_c_int64_t * n)))
     probe_workers = min(thread_limit, total_probes, workspace_lanes)
     tile_rows = max(min_tile_rows, 1 + (n - 1) / max_tiles)
     num_tiles = 1 + (n - 1) / tile_rows
@@ -442,22 +448,31 @@ contains
     cycle_seeds = seeds
     moments = 0.0_c_double
 
-    ! Folding groups probes by Hamiltonian. CPU scheduling is independent of that grouping.
-    ! A single probe/lane can still use the row team. The workspace cap limits
-    ! concurrent probe vectors, not parallelism over rows of a large H.
-    if (((total_probes > 1 .and. workspace_lanes > 1) .or. row_workers > 1) .and. &
-        (cpu_parallel == cpu_parallel_block .or. &
-         (cpu_parallel == cpu_parallel_auto .and. work_tiles > 1 .and. row_workers >= probe_workers))) then
-      call compute_blocks(alloc_status)
-      if (alloc_status /= 0) then
-        ! Release the block-only index before the low-memory fallback.
-        if (allocated(mirror_rows)) deallocate(mirror_rows)
-        if (allocated(mirror_columns)) deallocate(mirror_columns)
-        if (allocated(mirror_entries)) deallocate(mirror_entries)
+    ! Keep explicit probe scheduling and small jobs on the reference path.
+    ! The SoA engine uses one row team across all resident probe tiles.
+    soa_done = .false.
+    if (cpu_parallel /= cpu_parallel_probe .and. n >= 16384 .and. total_probes >= 4 .and. num_moments >= 128) then
+      call compute_soa(alloc_status)
+      soa_done = alloc_status == 0
+    end if
+    if (.not. soa_done) then
+      ! Folding groups probes by Hamiltonian. CPU scheduling is independent of that grouping.
+      ! A single probe/lane can still use the row team. The workspace cap limits
+      ! concurrent probe vectors, not parallelism over rows of a large H.
+      if (((total_probes > 1 .and. workspace_lanes > 1) .or. row_workers > 1) .and. &
+          (cpu_parallel == cpu_parallel_block .or. &
+           (cpu_parallel == cpu_parallel_auto .and. work_tiles > 1 .and. row_workers >= probe_workers))) then
+        call compute_blocks(alloc_status)
+        if (alloc_status /= 0) then
+          ! Release the block-only index before the low-memory fallback.
+          if (allocated(mirror_rows)) deallocate(mirror_rows)
+          if (allocated(mirror_columns)) deallocate(mirror_columns)
+          if (allocated(mirror_entries)) deallocate(mirror_entries)
+          call compute_probes(alloc_status)
+        end if
+      else
         call compute_probes(alloc_status)
       end if
-    else
-      call compute_probes(alloc_status)
     end if
     if (alloc_status /= 0) then
       status = 2
@@ -858,6 +873,325 @@ contains
       first_block = last_block + 1
     end do
   end subroutine compute_blocks
+
+
+  ! One row team advances every resident probe tile at the same polynomial
+  ! order. Real/imaginary planes and fixed 4/8-lane kernels avoid complex
+  ! shuffles and runtime-width loops in the sparse inner product.
+  subroutine compute_soa(allocation_status)
+    integer, intent(out) :: allocation_status
+    integer :: lanes, max_blocks, blocks, capacity, width, first_probe
+    integer :: tile, block, step, current, previous, spare, slot, lane, probe, active, actual_workers, trial
+    integer(c_int64_t) :: lane_bytes, reserved
+    real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start, direct_time, packed_time
+    real(c_double) :: layout_error
+    real(c_double), allocatable :: work(:, :, :, :, :), probe_moments(:, :)
+    real(c_double), allocatable :: inner(:, :, :, :), squared(:, :, :, :)
+    integer(c_int64_t), allocatable :: probe_seeds(:)
+    integer(c_int), allocatable, target :: packed_rows(:), packed_columns(:)
+    real(c_double), allocatable, target :: packed_real(:), packed_imag(:)
+    type(c_ptr) :: mr, mc, me, pr, pc, hr, hi
+    interface
+      subroutine kpm_cpu_scalar_rows(n, lanes, first, last, rows, columns, vals, diag, &
+          mr, mc, me, pr, pc, hr, hi, input, previous, alpha, beta, inner, squared) bind(C)
+        import c_int, c_double, c_double_complex, c_ptr
+        integer(c_int), value :: n, lanes, first, last
+        integer(c_int), intent(in) :: rows(*), columns(*)
+        complex(c_double_complex), intent(in) :: vals(*)
+        ! Exact extents keep input/previous and tile reductions disjoint
+        ! under Fortran argument-association rules as well as in memory.
+        real(c_double), intent(in) :: diag(n), input(2*lanes*n)
+        real(c_double), intent(inout) :: previous(2*lanes*n)
+        real(c_double), intent(out) :: inner(lanes), squared(lanes)
+        type(c_ptr), value :: mr, mc, me, pr, pc, hr, hi
+        real(c_double), value :: alpha, beta
+      end subroutine
+      subroutine kpm_profile_cpu_scalar(lanes, rhs, threads, packed, packing, recurrence) bind(C)
+        import c_int, c_double
+        integer(c_int), value :: lanes, rhs, threads, packed
+        real(c_double), value :: packing, recurrence
+      end subroutine
+    end interface
+
+    allocation_status = 0
+    if (triangular) then
+      call index_mirror(allocation_status)
+      if (allocation_status /= 0) return
+    end if
+    call balance_row_tiles(allocation_status)
+    if (allocation_status /= 0) return
+    ! Two complex vectors, moments, double-buffered row reductions and seeds.
+    lane_bytes = 32_c_int64_t * n + 8_c_int64_t * num_moments + 32_c_int64_t * num_tiles + 8
+    lanes = merge(8, 4, total_probes >= 16)
+    if (lane_bytes * lanes > effective_cpu_workspace) lanes = 4
+    max_blocks = int(min(int(1 + (total_probes - 1) / lanes, c_int64_t), &
+        effective_cpu_workspace / (lane_bytes * lanes)))
+    if (max_blocks < 1) then
+      allocation_status = 1
+      return
+    end if
+    capacity = lanes * max_blocks
+    reserved = lane_bytes * capacity
+    allocate(work(lanes, n, 2, 2, max_blocks), probe_moments(0:num_moments-1, capacity), &
+        inner(lanes, num_tiles, max_blocks, 2), squared(lanes, num_tiles, max_blocks, 2), &
+        probe_seeds(capacity), stat=allocation_status)
+    if (allocation_status /= 0) return
+    pack_start = kpm_wall_seconds()
+    call pack_cpu_rows(reserved, packed_rows, packed_columns, packed_real, packed_imag)
+    packed_seconds = kpm_wall_seconds() - pack_start
+    mr = c_null_ptr; mc = c_null_ptr; me = c_null_ptr
+    if (triangular) then
+      mr = c_loc(mirror_rows(1)); mc = c_loc(mirror_columns(1)); me = c_loc(mirror_entries(1))
+    end if
+    pr = c_null_ptr; pc = c_null_ptr; hr = c_null_ptr; hi = c_null_ptr
+    if (allocated(packed_rows)) then
+      pr = c_loc(packed_rows(1)); pc = c_loc(packed_columns(1))
+      hr = c_loc(packed_real(1)); hi = c_loc(packed_imag(1))
+    end if
+
+    actual_workers = 1
+    compute_start = kpm_wall_seconds()
+    first_probe = 1
+    do
+      width = min(capacity, total_probes - first_probe + 1)
+      blocks = 1 + (width - 1) / lanes
+      call prepare_batch(first_probe, width, probe_seeds(1:width))
+      probe_moments(0, 1:width) = trace_weight
+      direct_time = huge(1.0_c_double); packed_time = direct_time; layout_error = 0.0_c_double
+!$omp parallel default(none) shared(work,probe_moments,probe_seeds,inner,squared, &
+!$omp     lanes,blocks,width,first_probe,num_tiles,tile_begin,tile_end,row_workers,n, &
+!$omp     num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi,row_ptr,column,values,diagonal,actual_workers, &
+!$omp     packed_rows,packed_columns,packed_real,packed_imag,direct_time,packed_time,trial_start,layout_error,nnz) &
+!$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta,trial) &
+!$omp     num_threads(row_workers) if(row_workers > 1)
+!$omp single
+!$    actual_workers = omp_get_num_threads()
+!$omp end single
+      ! Match first touch to the recurrence's two-dimensional static schedule.
+!$omp do collapse(2) schedule(static)
+      do tile = 1, num_tiles
+        do block = 1, blocks
+          work(:, tile_begin(tile):tile_end(tile), :, :, block) = 0.0_c_double
+        end do
+      end do
+!$omp end do
+!$omp do schedule(static)
+      do block = 1, blocks
+        active = min(lanes, width - (block - 1) * lanes)
+        probe = (block - 1) * lanes
+        call initialize_soa(first_probe + probe, active, lanes, probe_seeds(probe+1:probe+active), &
+            work(:, :, :, :, block))
+      end do
+!$omp end do
+      ! Time both layouts on the initialized production input, without
+      ! changing seeds or q0. Trials overwrite only the disposable previous
+      ! buffer; beta=0 makes the real first recurrence independent of it.
+      if (first_probe == 1 .and. allocated(packed_rows)) then
+        do trial = 1, 4
+!$omp master
+          pr = c_null_ptr
+          if (mod(trial,2) == 0) pr = c_loc(packed_rows(1))
+          trial_start = kpm_wall_seconds()
+!$omp end master
+!$omp barrier
+!$omp do collapse(2) schedule(static) reduction(max:layout_error)
+          do tile = 1, num_tiles
+            do block = 1, blocks
+              call kpm_cpu_scalar_rows(n, lanes, tile_begin(tile), tile_end(tile), row_ptr, column, values, diagonal, &
+                  mr, mc, me, pr, pc, hr, hi, work(1,1,1,1,block), work(1,1,1,2,block), &
+                  1.0_c_double, 0.0_c_double, inner(1,tile,block,1), squared(1,tile,block,1))
+              ! Slot 2 is disposable before recurrence: use it to check the
+              ! packed trial against the direct trial, without extra vectors.
+              if (mod(trial,2) /= 0) then
+                inner(:,tile,block,2) = inner(:,tile,block,1)
+                squared(:,tile,block,2) = squared(:,tile,block,1)
+              else
+                do lane = 1, lanes
+                  if (.not. all(ieee_is_finite(inner(lane,tile,block,:))) .or. &
+                      .not. all(ieee_is_finite(squared(lane,tile,block,:)))) then
+                    layout_error = huge(1.0_c_double)
+                  else
+                    layout_error = max(layout_error, abs(inner(lane,tile,block,1)-inner(lane,tile,block,2)) / &
+                        max(1.0_c_double,abs(inner(lane,tile,block,2))))
+                    layout_error = max(layout_error, abs(squared(lane,tile,block,1)-squared(lane,tile,block,2)) / &
+                        max(1.0_c_double,abs(squared(lane,tile,block,2))))
+                  end if
+                end do
+              end if
+            end do
+          end do
+!$omp end do
+!$omp master
+          if (mod(trial,2) == 0) then
+            packed_time = min(packed_time,kpm_wall_seconds() - trial_start)
+          else
+            direct_time = min(direct_time,kpm_wall_seconds() - trial_start)
+          end if
+!$omp end master
+!$omp barrier
+        end do
+!$omp master
+        if (packed_time >= 0.97_c_double * direct_time .or. layout_error > 1.0e-10_c_double) then
+          pr = c_null_ptr; pc = c_null_ptr; hr = c_null_ptr; hi = c_null_ptr
+          deallocate(packed_rows,packed_columns,packed_real,packed_imag)
+        end if
+!$omp end master
+!$omp barrier
+      end if
+      current = 1; previous = 2; slot = 1
+      alpha = 1.0_c_double; beta = 0.0_c_double
+      do step = 1, num_moments / 2
+!$omp do collapse(2) schedule(static)
+        do tile = 1, num_tiles
+          do block = 1, blocks
+            ! H reads only current; the old previous vector is used only at
+            ! its own row, so overwriting it needs no scatter or extra vector.
+            call kpm_cpu_scalar_rows(n, lanes, tile_begin(tile), tile_end(tile), row_ptr, column, values, diagonal, &
+                mr, mc, me, pr, pc, hr, hi, work(1,1,1,current,block), work(1,1,1,previous,block), &
+                alpha, beta, inner(1,tile,block,slot), squared(1,tile,block,slot))
+          end do
+        end do
+!$omp end do
+!$omp master
+        do block = 1, blocks
+          do lane = 1, min(lanes, width - (block - 1) * lanes)
+            probe = (block - 1) * lanes + lane
+            if (step == 1) then
+              probe_moments(1, probe) = sum(inner(lane, :, block, slot))
+            else
+              probe_moments(2*step-1, probe) = 2.0_c_double * sum(inner(lane, :, block, slot)) - &
+                  probe_moments(1, probe)
+            end if
+            if (step <= (num_moments - 1) / 2) &
+                probe_moments(2*step, probe) = 2.0_c_double * sum(squared(lane, :, block, slot)) - trace_weight
+          end do
+        end do
+!$omp end master
+        spare = previous; previous = current; current = spare
+        slot = 3 - slot
+        alpha = 2.0_c_double; beta = -1.0_c_double
+      end do
+!$omp end parallel
+      call accumulate_batch(first_probe, width, probe_moments(:, 1:width))
+      if (width == total_probes - first_probe + 1) exit
+      first_probe = first_probe + width
+    end do
+    call kpm_profile_cpu_scalar(lanes, min(capacity,total_probes), actual_workers, &
+        merge(1,0,allocated(packed_rows)), packed_seconds, kpm_wall_seconds() - compute_start)
+  end subroutine compute_soa
+
+  recursive subroutine initialize_soa(first_probe, width, lanes, seeds, vectors)
+    integer, intent(in) :: first_probe, width, lanes
+    integer(c_int64_t), intent(in) :: seeds(width)
+    real(c_double), intent(inout) :: vectors(lanes, n, 2, 2)
+    integer(c_int64_t) :: states(8)
+    integer :: row, lane, atom, projection(8), probe
+    complex(c_double_complex) :: value
+    states(1:width) = seeds
+    if (groups < 0) then
+      do lane = 1, width
+        probe = (first_probe - 1) + (lane - 1)
+        row = group(1 + mod(probe, projections)) + probe / projections
+        vectors(lane,row,1,1) = sqrt(trace_weight)
+      end do
+    else
+      do row = 1, merge(groups, n, groups > 0)
+        do lane = 1, width
+          states(lane) = next_random_state(states(lane))
+          value = phases(ibits(states(lane), 62, 2))
+          ! The second buffer is temporary orbital noise for unfolding.
+          if (groups > 0) then
+            vectors(lane,row,1,2) = real(value,c_double)
+            vectors(lane,row,2,2) = aimag(value)
+          else
+            vectors(lane,row,1,1) = real(value,c_double)
+            vectors(lane,row,2,1) = aimag(value)
+          end if
+        end do
+      end do
+      if (groups > 0) then
+        do lane = 1, width
+          projection(lane) = 1 + mod((first_probe - 1) + (lane - 1), projections)
+        end do
+        do row = 1, n
+          if (group(row) <= 0) cycle
+          atom = 1 + (row - 1) / orbitals_per_atom
+          do lane = 1, width
+            value = phase(atom,projection(lane)) * &
+                cmplx(vectors(lane,group(row),1,2),vectors(lane,group(row),2,2),kind=c_double_complex)
+            vectors(lane,row,1,1) = real(value,c_double)
+            vectors(lane,row,2,1) = aimag(value)
+          end do
+        end do
+      end if
+    end if
+    if (color_period > 1) then
+      do lane = 1, width
+        probe = ((first_probe - 1) + (lane - 1)) / projections
+        do row = 1, n
+          if (poppar(iand(color(row),mod(probe,color_period))) /= 0) &
+              vectors(lane,row,:,1) = -vectors(lane,row,:,1)
+        end do
+      end do
+    end if
+  end subroutine initialize_soa
+
+  subroutine pack_cpu_rows(reserved, packed_rows, packed_columns, packed_real, packed_imag)
+    integer(c_int64_t), intent(in) :: reserved
+    integer(c_int), allocatable, target, intent(out) :: packed_rows(:), packed_columns(:)
+    real(c_double), allocatable, target, intent(out) :: packed_real(:), packed_imag(:)
+    integer(c_int64_t) :: entries, bytes
+    integer :: allocation_status, row, idx, entry, slot
+    interface
+      function kpm_cpu_pack_budget(reserved) result(bytes) bind(C)
+        import c_int64_t
+        integer(c_int64_t), value :: reserved
+        integer(c_int64_t) :: bytes
+      end function
+    end interface
+    if (num_moments < 512) return
+    entries = int(write_entry - 1,c_int64_t)
+    if (triangular) entries = 2 * entries
+    bytes = entries * 20 + (int(n,c_int64_t) + 1) * 4
+    if (entries <= 0 .or. entries >= huge(0_c_int)) return
+    if (bytes > kpm_cpu_pack_budget(reserved)) return
+    allocate(packed_rows(n+1), packed_columns(entries), packed_real(entries), packed_imag(entries), stat=allocation_status)
+    if (allocation_status /= 0) then
+      if (allocated(packed_rows)) deallocate(packed_rows)
+      if (allocated(packed_columns)) deallocate(packed_columns)
+      if (allocated(packed_real)) deallocate(packed_real)
+      if (allocated(packed_imag)) deallocate(packed_imag)
+      return
+    end if
+    packed_rows(1) = 1
+    do row = 1, n
+      packed_rows(row+1) = packed_rows(row) + row_ptr(row+1) - row_ptr(row)
+      if (triangular) packed_rows(row+1) = packed_rows(row+1) + mirror_rows(row+1) - mirror_rows(row)
+    end do
+!$omp parallel do default(none) shared(n,row_workers,row_ptr,column,values,triangular, &
+!$omp     mirror_rows,mirror_columns,mirror_entries,packed_rows,packed_columns,packed_real,packed_imag) &
+!$omp     private(row,idx,entry,slot) num_threads(row_workers) if(row_workers > 1) schedule(static)
+    do row = 1, n
+      slot = packed_rows(row)
+      do idx = row_ptr(row), row_ptr(row+1) - 1
+        packed_columns(slot) = column(idx)
+        packed_real(slot) = real(values(idx),c_double)
+        packed_imag(slot) = aimag(values(idx))
+        slot = slot + 1
+      end do
+      if (triangular) then
+        do idx = mirror_rows(row), mirror_rows(row+1) - 1
+          entry = mirror_entries(idx)
+          packed_columns(slot) = mirror_columns(idx)
+          packed_real(slot) = real(values(entry),c_double)
+          packed_imag(slot) = -aimag(values(entry))
+          slot = slot + 1
+        end do
+      end if
+    end do
+!$omp end parallel do
+  end subroutine pack_cpu_rows
+
 
   ! Balance entries (including implicit Hermitian neighbors), not just rows.
   ! Tiles remain contiguous for locality and have deterministic boundaries.

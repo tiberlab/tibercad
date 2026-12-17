@@ -1,5 +1,6 @@
 /* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
 #include "KpmTiming.h"
+#include "KpmScalarCpu.h"
 #include "KpmSnapshot.h"
 #include "KpmOpticalBatch.h"
 #include <algorithm>
@@ -264,6 +265,15 @@ extern "C" int kpm_k_safe_scale(void* snapshot) {
 #endif
 }
 
+extern "C" void kpm_profile_cpu_scalar(int lanes,int rhs,int threads,int packed,double packing,double recurrence) {
+  kpm_profile_count(kpm::CpuScalarSimdCalls,1);
+  kpm_profile_max(kpm::CpuScalarLanes,lanes);
+  kpm_profile_max(kpm::CpuScalarRhs,rhs);
+  kpm_profile_max(kpm::CpuScalarThreads,threads);
+  kpm_profile_count(kpm::CpuScalarPacked,packed);
+  kpm_profile_add(kpm::CpuScalarPack,packing);
+  kpm_profile_add(kpm::CpuScalarWork,recurrence);
+}
 extern "C" int kpm_set_worker_device(int device) {
 #ifdef KPM_WITH_CUDA
   return kpm_cuda_set_worker_device(device);
@@ -338,6 +348,15 @@ std::vector<std::string> kpm::timing_report() {
   if(times[Assembly] || times[Prepare] || times[Bounds] || times[CpuExpansion])
     line("KPM host times (s): ",{{"assembly/export",times[Assembly]},{"preparation",times[Prepare]},
         {"bounds",times[Bounds]},{"CPU recurrence",times[CpuExpansion]}});
+  if(counts[CpuScalarSimdCalls]) {
+    std::ostringstream s;s<<"KPM CPU scalar: "<<kpm_cpu_scalar_kernel()
+        <<"; max lanes/tile="<<counts[CpuScalarLanes]<<"; max RHS/batch="<<counts[CpuScalarRhs]
+        <<"; max team threads="<<counts[CpuScalarThreads]<<"; packed/direct calls="
+        <<counts[CpuScalarPacked]<<"/"<<counts[CpuScalarSimdCalls]-counts[CpuScalarPacked];
+    result.push_back(s.str());
+    line("KPM CPU scalar times (s, included in CPU recurrence): ",
+        {{"packing",times[CpuScalarPack]},{"batch compute/init",times[CpuScalarWork]}});
+  }
   if(counts[ProviderReinits] || counts[ProviderKUpdates]) {
     std::ostringstream s;s<<"KPM provider: full initialization="<<counts[ProviderReinits]
       <<", structure-reusing k updates="<<counts[ProviderKUpdates]

@@ -246,13 +246,40 @@ Colored probes round the requested count up to a complete cycle; that cost
 can exceed the requested count. Unfolding retains its independent projected
 random probes. LDOS uses orbital basis vectors, not stochastic local probes.
 
-For scalar DOS/spectral moments, ``cpu_parallel = auto`` may use a row
-team even for a single probe or a one-lane recurrence workspace. The lane
-limit caps concurrent vectors rather than CPU row parallelism. Small jobs
-retain probe workers; ``cpu_parallel = probe`` keeps the explicit probe-only
-policy. Row blocking of triangular CSR needs the implicit-Hermitian index;
-allocation failure retains the existing low-memory probe fallback. Reduction
-order can change roundoff without changing probes or the polynomial.
+For large CPU scalar DOS/spectral/unfolding jobs (dimension >= 16384,
+at least four probe/projector RHS and 128 moments), ``cpu_parallel = auto`` and ``block``
+use separate real/imaginary vector planes with fixed 4/8-lane kernels.
+An OpenMP row team advances all resident probe tiles at the same polynomial
+order. It retains two recurrence vectors per RHS, updating the previous
+vector in place; only the current vector supplies sparse neighbors.
+Row and probe tiling share matrix data and avoid repeating a complete
+moment loop and team synchronization for each small probe block.
+
+Runtime CPU detection selects AVX2/FMA on supported x86 systems, with
+portable SIMD kernels elsewhere. No global native-architecture build flag
+is needed. The recurrence budget is capped at 256 MiB and one quarter of
+available host memory headroom; it includes padded vectors, moments,
+seeds and double-buffered row reductions. A bounded optional CSR pack
+splits real/imaginary matrix values and materializes conjugate mirror rows,
+avoiding indirect mirror-value gathers in every recurrence. For at least
+512 moments, four alternating first-step trials compare packed and direct
+layouts on the initialized input. Packing is retained only with at least
+3% measured gain and finite tile inner products/norms matching the direct
+layout within a scaled tolerance of 1e-10. Trials consume no RNG states
+and do not modify q0.
+Its storage
+is limited to 256 MiB and one eighth of remaining host memory headroom,
+after reserving the recurrence workspace. Unavailable memory retains
+direct CSR/mirror kernels; recurrence allocation failure retains the
+previous block/probe implementation.
+
+``cpu_parallel = probe`` keeps the original independent-probe path.
+Smaller jobs retain existing scheduling. Probe seeds, Hadamard cycles,
+unfolding phases and trace normalization are unchanged. The two-moments
+Chebyshev identities and Lanczos/Gershgorin retries are retained; FMA
+and reduction changes can alter floating-point roundoff. One CPU summary
+reports the selected ISA, tile/batch/team sizes, packed/direct call counts
+and packing versus batch compute/init time.
 
 Unfolding phase construction parallelizes large atom/projector batches on
 the host, including one-projector batches. Small phase arrays stay serial.

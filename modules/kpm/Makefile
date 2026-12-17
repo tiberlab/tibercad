@@ -6,7 +6,7 @@ include $(topdir)/Make.common
 target := modules
 
 core := $(dll_prefix)tckpm_core$(shared_libext)
-core_objects := .$(ARCH)/KpmTiming$(obj-suffix) .$(ARCH)/ChebyshevKpm$(obj-suffix) .$(ARCH)/OpticalKpm$(obj-suffix) .$(ARCH)/OpticalKpmBatch$(obj-suffix) .$(ARCH)/OpticalKpmTwoEnergy$(obj-suffix) .$(ARCH)/OpticalKpmTbpm$(obj-suffix)
+core_objects := .$(ARCH)/KpmScalarCpu$(obj-suffix) .$(ARCH)/KpmTiming$(obj-suffix) .$(ARCH)/ChebyshevKpm$(obj-suffix) .$(ARCH)/OpticalKpm$(obj-suffix) .$(ARCH)/OpticalKpmBatch$(obj-suffix) .$(ARCH)/OpticalKpmTwoEnergy$(obj-suffix) .$(ARCH)/OpticalKpmTbpm$(obj-suffix)
 # The numeric core is linked by FC, so include the host C++ runtime explicitly.
 # Honor an explicit clang runtime choice; Darwin defaults to libc++.
 ifneq ($(filter -stdlib=libc++,$(CXXFLAGS)),)
@@ -58,7 +58,7 @@ $(cxx_header_stamp): $(cxx_headers) module.conf Makefile $(topdir)/Make.common $
 	@touch $@
 
 # KpmTiming.cpp is linked once into the numeric core.
-.$(ARCH)/KpmTiming$(obj-suffix): KpmTiming.cpp KpmTiming.h KpmSnapshot.h KpmOpticalBatch.h KpmFastChebData.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
+.$(ARCH)/KpmTiming$(obj-suffix): KpmTiming.cpp KpmTiming.h KpmSnapshot.h KpmScalarCpu.h KpmOpticalBatch.h KpmFastChebData.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
 	$(CXX) $(CXXFLAGS) -fopenmp $(core_cppflags) -c $< -o $@
 
 .$(ARCH)/OpticalKpmBatch$(obj-suffix): OpticalKpmBatch.cpp KpmOpticalBatch.h KpmTiming.h KpmFastChebData.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
@@ -77,6 +77,11 @@ $(cxx_header_stamp): $(cxx_headers) module.conf Makefile $(topdir)/Make.common $
 # Two-energy bin contraction and streaming kernels.
 .$(ARCH)/OpticalKpmTwoEnergy$(obj-suffix): OpticalKpmTwoEnergy.f90 KpmTiming.fh Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
 	$(FC) $(FCFLAGS) $(core_cppflags) -cpp -O3 -fopenmp -c $< -o $@
+
+# Portable scalar kernels plus runtime-dispatched AVX2/FMA, without a
+# machine-specific global -march setting.
+.$(ARCH)/KpmScalarCpu$(obj-suffix): KpmScalarCpu.cpp KpmScalarCpu.h KpmMemory.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
+	$(CXX) $(CXXFLAGS) -O3 -fopenmp $(core_cppflags) -c $< -o $@
 
 $(core): $(core_objects)
 	$(FC) $(FCFLAGS) -fopenmp $(core_link_flags) -o $@ $^ $(core_libs)
