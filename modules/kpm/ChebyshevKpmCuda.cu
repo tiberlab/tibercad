@@ -20,6 +20,8 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <sstream>
+#include <iomanip>
 #include <utility>
 #include <vector>
 
@@ -28,9 +30,10 @@ namespace
   constexpr int threads = 256;
   constexpr int warp_size = 32;
   constexpr int max_blocks = 512;
-  constexpr int max_probe_lanes = 32;
+  constexpr int max_probe_lanes = 64;
   constexpr int rows_per_seed = 128;
   constexpr int steps_per_reduction = 16;
+  static_assert(steps_per_reduction%2==0,"scalar graph chunks must preserve vector orientation");
 
   struct CudaError
   {
@@ -107,12 +110,12 @@ namespace
       std::size_t _capacity = 0;
   };
 
-  struct KernelChoice
-  {
-    int n, degree, lanes, probes, separate, block_size, mirror, sorted, kernel, grid;
+  struct ScalarChoice {
+    int n=0, nnz=0, total=0, projections=0, orders=0, requested=1, cap=1;
+    bool mirror=false, sorted=false, graph=false;
+    int layout=0, width=1, kernel=0, grid=max_blocks;
+    double chunk_ms=0;
   };
-
-  struct BatchChoice { int n, degree, total, cap, separate, block_size, mirror, width; };
   struct Workspace
   {
     Stream stream;
@@ -121,9 +124,12 @@ namespace
     DeviceArray<double> diagonal, products, fused_products;
     DeviceArray<std::uint64_t> seeds;
     DeviceArray<double2> partial;
-    kpm::CudaEventPool events, tuning_events;
-    std::vector<KernelChoice> kernel_choices;
-    std::vector<BatchChoice> batch_choices;
+    kpm::CudaEventPool events, tuning_events, scalar_events, init_events;
+    std::vector<ScalarChoice> scalar_choices;
+    DeviceArray<int> alternate_rows, alternate_columns;
+    DeviceArray<cuDoubleComplex> alternate_values;
+    std::vector<int> alternate_host_rows, alternate_host_columns;
+    int alternate_block=0;
     // One bounded symbolic plan per device; never retain Hamiltonian values.
     std::vector<int> pattern_rows, pattern_columns, pattern_mirror_rows,
         pattern_mirror_columns, pattern_mirror_entries, pattern_bsr_rows, pattern_bsr_columns;
@@ -228,17 +234,22 @@ namespace
   BlockCsr pack_blocks(int n, int block_size, int nnz, const int* rows, const int* columns,
       const void* values, const double* diagonal, const int* mirror_rows,
       const int* mirror_columns, const int* mirror_entries,
-      const std::vector<int>* layout_rows = nullptr, const std::vector<int>* layout_columns = nullptr)
+      const std::vector<int>* layout_rows = nullptr, const std::vector<int>* layout_columns = nullptr,
+      std::string* rejection = nullptr)
   {
-    if (block_size <= 1 || n % block_size != 0)
+    if (block_size <= 1 || n % block_size != 0) {
+      if(rejection)*rejection="block alignment";
       return {};
+    }
 
     const int block_rows = n / block_size;
     const auto block_area = static_cast<std::size_t>(block_size) * block_size;
     const auto entries = (mirror_rows ? 2u : 1u) * static_cast<std::size_t>(nnz) + n;
     // At least the diagonal blocks are needed. Skip formats with over 50% padding.
-    if (block_area > 2 * entries / block_rows)
+    if (block_area > 2 * entries / block_rows) {
+      if(rejection)*rejection="diagonal-block padding bound";
       return {};
+    }
 
     BlockCsr bsr;
     if (layout_rows) { bsr.rows = *layout_rows; bsr.columns = *layout_columns; }
@@ -267,8 +278,10 @@ namespace
       };
       for (int row = block * block_size; row < (block + 1) * block_size; ++row)
         visit_csr_row(row, rows, columns, mirror_rows, mirror_columns, mirror_entries, add_column);
-      if (excess_padding)
+      if (excess_padding) {
+        if(rejection)*rejection="block padding exceeds 50% storage bound";
         return {};
+      }
       bsr.rows.push_back(static_cast<int>(bsr.columns.size()));
     }
 
@@ -686,6 +699,92 @@ namespace
     }
   }
 
+
+  // Two RHS per physical lane. H entries are loaded once for both RHS;
+  // reductions retain 32 physical lanes, with a separate sum for each half.
+  __global__ void advance_rhs64(SparseMatrix matrix,int n,int probes,bool first_step,
+      bool separate,const cuDoubleComplex* current,cuDoubleComplex* previous,double2* partial)
+  {
+    const int lane=threadIdx.x%32;
+    const auto stride=static_cast<std::size_t>(gridDim.x)*(threads/32);
+    double2 product[2]={{0,0},{0,0}};
+    for(std::size_t row=static_cast<std::size_t>(blockIdx.x)*(threads/32)+threadIdx.x/32;
+        row<static_cast<std::size_t>(n);row+=stride)
+    {
+      cuDoubleComplex sum[2]={{0,0},{0,0}};
+      const auto add=[&](int column,cuDoubleComplex value) {
+        #pragma unroll
+        for(int half=0;half<2;++half) {
+          const int rhs=lane+32*half;
+          if(rhs<probes)sum[half]=cuCadd(sum[half],cuCmul(value,current[static_cast<std::size_t>(column)*64+rhs]));
+        }
+      };
+      if(matrix.block_size>1) {
+        const int size=matrix.block_size,block=row/size;
+        for(int entry=matrix.rows[block];entry<matrix.rows[block+1];++entry)
+          for(int j=0;j<size;++j)
+            add(matrix.columns[entry]*size+j,matrix.values[static_cast<std::size_t>(entry)*size*size+(row%size)*size+j]);
+      } else {
+        add(row,make_cuDoubleComplex(matrix.diagonal[row],0));
+        for(int e=matrix.rows[row]-1;e<matrix.rows[row+1]-1;++e)add(matrix.columns[e]-1,matrix.values[e]);
+        if(matrix.mirror_rows)
+          for(int e=matrix.mirror_rows[row]-1;e<matrix.mirror_rows[row+1]-1;++e)
+            add(matrix.mirror_columns[e]-1,cuConj(matrix.values[matrix.mirror_entries[e]-1]));
+      }
+      #pragma unroll
+      for(int half=0;half<2;++half) {
+        const int rhs=lane+32*half;
+        if(rhs<probes) {
+          const auto index=row*64+rhs;
+          const auto input=current[index];
+          auto value=sum[half];
+          if(!first_step)value=make_cuDoubleComplex(2*value.x-previous[index].x,2*value.y-previous[index].y);
+          previous[index]=value;
+          product[half].x+=input.x*value.x+input.y*value.y;
+          product[half].y+=value.x*value.x+value.y*value.y;
+        }
+      }
+    }
+    if(separate) {
+      auto sum=block_sum<32>(product[0]);
+      if(threadIdx.x<32)partial[static_cast<std::size_t>(blockIdx.x)*64+lane]=sum;
+      __syncthreads(); // The second reduction reuses block_sum's shared array.
+      sum=block_sum<32>(product[1]);
+      if(threadIdx.x<32)partial[static_cast<std::size_t>(blockIdx.x)*64+32+lane]=sum;
+    } else {
+      auto sum=block_sum(make_double2(product[0].x+product[1].x,product[0].y+product[1].y));
+      if(threadIdx.x==0)partial[blockIdx.x]=sum;
+    }
+  }
+
+  __global__ void scalar_trial_vectors(std::size_t count,int width,int n,
+      cuDoubleComplex* current,cuDoubleComplex* previous)
+  {
+    for(std::size_t i=static_cast<std::size_t>(blockIdx.x)*blockDim.x+threadIdx.x;i<count;
+        i+=static_cast<std::size_t>(gridDim.x)*blockDim.x) {
+      // Deterministic scratch only; no simulation seed or RNG state is touched.
+      const double amplitude=rsqrt(static_cast<double>(n));
+      const double sign=((i/width)^(i%width))&1 ? -amplitude:amplitude;
+      current[i]=make_cuDoubleComplex(sign,0);previous[i]=make_cuDoubleComplex(0,0);
+    }
+  }
+
+  __global__ void expand_scalar_csr(SparseMatrix source,int n,const int* full_rows,
+      int* full_columns,cuDoubleComplex* full_values)
+  {
+    for(int row=blockIdx.x*blockDim.x+threadIdx.x;row<n;row+=gridDim.x*blockDim.x) {
+      int target=full_rows[row]-1;
+      for(int e=source.rows[row]-1;e<source.rows[row+1]-1;++e,++target) {
+        full_columns[target]=source.columns[e];full_values[target]=source.values[e];
+      }
+      if(source.mirror_rows)
+        for(int e=source.mirror_rows[row]-1;e<source.mirror_rows[row+1]-1;++e,++target) {
+          full_columns[target]=source.mirror_columns[e];
+          full_values[target]=cuConj(source.values[source.mirror_entries[e]-1]);
+        }
+    }
+  }
+
   __global__ void reduce_products(const double2* partial, int blocks, int first_step,
       int num_moments, int first_probe, int projections, int probes, int partial_lanes, double* products)
   {
@@ -712,123 +811,6 @@ namespace
       projected_products[2 * step - 1] += sum.x;
       if (step <= (num_moments - 1) / 2)
         projected_products[2 * step] += sum.y;
-    }
-  }
-
-  template <int Lanes>
-  void compute_batch(const SparseMatrix& matrix, int n, int probes, int num_moments,
-      int first_probe, int projections, cuDoubleComplex* current, cuDoubleComplex* previous, double2* partial,
-      double* products, cudaStream_t stream)
-  {
-    const auto rows_per_block = threads / Lanes;
-    const std::size_t shared_bytes = static_cast<std::size_t>(matrix.block_size) * Lanes * sizeof(cuDoubleComplex);
-    const bool tiled = matrix.block_size > 1 && Lanes >= 4 &&
-        shared_bytes + (threads / warp_size) * (Lanes + 1) * sizeof(double2) <= matrix.shared_limit;
-    int grid_limit = max_blocks;
-    const auto block_count = [&](int kernel)
-    {
-      const int workers = kernel == 6 ? 2 : (kernel == 2 || kernel == 4 ? kernel : 1);
-      const auto groups = kernel == 1 ? static_cast<std::size_t>(n / matrix.block_size) *
-          (1 + (matrix.block_size - 1) / rows_per_block) :
-          static_cast<std::size_t>(1 + (n - 1) / (rows_per_block / workers));
-      return static_cast<int>(std::min<std::size_t>(grid_limit, groups));
-    };
-    const auto launch = [&](int kernel, bool first_step, double2* destination)
-    {
-      const auto blocks = block_count(kernel);
-      if (kernel == 1)
-        advance_block_probes<Lanes><<<blocks, threads, shared_bytes, stream>>>(matrix, n, probes, first_step,
-            projections > 1, current, previous, destination);
-      else if (kernel == 2)
-        advance_cooperative_probes<Lanes, 2><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
-            projections > 1, current, previous, destination);
-      else if (kernel == 4)
-        advance_cooperative_probes<Lanes, 4><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
-            projections > 1, current, previous, destination);
-      else if (kernel == 5)
-        advance_probes<Lanes,true><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
-            projections > 1, current, previous, destination);
-      else if (kernel == 6)
-        advance_cooperative_probes<Lanes,2,true><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
-            projections > 1, current, previous, destination);
-      else
-        advance_probes<Lanes><<<blocks, threads, 0, stream>>>(matrix, n, probes, first_step,
-            projections > 1, current, previous, destination);
-      check_cuda(cudaGetLastError(), "launch Chebyshev recurrence");
-    };
-    int kernel = 0;
-    const int num_steps = num_moments / 2;
-    if (num_steps >= 64)
-    {
-      auto& work = get_workspace();
-      // This key reuses only a performance choice, never matrix values/pattern.
-      const int average = static_cast<int>((static_cast<std::size_t>(matrix.nonzeros) *
-          (matrix.mirror_rows ? 2 : 1) + n) / n);
-      int degree = 1;
-      while (degree < average && degree < (1 << 29)) degree *= 2;
-      const auto found = std::find_if(work.kernel_choices.begin(), work.kernel_choices.end(),
-          [&](const KernelChoice& c) { return c.n == n && c.degree == degree && c.lanes == Lanes &&
-              c.probes == probes && c.separate == (projections > 1) &&
-              c.block_size == matrix.block_size && c.mirror == (matrix.mirror_rows != nullptr) &&
-              c.sorted == (matrix.row_order != nullptr); });
-      if (found != work.kernel_choices.end()) { kernel = found->kernel; grid_limit = found->grid; }
-      else
-      {
-        kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
-        // Trials read the same probes and overwrite first-step scratch only.
-        // No RNG advance, moment accumulation or current-vector mutation.
-        const std::array<int, 5> candidates{{0, matrix.block_size > 1 ? 1 : 2, 4, 5, 6}};
-        const int count = matrix.block_size > 1 ? (tiled ? 2 : 1) : (matrix.row_order ? 5 : 3);
-        float best = std::numeric_limits<float>::max();
-        const auto start = work.tuning_events.at(0);
-        const auto stop = work.tuning_events.at(1);
-        int best_grid = max_blocks;
-        const std::array<int,3> grids{{max_blocks,
-            std::min(max_blocks,work.properties.multiProcessorCount*2),
-            std::min(max_blocks,work.properties.multiProcessorCount*4)}};
-        const int grid_count = n >= 16384 ? 3 : 1;
-        for (int grid_index=0;grid_index<grid_count;++grid_index)
-        {
-          if (grid_index && std::find(grids.begin(),grids.begin()+grid_index,grids[grid_index]) != grids.begin()+grid_index) continue;
-          grid_limit=grids[grid_index];
-          for (int candidate = 0; candidate < count; ++candidate)
-          {
-            launch(candidates[candidate], true, partial);
-            check_cuda(cudaEventRecord(start, stream), "start sparse kernel selection");
-            for (int repeat = 0; repeat < 3; ++repeat) launch(candidates[candidate], true, partial);
-            check_cuda(cudaEventRecord(stop, stream), "stop sparse kernel selection");
-            check_cuda(cudaEventSynchronize(stop), "finish sparse kernel selection");
-            float milliseconds = 0;
-            check_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "time sparse kernel selection");
-            kpm_profile_count(kpm::Launches, 4);
-            if (milliseconds < best * 0.95f) { best = milliseconds; kernel = candidates[candidate]; best_grid=grid_limit; }
-          }
-        }
-        grid_limit=best_grid;
-        if (work.kernel_choices.size() == 8) work.kernel_choices.erase(work.kernel_choices.begin());
-        work.kernel_choices.push_back({n, degree, Lanes, probes, projections > 1,
-            matrix.block_size, matrix.mirror_rows != nullptr, matrix.row_order != nullptr, kernel, grid_limit});
-      }
-    }
-    const int blocks = block_count(kernel);
-    if (kernel == 1) kpm_profile_count(kpm::BsrTiledBatches, 1);
-    if (kernel == 2 || kernel == 4 || kernel == 6) kpm_profile_count(kpm::CsrCooperativeBatches, 1);
-    if (kernel == 5 || kernel == 6) kpm_profile_count(kpm::CsrSortedBatches,1);
-    const int partial_lanes = projections > 1 ? Lanes : 1;
-    kpm_profile_count(kpm::Launches, num_steps + (num_steps + steps_per_reduction - 1) / steps_per_reduction);
-    for (int step = 1; step <= num_steps; ++step)
-    {
-      const int slot = (step - 1) % steps_per_reduction;
-      launch(kernel, step == 1, partial + slot * blocks * partial_lanes);
-      std::swap(current, previous);
-
-      if (slot + 1 == steps_per_reduction || step == num_steps)
-      {
-        const dim3 grid(slot + 1, std::min(probes, projections));
-        reduce_products<<<grid, threads, 0, stream>>>(
-            partial, blocks, step - slot, num_moments, first_probe, projections, probes, partial_lanes, products);
-        check_cuda(cudaGetLastError(), "launch moment reduction");
-      }
     }
   }
 
@@ -942,62 +924,506 @@ namespace
     return lanes;
   }
 
-  template<int Lanes>
-  void trial_batch(const SparseMatrix& matrix,int n,int probes,bool separate,Workspace& work)
+
+  int scalar_blocks(const ScalarChoice& choice,const SparseMatrix& matrix,int n)
   {
-    const auto blocks=std::min(max_blocks,1+(n-1)/(threads/Lanes));
-    advance_probes<Lanes><<<blocks,threads,0,work.stream.get()>>>(matrix,n,probes,true,separate,
-        work.current.get(),work.previous.get(),work.partial.get());
-    check_cuda(cudaGetLastError(),"launch batch-width selection");
+    const int lanes=std::min(choice.width,32);
+    const int rows=threads/lanes;
+    const int workers=choice.kernel==6?2:(choice.kernel==2||choice.kernel==4?choice.kernel:1);
+    const auto groups=choice.kernel==1?static_cast<std::size_t>(n/matrix.block_size)*
+        (1+(matrix.block_size-1)/rows):static_cast<std::size_t>(1+(n-1)/(rows/workers));
+    return static_cast<int>(std::min<std::size_t>(choice.grid,groups));
   }
 
-  int select_batch_width(const SparseMatrix& matrix,int n,int total,int cap,bool separate,Workspace& work)
+  template<int Lanes>
+  void launch_scalar_lanes(const ScalarChoice& c,const SparseMatrix& matrix,int n,int probes,
+      bool first,bool separate,const cuDoubleComplex* current,cuDoubleComplex* previous,
+      double2* partial,cudaStream_t q)
   {
-    const int average=static_cast<int>((static_cast<std::size_t>(matrix.nonzeros)*
-        (matrix.mirror_rows?2:1)+n)/n);
-    int degree=1;while(degree<average && degree<(1<<29))degree*=2;
-    const auto found=std::find_if(work.batch_choices.begin(),work.batch_choices.end(),
-        [&](const BatchChoice& c){return c.n==n && c.degree==degree && c.total==total &&
-          c.cap==cap && c.separate==separate && c.block_size==matrix.block_size &&
-          c.mirror==(matrix.mirror_rows!=nullptr);});
-    if(found!=work.batch_choices.end())return found->width;
-    kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
-    const auto queue=work.stream.get();
-    // Trial vectors are scratch; real probe initialization follows selection.
-    // Zeroing also avoids evaluating Chebyshev products on uninitialized data.
-    check_cuda(cudaMemsetAsync(work.current.get(),0,static_cast<std::size_t>(n)*cap*sizeof(cuDoubleComplex),queue),
-        "clear batch-selection vectors");
-    const auto start=work.tuning_events.at(0),stop=work.tuning_events.at(1);
-    float best=std::numeric_limits<float>::max();int width=cap;
-    for(int lanes=cap;lanes>=1;lanes/=2)
-    {
-      const auto launch=[&]{
-        const int probes=std::min(total,lanes);
-        switch(lanes) {
-          case 1:trial_batch<1>(matrix,n,probes,separate,work);break;
-          case 2:trial_batch<2>(matrix,n,probes,separate,work);break;
-          case 4:trial_batch<4>(matrix,n,probes,separate,work);break;
-          case 8:trial_batch<8>(matrix,n,probes,separate,work);break;
-          case 16:trial_batch<16>(matrix,n,probes,separate,work);break;
-          case 32:trial_batch<32>(matrix,n,probes,separate,work);break;
-        }
-      };
-      launch();
-      check_cuda(cudaEventRecord(start,queue),"start batch-width selection");
-      for(int repeat=0;repeat<3;++repeat)launch();
-      check_cuda(cudaEventRecord(stop,queue),"stop batch-width selection");
-      check_cuda(cudaEventSynchronize(stop),"finish batch-width selection");
-      float ms=0;check_cuda(cudaEventElapsedTime(&ms,start,stop),"time batch-width selection");
-      kpm_profile_count(kpm::Launches,4);
-      // Compare estimated cost for the complete task, including its short tail,
-      // rather than favoring small batches by their single-launch latency.
-      const float cost=ms*(1+(total-1)/lanes);
-      if(cost<best*0.95f){best=cost;width=lanes;}
+    const int blocks=scalar_blocks(c,matrix,n);
+    if(c.kernel==1)
+      advance_block_probes<Lanes><<<blocks,threads,static_cast<std::size_t>(matrix.block_size)*Lanes*sizeof(cuDoubleComplex),q>>>(
+          matrix,n,probes,first,separate,current,previous,partial);
+    else if(c.kernel==2)
+      advance_cooperative_probes<Lanes,2><<<blocks,threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);
+    else if(c.kernel==4)
+      advance_cooperative_probes<Lanes,4><<<blocks,threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);
+    else if(c.kernel==5)
+      advance_probes<Lanes,true><<<blocks,threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);
+    else if(c.kernel==6)
+      advance_cooperative_probes<Lanes,2,true><<<blocks,threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);
+    else
+      advance_probes<Lanes><<<blocks,threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);
+  }
+  void launch_scalar(const ScalarChoice& c,const SparseMatrix& matrix,int n,int probes,bool first,
+      bool separate,const cuDoubleComplex* current,cuDoubleComplex* previous,double2* partial,cudaStream_t q)
+  {
+    switch(c.width) {
+      case 1:launch_scalar_lanes<1>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
+      case 2:launch_scalar_lanes<2>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
+      case 4:launch_scalar_lanes<4>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
+      case 8:launch_scalar_lanes<8>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
+      case 16:launch_scalar_lanes<16>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
+      case 32:launch_scalar_lanes<32>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
+      case 64:advance_rhs64<<<scalar_blocks(c,matrix,n),threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);break;
+      default:throw std::logic_error("invalid scalar RHS width");
     }
-    if(work.batch_choices.size()==8)work.batch_choices.erase(work.batch_choices.begin());
-    work.batch_choices.push_back({n,degree,total,cap,separate,matrix.block_size,
-        matrix.mirror_rows!=nullptr,width});
-    return width;
+    check_cuda(cudaGetLastError(),"launch scalar recurrence");
+  }
+
+  const char* scalar_kernel_name(int kernel) {
+    switch(kernel) {case 1:return "BSR-tiled";case 2:return "CSR-coop2";case 4:return "CSR-coop4";
+      case 5:return "CSR-sorted";case 6:return "CSR-sorted-coop2";case 7:return "dual-RHS64";default:return "row";}
+  }
+  std::string scalar_layout_name(int layout) {
+    return layout==0?"input-CSR":layout==1?"full-CSR":"BSR"+std::to_string(layout);
+  }
+  void scalar_note(const std::string& note) { kpm_profile_scalar_note(note.c_str()); }
+
+  struct ScalarGraph {
+#if CUDART_VERSION >= 10000
+    cudaGraph_t graph=nullptr;
+    cudaGraphExec_t executable=nullptr;
+    ~ScalarGraph(){if(executable)cudaGraphExecDestroy(executable);if(graph)cudaGraphDestroy(graph);}
+    bool build(const ScalarChoice& c,const SparseMatrix& matrix,int n,int probes,bool separate,Workspace& work,bool swapped=false)
+    {
+      const auto q=work.stream.get();
+      auto status=cudaStreamBeginCapture(q,cudaStreamCaptureModeThreadLocal);
+      if(status!=cudaSuccess){cudaGetLastError();return false;}
+      try {
+        auto* current=swapped?work.previous.get():work.current.get();
+        auto* previous=swapped?work.current.get():work.previous.get();
+        const int blocks=scalar_blocks(c,matrix,n),lanes=separate?c.width:1;
+        for(int step=0;step<steps_per_reduction;++step) {
+          launch_scalar(c,matrix,n,probes,false,separate,current,previous,work.partial.get()+step*blocks*lanes,q);
+          std::swap(current,previous);
+        }
+      } catch(...) {
+        cudaStreamEndCapture(q,&graph);cudaGetLastError();return false;
+      }
+      status=cudaStreamEndCapture(q,&graph);
+      if(status==cudaSuccess)status=cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0);
+      if(status!=cudaSuccess){cudaGetLastError();return false;}
+      return true;
+    }
+    void launch(cudaStream_t q){
+      check_cuda(cudaGraphLaunch(executable,q),"launch scalar recurrence graph");
+      kpm_profile_count(kpm::ScalarGraphReplays,1);
+    }
+#else
+    bool build(const ScalarChoice&,const SparseMatrix&,int,int,bool,Workspace&,bool=false){return false;}
+    void launch(cudaStream_t){throw std::logic_error("CUDA Graph unavailable");}
+#endif
+    ScalarGraph()=default;
+    ScalarGraph(const ScalarGraph&)=delete;
+  };
+
+  void reset_scalar_trial(int n,int width,int orders,int projections,Workspace& w)
+  {
+    const auto count=static_cast<std::size_t>(n)*width;
+    scalar_trial_vectors<<<std::min<std::size_t>(max_blocks,1+(count-1)/threads),threads,0,w.stream.get()>>>(
+        count,width,n,w.current.get(),w.previous.get());
+    check_cuda(cudaGetLastError(),"initialize scalar scratch vectors");
+    check_cuda(cudaMemsetAsync(w.products.get(),0,static_cast<std::size_t>(orders)*projections*sizeof(double),
+        w.stream.get()),"clear scalar trial moments");
+  }
+
+  double scalar_trial(const ScalarChoice& c,const SparseMatrix& matrix,int n,int probes,
+      int orders,int projections,Workspace& w,ScalarGraph* graph=nullptr)
+  {
+    const auto q=w.stream.get();
+    const int blocks=scalar_blocks(c,matrix,n),lanes=projections>1?c.width:1;
+    reset_scalar_trial(n,c.width,orders,projections,w);
+    const auto start=w.tuning_events.at(0),stop=w.tuning_events.at(1);
+    const auto warm_start=w.tuning_events.at(2),warm_stop=w.tuning_events.at(3);
+    check_cuda(cudaEventRecord(warm_start,q),"start scalar trial warmup");
+    if(graph)graph->launch(q);
+    else {
+      auto* current=w.current.get();auto* previous=w.previous.get();
+      for(int step=0;step<2;++step) {
+        launch_scalar(c,matrix,n,probes,false,projections>1,current,previous,w.partial.get(),q);
+        std::swap(current,previous);
+      }
+    }
+    check_cuda(cudaEventRecord(warm_stop,q),"stop scalar trial warmup");
+    reset_scalar_trial(n,c.width,orders,projections,w);
+    check_cuda(cudaEventRecord(start,q),"start steady scalar trial");
+    if(graph)graph->launch(q);
+    else {
+      auto* current=w.current.get();auto* previous=w.previous.get();
+      for(int step=0;step<steps_per_reduction;++step) {
+        launch_scalar(c,matrix,n,probes,false,projections>1,current,previous,
+            w.partial.get()+step*blocks*lanes,q);
+        std::swap(current,previous);
+      }
+    }
+    reduce_products<<<dim3(steps_per_reduction,std::min(probes,projections)),threads,0,q>>>(
+        w.partial.get(),blocks,2,orders,0,projections,probes,lanes,w.products.get());
+    check_cuda(cudaGetLastError(),"reduce scalar trial moments");
+    check_cuda(cudaEventRecord(stop,q),"stop steady scalar trial");
+    check_cuda(cudaEventSynchronize(stop),"finish steady scalar trial");
+    float ms=0;check_cuda(cudaEventElapsedTime(&ms,start,stop),"time steady scalar trial");
+    float warm_ms=0;
+    check_cuda(cudaEventElapsedTime(&warm_ms,warm_start,warm_stop),"time scalar trial warmup");
+    kpm_profile_add(kpm::ScalarTuneDevice,(ms+warm_ms)*0.001);
+    const int trial_kernels=graph?2*steps_per_reduction+3:steps_per_reduction+5;
+    kpm_profile_count(kpm::Launches,trial_kernels);
+    kpm_profile_count(kpm::ScalarTrialKernels,trial_kernels);
+    return ms;
+  }
+
+  bool scalar_layout(int layout,const SparseMatrix& base,int n,int nnz,const int* rows,const int* columns,
+      const void* values,const double* diagonal,const int* mr,const int* mc,const int* me,
+      bool pattern_valid,Workspace& w,SparseMatrix& matrix,double& preparation_ms,std::string* rejection=nullptr)
+  {
+    preparation_ms=0;
+    if(layout==0){matrix=base;return true;}
+    struct PreparationTime {
+      double began;double& elapsed;
+      ~PreparationTime() {
+        elapsed=(kpm_wall_seconds()-began)*1000;
+        kpm_profile_add(kpm::ScalarLayoutHost,elapsed*0.001);
+      }
+    } preparation{kpm_wall_seconds(),preparation_ms};
+    const auto q=w.stream.get();
+    std::size_t free_bytes,total_bytes;check_cuda(cudaMemGetInfo(&free_bytes,&total_bytes),"inspect alternate layout memory");
+    const auto reclaim=w.alternate_values.capacity()*sizeof(cuDoubleComplex)+
+        (w.alternate_rows.capacity()+w.alternate_columns.capacity())*sizeof(int);
+    const auto budget=std::min<std::size_t>(512u*1024u*1024u,(free_bytes+reclaim)/8);
+    const auto effective=static_cast<std::size_t>(nnz)*(mr?2:1);
+    // Bound conversion and device buffers before allocating a candidate.
+    const auto needed=layout==1?effective*(sizeof(cuDoubleComplex)+sizeof(int))+
+        (static_cast<std::size_t>(n)+1)*sizeof(int):2*(effective+n)*sizeof(cuDoubleComplex)+
+        (static_cast<std::size_t>(n)+1+2*effective)*sizeof(int);
+    if(needed>budget) {
+      if(rejection)*rejection="bounded layout workspace (estimated "+std::to_string(needed)+" bytes, budget "+std::to_string(budget)+")";
+      return false;
+    }
+    bool success=false;
+    try {
+      if(layout==1) {
+        if(!mr || effective>=static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+          if(rejection)*rejection="no Hermitian mirror or CSR index limit";
+          return false;
+        }
+        std::vector<int> full_rows(static_cast<std::size_t>(n)+1,1);
+        for(int row=0;row<n;++row)
+          full_rows[row+1]=full_rows[row]+rows[row+1]-rows[row]+mr[row+1]-mr[row];
+        w.alternate_rows.reserve(full_rows.size());w.alternate_columns.reserve(effective);w.alternate_values.reserve(effective);
+        w.alternate_rows.upload(full_rows.data(),full_rows.size(),q);
+        expand_scalar_csr<<<std::min(max_blocks,1+(n-1)/threads),threads,0,q>>>(
+            base,n,w.alternate_rows.get(),w.alternate_columns.get(),w.alternate_values.get());
+        check_cuda(cudaGetLastError(),"expand full scalar CSR");
+        kpm_profile_count(kpm::Launches,1);
+        // full_rows is host staging storage; keep it alive until H2D and the
+        // dependent conversion have completed, including on pageable hosts.
+        check_cuda(cudaStreamSynchronize(q),"finish full CSR conversion");
+        matrix={w.alternate_rows.get(),w.alternate_columns.get(),w.alternate_values.get(),w.diagonal.get(),
+            nullptr,nullptr,nullptr,1,static_cast<int>(effective),w.properties.sharedMemPerBlock,base.row_order};
+      } else {
+        const bool cached=pattern_valid && w.alternate_block==layout && !w.alternate_host_rows.empty();
+        auto packed=pack_blocks(n,layout,nnz,rows,columns,values,diagonal,mr,mc,me,
+            cached?&w.alternate_host_rows:nullptr,cached?&w.alternate_host_columns:nullptr,rejection);
+        if(packed.rows.empty())return false;
+        w.alternate_rows.reserve(packed.rows.size());w.alternate_columns.reserve(packed.columns.size());
+        w.alternate_values.reserve(packed.values.size());
+        w.alternate_rows.upload(packed.rows.data(),packed.rows.size(),q);
+        w.alternate_columns.upload(packed.columns.data(),packed.columns.size(),q);
+        w.alternate_values.upload(packed.values.data(),packed.values.size(),q);
+        matrix={w.alternate_rows.get(),w.alternate_columns.get(),w.alternate_values.get(),nullptr,
+            nullptr,nullptr,nullptr,layout,nnz,w.properties.sharedMemPerBlock,nullptr};
+        check_cuda(cudaStreamSynchronize(q),"finish BSR trial upload");
+        w.alternate_host_rows=std::move(packed.rows);w.alternate_host_columns=std::move(packed.columns);
+      }
+      check_cuda(cudaStreamSynchronize(q),"finish alternate scalar layout");
+      w.alternate_block=layout;success=true;
+    } catch(const std::bad_alloc&) {
+      if(rejection)*rejection="host allocation unavailable";
+      w.alternate_block=0;w.alternate_host_rows.clear();w.alternate_host_columns.clear();
+    } catch(const CudaError& error) {
+      if(error.status!=cudaErrorMemoryAllocation)throw;
+      if(rejection)*rejection="GPU allocation unavailable";
+      cudaGetLastError();w.alternate_rows.reserve(0);w.alternate_columns.reserve(0);w.alternate_values.reserve(0);
+      w.alternate_block=0;w.alternate_host_rows.clear();w.alternate_host_columns.clear();
+    }
+    return success;
+  }
+
+
+  std::vector<double> scalar_trial_products(int orders,int projections,Workspace& w)
+  {
+    constexpr int checked=2*steps_per_reduction+3;
+    std::vector<double> result(static_cast<std::size_t>(checked)*projections);
+    check_cuda(cudaMemcpy2DAsync(result.data(),checked*sizeof(double),w.products.get(),static_cast<std::size_t>(orders)*sizeof(double),
+        checked*sizeof(double),projections,cudaMemcpyDeviceToHost,w.stream.get()),"copy scratch validation moments");
+    check_cuda(cudaStreamSynchronize(w.stream.get()),"finish scratch validation");
+    return result;
+  }
+
+  bool validate_scalar_choice(const ScalarChoice& c,const SparseMatrix& matrix,int n,int total,
+      int orders,int projections,const std::vector<double>& reference,Workspace& w,double& error)
+  {
+    kpm::PhaseTimer validation(kpm::ScalarValidation);(void)validation;
+    const int probes=std::min(total,c.width);
+    scalar_trial(c,matrix,n,probes,orders,projections,w);
+    const auto products=scalar_trial_products(orders,projections,w);
+    error=0;
+    for(int p=0;p<projections;++p) {
+      const int count=p<probes?1+(probes-1-p)/projections:0;
+      for(std::size_t m=0;m<reference.size();++m) {
+        const double expected=reference[m]*count,actual=products[static_cast<std::size_t>(p)*reference.size()+m];
+        if(!std::isfinite(actual))return false;
+        error=std::max(error,std::abs(actual-expected)/std::max(1.0,std::abs(expected)));
+      }
+    }
+    return error<=1e-8;
+  }
+
+  ScalarChoice select_scalar_plan(const SparseMatrix& base,int n,int nnz,int total,int projections,
+      int orders,int cap,int requested,const int* rows,const int* columns,const void* values,const double* diagonal,
+      const int* mr,const int* mc,const int* me,bool pattern_valid,Workspace& w,SparseMatrix& selected)
+  {
+    const auto key=[&](const ScalarChoice& c){return c.n==n && c.nnz==nnz && c.total==total &&
+        c.projections==projections && c.orders==orders && c.requested==requested && c.cap==cap &&
+        c.mirror==(mr!=nullptr) && c.sorted==(base.row_order!=nullptr);};
+    auto found=std::find_if(w.scalar_choices.begin(),w.scalar_choices.end(),key);
+    if(found!=w.scalar_choices.end()) {
+      double prepare=0;
+      if(scalar_layout(found->layout,base,n,nnz,rows,columns,values,diagonal,mr,mc,me,
+          pattern_valid,w,selected,prepare))return *found;
+      w.scalar_choices.erase(found);
+    }
+    kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
+    const auto started=kpm_wall_seconds();
+    ScalarChoice baseline;
+    baseline.n=n;baseline.nnz=nnz;baseline.total=total;baseline.projections=projections;
+    baseline.orders=orders;baseline.requested=requested;baseline.cap=cap;baseline.mirror=mr!=nullptr;baseline.sorted=base.row_order!=nullptr;
+    baseline.width=1;while(baseline.width<std::min(total,32) && baseline.width<cap)baseline.width*=2;
+    // The scratch RHS differ by a global sign, so their quadratic products
+    // must equal the independent one-RHS reference (per-projector counts).
+    auto reference_choice=baseline;reference_choice.width=1;reference_choice.kernel=0;
+    scalar_trial(reference_choice,base,n,1,orders,1,w);
+    const auto reference=scalar_trial_products(orders,1,w);
+    ScalarChoice winner=baseline;
+    const auto task_cost=[&](const ScalarChoice& c,double prepare){
+      return c.chunk_ms*(1+(total-1)/c.width)*(orders/2.0)/steps_per_reduction+prepare;
+    };
+    baseline.chunk_ms=scalar_trial(baseline,base,n,std::min(total,baseline.width),orders,projections,w);
+    winner=baseline;
+    const double baseline_cost=task_cost(baseline,0);
+    double best_cost=baseline_cost;
+    std::vector<int> layouts{0};
+    if(mr)layouts.push_back(1);
+    if(requested>1) {
+      // Only divisors of the atom basis, so a block never crosses atoms.
+      for(int size:{requested,requested/2,5,2})
+        if(size>1 && requested%size==0 && n%size==0 &&
+            std::find(layouts.begin(),layouts.end(),size)==layouts.end())layouts.push_back(size);
+    }
+    for(int layout:layouts) {
+      SparseMatrix matrix=base;double prepare=0;std::string rejection;
+      if(!scalar_layout(layout,base,n,nnz,rows,columns,values,diagonal,mr,mc,me,pattern_valid,w,matrix,prepare,&rejection)) {
+        scalar_note("KPM CUDA scalar trial: device="+std::to_string(w.device)+" layout="+scalar_layout_name(layout)+
+            " skipped ("+rejection+"); prepare_ms="+std::to_string(prepare));continue;
+      }
+      std::vector<std::pair<double,ScalarChoice>> coarse;
+      std::ostringstream width_times;width_times<<std::fixed<<std::setprecision(4);
+      for(int width=1;width<=cap;width*=2) {
+        // Keep narrow candidates for genuinely small workloads; avoid wasting
+        // expensive trials on one/two RHS when many vectors are available.
+        if(width<4 && total>=4 && cap>=4)continue;
+        ScalarChoice c=baseline;c.layout=layout;c.width=width;c.kernel=width==64?7:0;
+        c.chunk_ms=scalar_trial(c,matrix,n,std::min(total,width),orders,projections,w);
+        coarse.emplace_back(task_cost(c,prepare),c);
+        width_times<<(coarse.size()>1?",":"")<<width<<":"<<c.chunk_ms;
+      }
+      std::stable_sort(coarse.begin(),coarse.end(),
+          [](const std::pair<double,ScalarChoice>& a,const std::pair<double,ScalarChoice>& b){return a.first<b.first;});
+      ScalarChoice layout_best=coarse.front().second;
+      double layout_cost=coarse.front().first;
+      // Refine two competitive widths jointly with kernel/grid, not a single
+      // width chosen permanently using only the row kernel.
+      const int refine=std::min<int>(2,coarse.size());
+      for(int width_index=0;width_index<refine;++width_index) {
+        auto c=coarse[width_index].second;
+        std::vector<int> kernels=c.width==64?std::vector<int>{7}:std::vector<int>{0};
+        if(c.width<64) {
+          if(matrix.block_size>1) {
+            const auto shared=static_cast<std::size_t>(matrix.block_size)*c.width*sizeof(cuDoubleComplex)+
+                (threads/warp_size)*(c.width+1)*sizeof(double2);
+            if(c.width>=4 && shared<=matrix.shared_limit)kernels.push_back(1);
+          } else {
+            kernels.push_back(2);kernels.push_back(4);
+            if(matrix.row_order){kernels.push_back(5);kernels.push_back(6);}
+          }
+        }
+        std::vector<int> grids{max_blocks};
+        for(int grid:{std::min(max_blocks,w.properties.multiProcessorCount*2),
+                      std::min(max_blocks,w.properties.multiProcessorCount*4)})
+          if(std::find(grids.begin(),grids.end(),grid)==grids.end())grids.push_back(grid);
+        for(int kernel:kernels)for(int grid:grids) {
+          if(kernel==c.kernel && grid==max_blocks)continue; // Already measured above.
+          auto trial=c;trial.kernel=kernel;trial.grid=grid;
+          trial.chunk_ms=scalar_trial(trial,matrix,n,std::min(total,trial.width),orders,projections,w);
+          const double cost=task_cost(trial,prepare);
+          if(cost<layout_cost*0.98){layout_cost=cost;layout_best=trial;}
+        }
+      }
+      double validation_error=0;
+      if(!validate_scalar_choice(layout_best,matrix,n,total,orders,projections,reference,w,validation_error)) {
+        scalar_note("KPM CUDA scalar trial: layout="+scalar_layout_name(layout)+
+            " rejected by scratch moment validation; baseline retained");
+        continue;
+      }
+      std::ostringstream log;log<<std::fixed<<std::setprecision(4)
+          <<"KPM CUDA scalar trial: device="<<w.device<<" n="<<n<<" RHS="<<total
+          <<" layout="<<scalar_layout_name(layout)<<" width="<<layout_best.width
+          <<" kernel="<<scalar_kernel_name(layout_best.kernel)<<" grid="<<layout_best.grid
+          <<" chunk16+reduce_ms="<<layout_best.chunk_ms<<" prepare_ms="<<prepare
+          <<" estimated_task_s="<<layout_cost*0.001<<" row_width_chunk_ms={"<<width_times.str()<<"}"<<std::scientific<<" validation_rel_error="<<validation_error;
+      scalar_note(log.str());
+      if(layout_cost<best_cost*0.97){best_cost=layout_cost;winner=layout_best;}
+    }
+    double final_prepare=0;
+    if(!scalar_layout(winner.layout,base,n,nnz,rows,columns,values,diagonal,mr,mc,me,pattern_valid,w,selected,final_prepare)) {
+      winner=baseline;selected=base;best_cost=baseline_cost;
+    }
+    if(w.scalar_choices.size()==8)w.scalar_choices.erase(w.scalar_choices.begin());
+    w.scalar_choices.push_back(winner);
+    std::ostringstream log;log<<std::fixed<<std::setprecision(4)
+        <<"KPM CUDA scalar selected: device="<<w.device<<" n="<<n<<" nnz="<<nnz<<" RHS="<<total
+        <<" input_mirror="<<(mr?"yes":"no")<<" requested_block="<<requested<<" width_cap="<<cap
+        <<" layout="<<scalar_layout_name(winner.layout)<<" mirror="<<(selected.mirror_rows?"yes":"no")
+        <<" width="<<winner.width<<" kernel="<<scalar_kernel_name(winner.kernel)<<" grid="<<winner.grid
+        <<" baseline_chunk16+reduce_ms="<<baseline.chunk_ms<<" baseline_estimated_s="<<baseline_cost*0.001<<" selected_estimated_s="<<best_cost*0.001
+        <<" search_wall_s="<<kpm_wall_seconds()-started<<" (estimates, not full A/B solves)";
+    scalar_note(log.str());
+    return winner;
+  }
+
+
+  void select_scalar_graph(ScalarChoice& c,const SparseMatrix& matrix,int n,int total,
+      int orders,int projections,Workspace& w)
+  {
+    if(orders<512)return;
+    kpm::PhaseTimer graph_tuning(kpm::GpuTune);(void)graph_tuning;
+    const auto began=kpm_wall_seconds();
+    ScalarGraph graph;
+    const int probes=std::min(total,c.width);
+    const bool built=graph.build(c,matrix,n,probes,projections>1,w);
+    const double build=kpm_wall_seconds()-began;
+    kpm_profile_add(kpm::ScalarGraphBuild,build);
+    if(!built) {
+      scalar_note("KPM CUDA scalar graph: device="+std::to_string(w.device)+" capture unavailable; using ordinary launches");
+      return;
+    }
+    const double plain1=scalar_trial(c,matrix,n,probes,orders,projections,w);
+    const double graph1=scalar_trial(c,matrix,n,probes,orders,projections,w,&graph);
+    const double plain2=scalar_trial(c,matrix,n,probes,orders,projections,w);
+    const auto ordinary_products=scalar_trial_products(orders,projections,w);
+    const double graph2=scalar_trial(c,matrix,n,probes,orders,projections,w,&graph);
+    const auto graph_products=scalar_trial_products(orders,projections,w);
+    double validation_error=0;
+    for(std::size_t i=0;i<graph_products.size();++i) {
+      if(!std::isfinite(graph_products[i])) { validation_error=std::numeric_limits<double>::infinity();break; }
+      validation_error=std::max(validation_error,std::abs(graph_products[i]-ordinary_products[i])/
+          std::max(1.0,std::abs(ordinary_products[i])));
+    }
+    const double plain=std::min(plain1,plain2),captured=std::min(graph1,graph2);
+    const int chunks=(orders/2-1)/steps_per_reduction;
+    c.graph=validation_error<=1e-10 && captured<plain*0.97 && (plain-captured)*chunks>2*build*1000;
+    std::ostringstream log;log<<std::fixed<<std::setprecision(4)
+        <<"KPM CUDA scalar graph trial: device="<<w.device<<" width="<<c.width<<" probes="<<probes
+        <<" plain_chunk16+reduce_ms="<<plain<<" graph_chunk16+reduce_ms="<<captured
+        <<" build_ms="<<build*1000<<" validation_rel_error="<<std::scientific<<validation_error
+        <<" selected="<<(c.graph?"graph":"ordinary")
+        <<" (requires >=3% gain and build-cost amortization)";
+    scalar_note(log.str());
+  }
+
+  void compute_scalar_batch(const ScalarChoice& choice,const SparseMatrix& matrix,int n,int probes,
+      int orders,int first_probe,int projections,Workspace& w)
+  {
+    const auto q=w.stream.get();
+    const int steps=orders/2,blocks=scalar_blocks(choice,matrix,n),lanes=projections>1?choice.width:1;
+    ScalarGraph graph;bool use_graph=false;
+    if(choice.graph) {
+      const auto began=kpm_wall_seconds();
+      // After T1 the two vector pointers are swapped. Sixteen graph steps
+      // return to that same orientation; short tails remain ordinary launches.
+      use_graph=graph.build(choice,matrix,n,probes,projections>1,w,true);
+      kpm_profile_add(kpm::ScalarGraphBuild,kpm_wall_seconds()-began);
+      if(!use_graph)scalar_note("KPM CUDA scalar graph: production capture failed; ordinary launch fallback");
+    }
+    kpm::CudaTimeline timing(q,w.scalar_events);
+    auto* current=w.current.get();auto* previous=w.previous.get();
+    int graph_chunks=0;
+    for(int first=1;first<=steps;) {
+      const int count=first==1?1:std::min(steps_per_reduction,steps-first+1);
+      timing.begin(kpm::ScalarRecurrence);
+      if(use_graph && first>1 && count==steps_per_reduction) {
+        graph.launch(q);++graph_chunks; // Even step count preserves pointers.
+      } else for(int slot=0;slot<count;++slot) {
+        launch_scalar(choice,matrix,n,probes,first==1 && slot==0,projections>1,current,previous,
+            w.partial.get()+slot*blocks*lanes,q);
+        std::swap(current,previous);
+      }
+      timing.end();
+      timing.begin(kpm::ScalarReduction);
+      reduce_products<<<dim3(count,std::min(probes,projections)),threads,0,q>>>(
+          w.partial.get(),blocks,first,orders,first_probe,projections,probes,lanes,w.products.get());
+      check_cuda(cudaGetLastError(),"reduce production scalar moments");
+      timing.end();first+=count;
+      kpm_profile_count(kpm::Launches,count+1); // Count actual graph kernel nodes, not just replay API calls.
+    }
+    timing.collect();
+    if(choice.kernel==1)kpm_profile_count(kpm::BsrTiledBatches,1);
+    if(choice.kernel==2 || choice.kernel==4 || choice.kernel==6)kpm_profile_count(kpm::CsrCooperativeBatches,1);
+    if(choice.kernel==5 || choice.kernel==6)kpm_profile_count(kpm::CsrSortedBatches,1);
+    std::ostringstream log;log<<"KPM CUDA scalar batch: device="<<w.device<<" n="<<n<<" first_RHS="<<first_probe
+        <<" probes="<<probes<<" width="<<choice.width<<" layout="<<scalar_layout_name(choice.layout)
+        <<" mirror="<<(matrix.mirror_rows?"yes":"no")<<" kernel="<<scalar_kernel_name(choice.kernel)
+        <<" grid="<<blocks<<" graph_chunks="<<graph_chunks
+        <<std::fixed<<std::setprecision(6)<<" recurrence_s="<<timing.seconds(kpm::ScalarRecurrence)
+        <<" reduction_s="<<timing.seconds(kpm::ScalarReduction);
+    scalar_note(log.str());
+  }
+
+
+  ScalarChoice select_small_scalar_plan(ScalarChoice c,const SparseMatrix& matrix,int n,int nnz,
+      int total,int orders,int projections,int requested,Workspace& w)
+  {
+    c.n=n;c.nnz=nnz;c.total=total;c.orders=orders;c.projections=projections;c.requested=requested;
+    c.cap=c.width;c.mirror=matrix.mirror_rows!=nullptr;c.sorted=matrix.row_order!=nullptr;
+    const auto found=std::find_if(w.scalar_choices.begin(),w.scalar_choices.end(),[&](const ScalarChoice& p){
+      return p.n==c.n && p.nnz==c.nnz && p.total==c.total && p.orders==c.orders &&
+          p.projections==c.projections && p.requested==c.requested && p.cap==c.cap &&
+          p.mirror==c.mirror && p.sorted==c.sorted;
+    });
+    if(found!=w.scalar_choices.end())return *found;
+    kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
+    c.chunk_ms=scalar_trial(c,matrix,n,std::min(total,c.width),orders,projections,w);
+    std::vector<int> kernels{0};
+    if(matrix.block_size>1) {
+      const auto shared=static_cast<std::size_t>(matrix.block_size)*c.width*sizeof(cuDoubleComplex)+
+          (threads/warp_size)*(c.width+1)*sizeof(double2);
+      if(c.width>=4 && shared<=matrix.shared_limit)kernels.push_back(1);
+    } else {
+      kernels.push_back(2);kernels.push_back(4);
+      if(matrix.row_order){kernels.push_back(5);kernels.push_back(6);}
+    }
+    for(int kernel:kernels) {
+      if(!kernel)continue;
+      auto trial=c;trial.kernel=kernel;
+      trial.chunk_ms=scalar_trial(trial,matrix,n,std::min(total,c.width),orders,projections,w);
+      if(trial.chunk_ms<c.chunk_ms*0.97)c=trial;
+    }
+    if(w.scalar_choices.size()==8)w.scalar_choices.erase(w.scalar_choices.begin());
+    w.scalar_choices.push_back(c);
+    std::ostringstream log;log<<"KPM CUDA scalar small/short selection: device="<<w.device
+        <<" n="<<n<<" RHS="<<total<<" width="<<c.width<<" kernel="<<scalar_kernel_name(c.kernel)
+        <<" chunk16+reduce_ms="<<c.chunk_ms;
+    scalar_note(log.str());return c;
   }
 
   void compute_moments(int n, int nnz, const int* rows, const int* columns, const void* values,
@@ -1029,7 +1455,7 @@ namespace
     if (!resident)
     {
       work.operator_ready = false;
-      const auto pack=[&] {return pack_blocks(n,block_size,nnz,rows,columns,values,diagonal,
+      const auto pack=[&] {if(n>=16384 && num_moments>=512)return BlockCsr{};return pack_blocks(n,block_size,nnz,rows,columns,values,diagonal,
           mirror_rows,mirror_columns,mirror_entries,
           pattern_match && !work.pattern_bsr_rows.empty()?&work.pattern_bsr_rows:nullptr,
           pattern_match && !work.pattern_bsr_rows.empty()?&work.pattern_bsr_columns:nullptr);};
@@ -1043,8 +1469,7 @@ namespace
         (use_blocks ? bsr->columns.size() : static_cast<std::size_t>(nnz));
     const auto value_count = resident ? work.operator_values :
         (use_blocks ? bsr->values.size() : static_cast<std::size_t>(nnz));
-    kpm_profile_count(use_blocks ? kpm::BsrCalls : kpm::CsrCalls, 1);
-    if (!use_blocks && block_size > 1) kpm_profile_count(kpm::BsrFallbacks, 1);
+
     if (resident) kpm_profile_count(kpm::GpuOperatorReuses, 1);
     else if (use_blocks)
     {
@@ -1228,14 +1653,29 @@ namespace
     }
     if(shared_blocks)shared_blocks->consumed();
     else local_bsr=BlockCsr(); // Do not retain another host H during recurrence.
-    if(!fused && n>=16384 && num_moments>=512)
-      batch_limit=select_batch_width(matrix,n,total_probes,static_cast<int>(max_lanes),projections>1,work);
+
+    SparseMatrix execution=matrix;
+    ScalarChoice plan;
+    plan.width=std::min<int>(32,max_lanes);
+    plan.layout=use_blocks?block_size:0;
+    if(!fused && !use_blocks && n>=16384 && num_moments>=512) {
+      plan=select_scalar_plan(matrix,n,nnz,total_probes,projections,num_moments,static_cast<int>(max_lanes),
+          block_size,rows,columns,values,diagonal,mirror_rows,mirror_columns,mirror_entries,
+          resident||pattern_match,work,execution);
+      select_scalar_graph(plan,execution,n,total_probes,num_moments,projections,work);
+    } else if(!fused && num_moments>=128) {
+      plan=select_small_scalar_plan(plan,matrix,n,nnz,total_probes,num_moments,projections,block_size,work);
+    }
+    if(!fused)batch_limit=plan.width;
+    kpm_profile_count(execution.block_size>1?kpm::BsrCalls:kpm::CsrCalls,1);
+    if(execution.block_size==1 && block_size>1)kpm_profile_count(kpm::BsrFallbacks,1);
+
     check_cuda(cudaMemsetAsync(work.products.get(), 0, moment_count * sizeof(double), queue), "clear moment sums");
 
     for (int first_probe = 0; first_probe < total_probes; )
     {
       const int probes = std::min(batch_limit, total_probes - first_probe);
-      const int lanes = fused ? probes : probe_lanes(probes);
+      const int lanes = fused ? probes : plan.width;
       if (groups >= 0)
       {
         kpm::PhaseTimer seed_time(kpm::GpuSeeds);(void)seed_time;
@@ -1279,6 +1719,8 @@ namespace
       }
       else
       {
+        kpm::CudaTimeline initialization(queue,work.init_events);
+        initialization.begin(kpm::ScalarInit);
         if (groups < 0)
         {
           const auto count = static_cast<std::size_t>(n) * lanes;
@@ -1305,33 +1747,9 @@ namespace
             kpm_profile_count(kpm::Launches, 1);
           }
         }
-        switch (lanes)
-        {
-          case 1:
-            compute_batch<1>(matrix, n, probes, num_moments, first_probe, projections,
-                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
-            break;
-          case 2:
-            compute_batch<2>(matrix, n, probes, num_moments, first_probe, projections,
-                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
-            break;
-          case 4:
-            compute_batch<4>(matrix, n, probes, num_moments, first_probe, projections,
-                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
-            break;
-          case 8:
-            compute_batch<8>(matrix, n, probes, num_moments, first_probe, projections,
-                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
-            break;
-          case 16:
-            compute_batch<16>(matrix, n, probes, num_moments, first_probe, projections,
-                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
-            break;
-          case 32:
-            compute_batch<32>(matrix, n, probes, num_moments, first_probe, projections,
-                work.current.get(), work.previous.get(), work.partial.get(), work.products.get(), queue);
-            break;
-        }
+        initialization.end();
+        initialization.collect();
+        compute_scalar_batch(plan,execution,n,probes,num_moments,first_probe,projections,work);
       }
       timeline.end();
       first_probe += probes;

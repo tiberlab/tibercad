@@ -11,7 +11,7 @@ enum Phase {
   Assembly, Prepare, Bounds, CpuExpansion, GpuWall, GpuSetup, GpuSeeds,
   GpuUpload, GpuKernels, GpuDownload, GpuRelease,
   OpticalWall, OpticalCpu, CarrierWall, CarrierCpu, Reconstruction, CacheIo,
-  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, FastChebTransform, OpticalCpuVectors, OpticalCpuContract, FastChebProjection, OpticalGpuVectors, OpticalGpuContract, FastChebGpuProjection, OpticalHostAdd, OpticalCpuValidation, OpticalCpuGridProjection, TbpmPropagation, TbpmFourier, PhaseCount
+  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, FastChebTransform, OpticalCpuVectors, OpticalCpuContract, FastChebProjection, OpticalGpuVectors, OpticalGpuContract, FastChebGpuProjection, OpticalHostAdd, OpticalCpuValidation, OpticalCpuGridProjection, TbpmPropagation, TbpmFourier, ScalarInit, ScalarRecurrence, ScalarReduction, ScalarTuneDevice, ScalarLayoutHost, ScalarGraphBuild, ScalarValidation, PhaseCount
 };
 enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension,
   MaxDimension, MinProbes, MaxProbes, MinOrders, MaxOrders, MinNnz, MaxNnz,
@@ -19,7 +19,7 @@ enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension
   CsrCalls, BsrCalls, BsrFallbacks, BsrStoredEntries, BsrLogicalEntries, BsrTiledBatches, CsrCooperativeBatches, CsrSortedBatches, CpuBoundsCalls, GpuBoundsCalls, GpuBoundsFallbacks,
   PipelineJobs, MultiGpuCalls, MultiGpuFallbacks, OpticalCachedOrders, OpticalHistoryCalls, CommonDosReconstructions, MaxGpuDevices, OpticalOverlapTiles, CarrierHistoryCalls, CarrierCachedSteps, OpticalHReuses, MpiCalls, MpiWorkers, MpiBoundRetries,
   OpticalProbeBatches, OpticalGemmCalls, CarrierProbeBatches,
-  OpticalFilterSteps, OpticalRecurrenceSteps, OpticalCustomLaunches, OpticalFilterReuses, FastChebRows, OpticalTiledBatches, OpticalDeviceRecords, OpticalDeviceTables, FastChebGpuBlasRows, FastChebGpuFftRows, OpticalCpuReducedRecords, OpticalRecordBatches, OpticalBatchedRecords, OpticalMaxBatchRecords, OpticalMaxBatchBlocks, OpticalStreamRecords, OpticalBlockRecords, OpticalCooperativeLaunches, OpticalCpuBlockCalls, OpticalCpuMaxProbeBlock, OpticalCpuRecordBatches, OpticalCpuBatchedRecords, OpticalCpuProbeWorkers, OpticalCpuContractionGroups, OpticalGpuGroupedGemms, OpticalGpuBatchResidentBlocks, FastChebCpuProjectionBatches, FastChebCpuProjectionGemms, OpticalGpuNarrowCacheBatches, OpticalGpuMaxRegisters, OpticalCpuGridRecords, OpticalCpuGridStreamProbes, OpticalCpuHistoryValues, CounterCount };
+  OpticalFilterSteps, OpticalRecurrenceSteps, OpticalCustomLaunches, OpticalFilterReuses, FastChebRows, OpticalTiledBatches, OpticalDeviceRecords, OpticalDeviceTables, FastChebGpuBlasRows, FastChebGpuFftRows, OpticalCpuReducedRecords, OpticalRecordBatches, OpticalBatchedRecords, OpticalMaxBatchRecords, OpticalMaxBatchBlocks, OpticalStreamRecords, OpticalBlockRecords, OpticalCooperativeLaunches, OpticalCpuBlockCalls, OpticalCpuMaxProbeBlock, OpticalCpuRecordBatches, OpticalCpuBatchedRecords, OpticalCpuProbeWorkers, OpticalCpuContractionGroups, OpticalGpuGroupedGemms, OpticalGpuBatchResidentBlocks, FastChebCpuProjectionBatches, FastChebCpuProjectionGemms, OpticalGpuNarrowCacheBatches, OpticalGpuMaxRegisters, OpticalCpuGridRecords, OpticalCpuGridStreamProbes, OpticalCpuHistoryValues, ScalarGraphReplays, ScalarTrialKernels, CounterCount };
 }
 extern "C" {
 double kpm_wall_seconds();
@@ -28,6 +28,7 @@ double kpm_profile_value(int phase);
 void kpm_profile_count(int counter, long long value);
 void kpm_profile_max(int counter, long long value);
 void kpm_profile_multi_fallback(const char* reason);
+void kpm_profile_scalar_note(const char* message);
 void kpm_profile_scalar(int dimension, int nonzeros, int probes, int orders);
 void kpm_profile_reset();
 void kpm_profile_finish();

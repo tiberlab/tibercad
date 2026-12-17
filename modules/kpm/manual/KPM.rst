@@ -271,11 +271,39 @@ plans reuse BSR structure, row scheduling and uploaded indices, while
 values and the shifted diagonal are updated. Changed patterns rebuild the
 plan; larger index sets use the uncached path.
 
-For large streamed CUDA jobs with at least 512 moments, short scratch
-trials select a probe batch width by estimated cost of the full task.
-Kernel selection also compares grid sizes. Performance choices are bounded
-and reused; trials do not consume random streams or accumulate moments.
-These heuristics require benchmarking on the target Hamiltonian.
+For large streamed CUDA jobs with at least 512 moments, a bounded joint
+search compares RHS widths, kernels, grids and eligible layouts. The
+candidates include the original CSR, full CSR for triangular inputs, and
+BSR blocks dividing the atom basis. A separate 64-RHS kernel handles two
+RHS per physical warp lane; the original kernels remain limited to 32.
+Alternate operator conversion/buffers are guarded by a conservative
+512 MiB / free-memory budget. Alignment, padding and allocation failures
+retain the original CSR path.
+
+Trials execute 16 recurrence steps with previous-vector reads and moment
+reduction on deterministic scratch vectors. They do not consume stochastic
+probe streams or alter accumulated production moments. A one-RHS reference
+checks scratch quadratic moments before accepting a layout/kernel candidate.
+The search refines two competitive widths per layout, includes conversion
+cost in the task estimate, and retains bounded performance choices.
+These estimates are not full independent spectral benchmarks.
+
+CUDA Graph trials compare ordinary and captured 16-step chunks, verify
+scratch moments, and account for graph creation cost. Only an observed
+gain above the selection threshold enables captured recurrence chunks.
+The first Chebyshev step, moment reductions and short tails stay outside
+the graph. Capture failure keeps ordinary launches.
+
+The timing report prints per-layout best trial time (chunk16+reduce_ms),
+preparation cost, estimated task time, selected width/kernel/grid/layout,
+graph comparison and per-production-batch recurrence/reduction seconds.
+Aggregate GPU trial, layout preparation, validation and graph-build costs
+are separate from production recurrence/reduction counters. CUDA task/wall totals
+include tuning. The stream kernel total covers production segments;
+GPU trial chunks (including warmup) are reported separately. Overlapping
+host/device timers must not be added together. Diagnostic storage is capped at 256
+lines per run, with an explicit omission count. No input syntax changes
+are required; send the complete timing report for comparison.
 
 Scalar cache discovery inspects metadata; payload reads and checksum
 validation occur in the active output stage. Invalid entries fall back to

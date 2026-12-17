@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <vector>
+#include <array>
 namespace kpm {
 inline void timing_check(cudaError_t status) {
   if(status!=cudaSuccess)throw std::runtime_error(std::string("CUDA timing: ")+cudaGetErrorString(status));
@@ -45,12 +46,15 @@ class CudaTimeline {
     timing_check(cudaStreamSynchronize(_stream));
     for(const auto& part:_segments) {
       float milliseconds=0;timing_check(cudaEventElapsedTime(&milliseconds,_events.at(part.first),_events.at(part.last)));
+      _seconds[part.phase]+=milliseconds*0.001;
       kpm_profile_add(part.phase,milliseconds*0.001);
       if(part.aggregate!=PhaseCount)kpm_profile_add(part.aggregate,milliseconds*0.001);
     }
     _segments.clear();_used=0;
   }
+  double seconds(Phase phase) const { return _seconds[phase]; }
  private:
+  std::array<double,PhaseCount> _seconds{};
   struct Segment{Phase phase,aggregate;std::size_t first,last;};
   cudaStream_t _stream;CudaEventPool& _events;
   std::vector<Segment> _segments;

@@ -41,6 +41,8 @@ std::array<double,kpm::PhaseCount> times{};
 std::array<long long,kpm::CounterCount> counts{};
 bool active=false;
 std::string multi_gpu_reason;
+std::vector<std::string> scalar_notes;
+std::size_t omitted_scalar_notes=0;
 const char* blas_thread_api() {
 #if defined(__GNUC__) && defined(__linux__)
   if(openblas_get_num_threads)return "OpenBLAS";
@@ -178,6 +180,12 @@ extern "C" void kpm_profile_multi_fallback(const char* reason) {
   std::lock_guard<std::mutex> lock(profile_mutex);
   if(active){++counts[kpm::MultiGpuFallbacks];multi_gpu_reason=reason?reason:"device worker failed";}
 }
+extern "C" void kpm_profile_scalar_note(const char* message) {
+  std::lock_guard<std::mutex> lock(profile_mutex);
+  if(!active)return;
+  if(scalar_notes.size()<256)scalar_notes.emplace_back(message?message:"");
+  else ++omitted_scalar_notes;
+}
 extern "C" int kpm_set_worker_device(int device) {
 #ifdef KPM_WITH_CUDA
   return kpm_cuda_set_worker_device(device);
@@ -232,7 +240,7 @@ extern "C" void kpm_profile_finish() {
 extern "C" void kpm_profile_reset() {
   kpm_profile_finish();
   std::lock_guard<std::mutex> lock(profile_mutex);
-  times.fill(0);counts.fill(0);multi_gpu_reason.clear();active=true;
+  times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;active=true;
 }
 std::vector<std::string> kpm::timing_report() {
   std::lock_guard<std::mutex> lock(profile_mutex);
@@ -350,15 +358,16 @@ std::vector<std::string> kpm::timing_report() {
     line("KPM CUDA wall times (s): ",{{"init/check",times[GpuInit]},{"expansions",times[GpuWall]},
       {"GPU bounds (included in host bounds)",times[GpuBounds]},{"workspace release",times[GpuRelease]}});
     line("KPM CUDA task times (s, sum across overlapping devices): ",{{"total",times[GpuWork]},
-      {"setup",times[GpuSetup]},{"probe seeds",times[GpuSeeds]},{"kernel selection (included)",times[GpuTune]},
+      {"setup",times[GpuSetup]},{"probe seeds",times[GpuSeeds]},{"kernel/layout/graph selection (included)",times[GpuTune]},
       {"submit/wait/post",std::max(0.0,times[GpuWork]-times[GpuSetup]-times[GpuSeeds])}});
     // Intervals can overlap across GPUs and upload/compute streams.
     line("KPM CUDA stream times (s, sum, included in GPU tasks/bounds): ",{{"H2D",times[GpuUpload]},
       {"kernels",times[GpuKernels]},{"D2H",times[GpuDownload]}});
     std::ostringstream s;s<<"KPM CUDA scalar paths: fused="<<counts[Fused]<<", scalar streamed="<<counts[Streamed]
-      <<", buffer allocations="<<counts[Allocations]<<", scalar kernel launches="<<counts[Launches];result.push_back(s.str());
+      <<", buffer allocations="<<counts[Allocations]<<", scalar kernel launches="<<counts[Launches]
+      <<", trial kernels="<<counts[ScalarTrialKernels]<<", graph replays (trial+production)="<<counts[ScalarGraphReplays];result.push_back(s.str());
     std::ostringstream f;f<<"KPM CUDA scalar sparse formats actually used: CSR calls="<<counts[CsrCalls]
-      <<", BSR calls="<<counts[BsrCalls]<<", BSR fallbacks to CSR (layout/padding)="<<counts[BsrFallbacks]
+      <<", BSR calls="<<counts[BsrCalls]<<", BSR fallbacks to CSR (ineligible or slower)="<<counts[BsrFallbacks]
       <<", BSR tiled batches="<<counts[BsrTiledBatches]
       <<", CSR cooperative batches="<<counts[CsrCooperativeBatches]
       <<", locally sorted CSR batches="<<counts[CsrSortedBatches];
@@ -401,6 +410,16 @@ std::vector<std::string> kpm::timing_report() {
   if(times[Reconstruction] && !times[OpticalWall] && !times[CarrierWall])
     line("KPM reconstruction/output time (s): ",{{"total",times[Reconstruction]}});
   if(times[CacheIo])line("KPM cache I/O time (s): ",{{"total",times[CacheIo]}});
+  if(times[ScalarRecurrence] || times[ScalarTuneDevice]) {
+    line("KPM CUDA scalar measured work (s; production excludes tuning): ",
+      {{"probe initialization",times[ScalarInit]},{"recurrence",times[ScalarRecurrence]},
+       {"reduction",times[ScalarReduction]},{"tuning GPU trials",times[ScalarTuneDevice]},
+       {"layout host/upload wall",times[ScalarLayoutHost]},{"graph build wall",times[ScalarGraphBuild]},
+       {"scratch validation wall",times[ScalarValidation]}});
+    for(const auto& note:scalar_notes)result.push_back(note);
+    if(omitted_scalar_notes)result.push_back("KPM CUDA scalar diagnostics: omitted "+
+        std::to_string(omitted_scalar_notes)+" further lines (256-line cap).");
+  }
   active=false;return result;
 }
 extern "C" void kpm_profile_cpu_grid_stream(double vectors,double projection) {
