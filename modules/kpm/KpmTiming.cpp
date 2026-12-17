@@ -1,5 +1,6 @@
 /* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
 #include "KpmTiming.h"
+#include "KpmSnapshot.h"
 #include "KpmOpticalBatch.h"
 #include <algorithm>
 #include <array>
@@ -17,6 +18,16 @@ extern "C" int openblas_get_num_threads() __attribute__((weak));
 extern "C" int mkl_get_max_threads() __attribute__((weak));
 #endif
 #ifdef KPM_WITH_CUDA
+extern "C" int kpm_cuda_k_device_count();
+extern "C" int kpm_cuda_k_prepare(int n,int nnz,int* rows,int* columns,void* values,
+    std::int64_t seed,int lanczos,void** snapshot,char* error,int size);
+extern "C" void kpm_cuda_k_destroy(void* snapshot);
+extern "C" int kpm_cuda_k_calibrate(void* snapshot,int orders,double* costs,char* error,int size);
+extern "C" int kpm_cuda_k_compute(void* snapshot,int orders,int probes,int projections,const std::int64_t* seeds,
+    double* moments,int groups,const int* group,const void* phase,int orbitals,double trace,
+    int period,const int* color,int block,int reuse,int bounded,double* center,double* width,
+    double* timing,char* error,int size);
+extern "C" int kpm_cuda_k_safe_scale(void* snapshot);
 extern "C" void kpm_cuda_release_workspace();
 extern "C" int kpm_cuda_set_worker_device(int);
 extern "C" int kpm_cuda_device_identity(char*,int);
@@ -44,6 +55,7 @@ std::string multi_gpu_reason;
 std::vector<std::string> scalar_notes;
 std::size_t omitted_scalar_notes=0;
 std::vector<std::string> multi_gpu_notes;
+std::vector<std::string> k_queue_summaries;
 std::size_t omitted_multi_gpu_notes=0;
 const char* blas_thread_api() {
 #if defined(__GNUC__) && defined(__linux__)
@@ -186,6 +198,11 @@ extern "C" void kpm_profile_scalar_note(const char* message) {
   std::lock_guard<std::mutex> lock(profile_mutex);
   if(!active)return;
   const std::string text=message?message:"";
+  // Keep final whole-K timings even when a large grid exhausts task logs.
+  if(text.find("KPM multi-GPU K queue summary:")==0 || text.find("KPM multi-GPU K worker:")==0) {
+    if(k_queue_summaries.size()<64)k_queue_summaries.push_back(text);
+    return;
+  }
   if(text.compare(0,14,"KPM multi-GPU ")==0) {
     if(multi_gpu_notes.size()<512)multi_gpu_notes.push_back(text);
     else ++omitted_multi_gpu_notes;
@@ -194,6 +211,53 @@ extern "C" void kpm_profile_scalar_note(const char* message) {
   if(scalar_notes.size()<256)scalar_notes.push_back(text);
   else ++omitted_scalar_notes;
 }
+extern "C" int kpm_k_device_count() {
+#ifdef KPM_WITH_CUDA
+  return kpm_cuda_k_device_count();
+#else
+  return 0;
+#endif
+}
+extern "C" int kpm_k_prepare(int n,int nnz,int* rows,int* columns,void* values,
+    std::int64_t seed,int lanczos,void** snapshot,char* error,int size) {
+#ifdef KPM_WITH_CUDA
+  return kpm_cuda_k_prepare(n,nnz,rows,columns,values,seed,lanczos,snapshot,error,size);
+#else
+  (void)n;(void)nnz;(void)rows;(void)columns;(void)values;(void)seed;(void)lanczos;(void)snapshot;(void)error;(void)size;*snapshot=nullptr;return 4;
+#endif
+}
+extern "C" void kpm_k_destroy(void* snapshot) {
+#ifdef KPM_WITH_CUDA
+  return kpm_cuda_k_destroy(snapshot);
+#else
+  (void)snapshot;
+#endif
+}
+extern "C" int kpm_k_calibrate(void* snapshot,int orders,double* costs,char* error,int size) {
+#ifdef KPM_WITH_CUDA
+  return kpm_cuda_k_calibrate(snapshot,orders,costs,error,size);
+#else
+  (void)snapshot;(void)orders;(void)costs;(void)error;(void)size;return 4;
+#endif
+}
+extern "C" int kpm_k_compute(void* snapshot,int orders,int probes,int projections,const std::int64_t* seeds,
+    double* moments,int groups,const int* group,const void* phase,int orbitals,double trace,
+    int period,const int* color,int block,int reuse,int bounded,double* center,double* width,
+    double* timing,char* error,int size) {
+#ifdef KPM_WITH_CUDA
+  return kpm_cuda_k_compute(snapshot,orders,probes,projections,seeds,moments,groups,group,phase,orbitals,trace,period,color,block,reuse,bounded,center,width,timing,error,size);
+#else
+  (void)snapshot;(void)orders;(void)probes;(void)projections;(void)seeds;(void)moments;(void)groups;(void)group;(void)phase;(void)orbitals;(void)trace;(void)period;(void)color;(void)block;(void)reuse;(void)bounded;(void)center;(void)width;(void)timing;(void)error;(void)size;return 4;
+#endif
+}
+extern "C" int kpm_k_safe_scale(void* snapshot) {
+#ifdef KPM_WITH_CUDA
+  return kpm_cuda_k_safe_scale(snapshot);
+#else
+  (void)snapshot;return 0;
+#endif
+}
+
 extern "C" int kpm_set_worker_device(int device) {
 #ifdef KPM_WITH_CUDA
   return kpm_cuda_set_worker_device(device);
@@ -248,7 +312,7 @@ extern "C" void kpm_profile_finish() {
 extern "C" void kpm_profile_reset() {
   kpm_profile_finish();
   std::lock_guard<std::mutex> lock(profile_mutex);
-  times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;multi_gpu_notes.clear();omitted_multi_gpu_notes=0;active=true;
+  times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;multi_gpu_notes.clear();k_queue_summaries.clear();omitted_multi_gpu_notes=0;active=true;
 }
 std::vector<std::string> kpm::timing_report() {
   std::lock_guard<std::mutex> lock(profile_mutex);
@@ -362,9 +426,11 @@ std::vector<std::string> kpm::timing_report() {
     std::ostringstream s;s<<"KPM FastCheb CUDA projection rows: cuBLAS="<<counts[FastChebGpuBlasRows]
         <<", angular cuFFT="<<counts[FastChebGpuFftRows];result.push_back(s.str());
   }
-  if(times[GpuWall] || times[GpuInit]) {
+  if(times[GpuWall] || times[GpuInit] || times[GpuKQueueWall]) {
     line("KPM CUDA wall times (s): ",{{"init/check",times[GpuInit]},{"expansions",times[GpuWall]},
       {"GPU bounds (included in host bounds)",times[GpuBounds]},{"workspace release",times[GpuRelease]}});
+    if(times[GpuKQueueWall])
+      line("KPM CUDA K queue wall (s, includes serial assembly/preparation): ",{{"total",times[GpuKQueueWall]}});
     line("KPM CUDA task times (s, sum across overlapping devices): ",{{"total",times[GpuWork]},
       {"setup",times[GpuSetup]},{"probe seeds",times[GpuSeeds]},{"kernel/layout/graph selection (included)",times[GpuTune]},
       {"submit/wait/post",std::max(0.0,times[GpuWork]-times[GpuSetup]-times[GpuSeeds])}});
@@ -438,6 +504,7 @@ std::vector<std::string> kpm::timing_report() {
   for(const auto& note:multi_gpu_notes)result.push_back(note);
   if(omitted_multi_gpu_notes)result.push_back("KPM multi-GPU diagnostics: omitted "+
       std::to_string(omitted_multi_gpu_notes)+" further lines (512-line cap).");
+  for(const auto& note:k_queue_summaries)result.push_back(note);
   active=false;return result;
 }
 extern "C" void kpm_profile_cpu_grid_stream(double vectors,double projection) {

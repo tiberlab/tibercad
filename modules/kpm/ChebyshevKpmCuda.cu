@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstddef>
 #include <cmath>
@@ -2524,6 +2525,107 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
   if(workspace)workspace->pattern_n=0;
   kpm_cuda_invalidate_operator();
   return 4;
+}
+
+
+namespace {
+struct KSnapshot {
+  int n=0;
+  std::vector<int> rows,columns,mr,mc,me;
+  std::vector<cuDoubleComplex> values;
+  std::vector<double> diagonal;
+  double center=0,width=0,safe_center=0,safe_width=0;
+  std::uint64_t epoch=0;
+};
+std::atomic<std::uint64_t> snapshot_epoch{1};
+thread_local std::unique_ptr<KSnapshot> captured_operator;
+thread_local std::unique_ptr<DynamicGpuProfile> k_profile;
+}
+extern "C" int kpm_compute_moments(int,int,int*,int*,void*,int,int,int,
+    const std::int64_t*,std::int64_t,double*,double*,double*,int,int,char*,int,
+    int,const int*,const void*,int,double,int,int,const int*,int,int,int,double,double);
+
+extern "C" int kpm_cuda_capture_operator(int n,int nnz,const int* rows,const int* columns,
+    const void* values,const double* diagonal,const int* mr,const int* mc,const int* me,
+    double center,double width,double safe_center,double safe_width)
+{
+  try {
+    std::unique_ptr<KSnapshot> out(new KSnapshot);
+    out->n=n;out->center=center;out->width=width;out->safe_center=safe_center;out->safe_width=safe_width;
+    out->rows.assign(rows,rows+n+1);out->columns.assign(columns,columns+nnz);
+    out->values.resize(nnz);
+    if(nnz)std::memcpy(out->values.data(),values,static_cast<std::size_t>(nnz)*sizeof(cuDoubleComplex));
+    out->diagonal.assign(diagonal,diagonal+n);
+    if(mr){out->mr.assign(mr,mr+n+1);out->mc.assign(mc,mc+nnz);out->me.assign(me,me+nnz);}
+    out->epoch=snapshot_epoch.fetch_add(1,std::memory_order_relaxed);
+    captured_operator=std::move(out);return 0;
+  }catch(...){captured_operator.reset();return 2;}
+}
+extern "C" int kpm_cuda_k_device_count() {
+  int count=0;return cudaGetDeviceCount(&count)==cudaSuccess?count:0;
+}
+extern "C" int kpm_cuda_k_prepare(int n,int nnz,int* rows,int* columns,void* values,
+    std::int64_t seed,int lanczos,void** snapshot,char* error,int size)
+{
+  *snapshot=nullptr;captured_operator.reset();
+  int dummy=0;cuDoubleComplex unused{};double ignored[2]{},center=0,width=0;
+  // CPU bounds keep the serial producer off GPUs that are computing older K.
+  // Mode 4 exports after rescaling/indexing, with no moment recurrence.
+  const int status=kpm_compute_moments(n,nnz,rows,columns,values,2,1,1,&seed,seed,
+      &center,&width,ignored,0,0,error,size,0,&dummy,&unused,n,n,lanczos,1,&dummy,1,4,1,0,0);
+  if(status || !captured_operator){captured_operator.reset();return status?status:2;}
+  *snapshot=captured_operator.release();return 0;
+}
+extern "C" void kpm_cuda_k_destroy(void* snapshot){delete static_cast<KSnapshot*>(snapshot);}
+extern "C" int kpm_cuda_k_calibrate(void* snapshot,int orders,double* costs,char* error,int size)
+{
+  const auto& h=*static_cast<KSnapshot*>(snapshot);
+  try {
+    k_profile.reset(new DynamicGpuProfile);
+    check_cuda(cudaGetDevice(&k_profile->device),"inspect K queue device");
+    calibrate_dynamic_gpu(*k_profile,h.n,h.columns.size(),h.rows.data(),h.columns.data(),h.values.data(),
+        h.diagonal.data(),h.mr.empty()?nullptr:h.mr.data(),h.mc.data(),h.me.data(),orders,1,true);
+    if(!k_profile->usable)throw std::runtime_error(k_profile->reason.empty()?"no valid CSR calibration":k_profile->reason);
+    for(int i=1;i<=80;++i)costs[i]=k_profile->time_for(i);
+    costs[0]=0;return 0;
+  }catch(const CudaError& e){
+    std::snprintf(error,size,"K queue calibration: %s: %s",e.operation,cudaGetErrorString(e.status));
+  }catch(const std::exception& e){std::snprintf(error,size,"K queue calibration: %s",e.what());}
+  k_profile.reset();return 4;
+}
+extern "C" int kpm_cuda_k_compute(void* snapshot,int orders,int probes,int projections,
+    const std::int64_t* seeds,double* moments,int groups,const int* group,const void* phase,
+    int orbitals,double trace,int period,const int* color,int block,int reuse,int bounded,
+    double* center,double* width,double* timing,char* error,int size)
+{
+  const auto& h=*static_cast<KSnapshot*>(snapshot);
+  *center=h.center;*width=h.width;
+  const int empty_column=1;const cuDoubleComplex empty_value{};
+  const int* columns=h.columns.empty()?&empty_column:h.columns.data();
+  const void* values=h.values.empty()?static_cast<const void*>(&empty_value):h.values.data();
+  try {
+    compute_moments(h.n,h.columns.size(),h.rows.data(),columns,values,h.diagonal.data(),
+        h.mr.empty()?nullptr:h.mr.data(),h.mc.data(),h.me.data(),orders,probes,projections,seeds,moments,
+        groups,group,phase,orbitals,trace,period,color,block,reuse!=0,0,h.epoch,bounded?k_profile.get():nullptr);
+    const auto& t=get_workspace().last_times;
+    timing[0]=t.recurrence;timing[1]=t.reduction;timing[2]=t.tuning;timing[3]=t.upload;timing[4]=t.download;
+    for(std::size_t i=0;i<static_cast<std::size_t>(orders)*projections;++i)
+      if(!std::isfinite(moments[i]) || std::abs(moments[i])>1.001*trace)return 3;
+    return 0;
+  }catch(const CudaError& e){
+    std::snprintf(error,size,"K queue GPU: %s: %s",e.operation,cudaGetErrorString(e.status));
+  }catch(const std::exception& e){std::snprintf(error,size,"K queue GPU: %s",e.what());}
+  release_workspace();return 4;
+}
+extern "C" int kpm_cuda_k_safe_scale(void* snapshot) {
+  auto& h=*static_cast<KSnapshot*>(snapshot);
+  if(h.center==h.safe_center && h.width==h.safe_width)return 0;
+  const double ratio=h.width/h.safe_width,shift=(h.center-h.safe_center)/h.safe_width;
+  for(auto& d:h.diagonal)d=d*ratio+shift;
+  for(auto& value:h.values){value.x*=ratio;value.y*=ratio;}
+  h.center=h.safe_center;h.width=h.safe_width;
+  h.epoch=snapshot_epoch.fetch_add(1,std::memory_order_relaxed);
+  return 1;
 }
 
 namespace {

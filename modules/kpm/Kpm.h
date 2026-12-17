@@ -23,7 +23,7 @@
 
 class AtomisticStructure;
 class EigenvalueProblem;
-namespace kpm { class LdosBuffer; }
+namespace kpm { class LdosBuffer; class KQueue; }
 
 class TC_DLLOCAL Kpm : public SimulationInterface
 {
@@ -133,7 +133,8 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     std::string compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
         double& moment_seconds, std::size_t processed, std::size_t total,
         const kpm::MomentFileRecord* validate = nullptr,
-        const std::function<void()>& while_gpu = std::function<void()>());
+        const std::function<void()>& while_gpu = std::function<void()>(),
+        kpm::KQueue* k_queue = nullptr, std::size_t task_id = 0);
 
     std::size_t compiled_object_size() const;
     void init_optics();

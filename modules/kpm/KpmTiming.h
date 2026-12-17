@@ -11,7 +11,7 @@ enum Phase {
   Assembly, Prepare, Bounds, CpuExpansion, GpuWall, GpuSetup, GpuSeeds,
   GpuUpload, GpuKernels, GpuDownload, GpuRelease,
   OpticalWall, OpticalCpu, CarrierWall, CarrierCpu, Reconstruction, CacheIo,
-  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, FastChebTransform, OpticalCpuVectors, OpticalCpuContract, FastChebProjection, OpticalGpuVectors, OpticalGpuContract, FastChebGpuProjection, OpticalHostAdd, OpticalCpuValidation, OpticalCpuGridProjection, TbpmPropagation, TbpmFourier, ScalarInit, ScalarRecurrence, ScalarReduction, ScalarTuneDevice, ScalarLayoutHost, ScalarGraphBuild, ScalarValidation, ScalarReconCompute, ScalarFileOutput, ScalarBandEdges, GpuDynamicCalibration, PhaseCount
+  GpuInit, GpuTune, GpuBounds, GpuWork, PipelineAssembly, PipelineOverlap, MpiWall, MpiCommunication, MpiCompute, FastChebTransform, OpticalCpuVectors, OpticalCpuContract, FastChebProjection, OpticalGpuVectors, OpticalGpuContract, FastChebGpuProjection, OpticalHostAdd, OpticalCpuValidation, OpticalCpuGridProjection, TbpmPropagation, TbpmFourier, ScalarInit, ScalarRecurrence, ScalarReduction, ScalarTuneDevice, ScalarLayoutHost, ScalarGraphBuild, ScalarValidation, ScalarReconCompute, ScalarFileOutput, ScalarBandEdges, GpuDynamicCalibration, GpuKQueueWall, PhaseCount
 };
 enum Counter { Fused, Streamed, Allocations, Launches, ScalarCalls, MinDimension,
   MaxDimension, MinProbes, MaxProbes, MinOrders, MaxOrders, MinNnz, MaxNnz,

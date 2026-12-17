@@ -1,7 +1,8 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
 
 ! One prepared operator is owned by a serial caller's explicit batch scope.
-! MPI processes own separate state; a process never runs two core calls concurrently.
+! MPI processes own separate state. Preparation is serial; CUDA K workers use
+! independent exported snapshots and never enter this module.
 ! CSR work arrays stay with that caller and are compacted/scaled only once.
 ! No H or recurrence vectors are retained for the whole k grid.
 module kpm_prepared_state
@@ -78,7 +79,8 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
 
   integer(c_int) :: status
   integer(c_int), value :: n, nnz, num_moments, num_probes, use_cuda, error_size, groups, lanczos_steps
-  ! prepared: 0 = transient, 1 = first batch, 2 = same compacted CSR, 3 = bounds only.
+  ! prepared: 0 = transient, 1 = first batch, 2 = same compacted CSR,
+  ! 3 = bounds only, 4 = export an independent CUDA snapshot (serial caller).
   ! fixed_width > 0: a shared MPI interval; never change it on one rank alone.
   integer(c_int), value :: projections, orbitals_per_atom, color_period, block_size, cpu_parallel, prepared, gpu_devices
   integer(c_int), intent(in) :: group(*), color(*)
@@ -114,6 +116,17 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   type(c_ptr) :: gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries
 
   interface
+    function kpm_cuda_capture_operator(n, nnz, rows, cols, vals, diag, mr, mc, me, &
+        center, width, safe_center, safe_width) result(code) bind(C)
+      import c_int, c_double, c_double_complex, c_ptr
+      integer(c_int) :: code
+      integer(c_int), value :: n, nnz
+      integer(c_int), intent(in) :: rows(*), cols(*)
+      complex(c_double_complex), intent(in) :: vals(*)
+      real(c_double), intent(in) :: diag(*)
+      type(c_ptr), value :: mr, mc, me
+      real(c_double), value :: center, width, safe_center, safe_width
+    end function
     function kpm_cuda_moments(n, nnz, row_ptr, column, values, diagonal, &
         mirror_rows, mirror_columns, mirror_entries, num_moments, num_probes, projections, seeds, &
         moments, error, error_size, groups, group, phase, orbitals_per_atom, trace_weight, &
@@ -149,7 +162,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
 
   kpm_mark = kpm_wall_seconds()
   status = 1
-  if (prepared /= 3) call kpm_profile_scalar(n, nnz, num_probes * projections, num_moments)
+  if (prepared /= 3 .and. prepared /= 4) call kpm_profile_scalar(n, nnz, num_probes * projections, num_moments)
   total_probes = num_probes * projections
   reuse_gpu = .false.
   if (prepared == 2) then
@@ -277,6 +290,10 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
       status = 0
       return
     end if
+    if (prepared == 4) then
+      call export_operator()
+      return
+    end if
     call run_expansion()
     if (fixed_width > 0.0_c_double .and. status == 0) then
       if (any(abs(moments) > 1.001_c_double * trace_weight)) status = 3
@@ -296,6 +313,10 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   call kpm_profile_add(kpm_t_prepare, kpm_wall_seconds() - kpm_mark)
   if (prepared == 3) then
     status = 0
+    return
+  end if
+  if (prepared == 4) then
+    call export_operator()
     return
   end if
   call run_expansion()
@@ -324,6 +345,28 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   call save_operator()
 
 contains
+
+  subroutine export_operator()
+#ifdef KPM_WITH_CUDA
+    gpu_mirror_rows = c_null_ptr
+    gpu_mirror_columns = c_null_ptr
+    gpu_mirror_entries = c_null_ptr
+    if (triangular) then
+      call index_mirror(alloc_status)
+      if (alloc_status /= 0) then
+        status = 2
+        return
+      end if
+      gpu_mirror_rows = c_loc(mirror_rows(1))
+      gpu_mirror_columns = c_loc(mirror_columns(1))
+      gpu_mirror_entries = c_loc(mirror_entries(1))
+    end if
+    status = kpm_cuda_capture_operator(n, write_entry - 1, row_ptr, column, values, diagonal, &
+        gpu_mirror_rows, gpu_mirror_columns, gpu_mirror_entries, center, half_width, safe_center, safe_width)
+#else
+    status = 4
+#endif
+  end subroutine
 
   subroutine save_operator()
     if (prepared == 0 .or. status /= 0) return

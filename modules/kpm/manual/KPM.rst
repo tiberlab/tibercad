@@ -258,7 +258,52 @@ Unfolding phase construction parallelizes large atom/projector batches on
 the host, including one-projector batches. Small phase arrays stay serial.
 Relaxed positions, phase sign, normalization and random streams are unchanged.
 
-Large single-process CUDA jobs (dimension >= 16384, at least 512 moments)
+For multiple missing K points in a single-process CUDA DOS/spectral stage,
+``gpu_devices = auto`` (or a cap greater than one) enables a bounded
+whole-K queue when the matrices have dimension >= 16384 and at least 512
+moments. The caller assembles H, prepares its scale and mirror indices
+serially, then exports an independent snapshot. Compute-only GPU workers
+never enter Fortran, the provider, MPI or cache I/O. Bounds preparation uses
+the CPU, so the producer does not contend for a GPU computing an older K.
+MPI, LDOS and optics retain their existing paths.
+
+Each task keeps every projector of its K and the bounded projector batches.
+A separate dispatcher feeds idle GPUs while the caller prepares H.
+Larger ready K tasks go to fast GPUs; smaller ready tasks can fill a slow
+GPU without creating a long tail. GPUs finishing a K can receive another
+without a per-K barrier. Short
+calibration is performed once per device per output stage, then actual
+production timings update the completion-time model across different
+projector counts. Device admission is limited by remaining work: slow GPUs
+stop receiving K points when their predicted completion exceeds 80% of
+the comparable fast devices' estimated remaining-work horizon. A cap is a maximum, not a
+requirement to use every device. Slower auxiliary GPUs use the calibrated
+CSR plan to avoid expensive repeated tuning; comparable fast GPUs retain
+the existing full kernel/layout/graph tuner. Calibration is an estimate,
+not a performance guarantee.
+
+Queued/running task storage is capped at the smaller of 1 GiB and 25% of
+host memory headroom, with at most twice the device cap in flight. One
+oversized task is allowed alone. This budget includes conservative
+allowances for raw/export copies and phase/moment temporaries; each GPU
+still needs room for its complete H. A memory-pressure wait runs on the
+producer, while GPU work continues. If a tight Lanczos interval fails,
+every projector of that K is replayed with identical seeds on its saved
+Gershgorin interval. Device failure drains/retries that K on a healthy
+worker. Task captures and output records survive until workers finish,
+also on exceptional exits. Cache writes and reconstruction occur on the
+caller after the queue drains; final output ordering is unchanged.
+
+Logs ``KPM multi-GPU K completed``, ``K worker`` and ``K queue summary``
+report assignments, completed K counts, recurrence/reduction, tuning,
+transfers, tail idle time, retries, peak host task storage and producer
+backpressure. K-queue wall time includes serial production/preparation;
+per-worker times overlap and must not be added as elapsed solve time.
+Worker/queue summaries have a separate 64-line reserve so per-K detail
+truncation cannot hide the final timing summary. A run may still choose
+only A100 when K40 tasks cannot finish usefully.
+
+For a single missing K, large single-process CUDA jobs (dimension >= 16384, at least 512 moments)
 use a shared pull queue over the projector/probe domain. On first use of a
 workload shape, short scratch CSR recurrences measure several widths and
 kernels on each visible GPU. These measurements consume no production
@@ -298,7 +343,8 @@ single-device execution.
 
 Each GPU still stores the full Hamiltonian. This does not combine GPU
 memory capacities. Hamiltonian preparation and K advancement remain on
-the caller thread; this queue does not run different K points concurrently.
+the caller thread. This per-K fallback queue does not run different K
+points concurrently; the whole-K queue above handles multi-K stages.
 MPI ranks retain their explicitly assigned single device.
 
 Reports separate calibration, policy/device admission, per-device tasks,
