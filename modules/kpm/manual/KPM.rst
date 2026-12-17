@@ -258,6 +258,30 @@ Unfolding phase construction parallelizes large atom/projector batches on
 the host, including one-projector batches. Small phase arrays stay serial.
 Relaxed positions, phase sign, normalization and random streams are unchanged.
 
+Large CUDA jobs can divide disjoint projector ranges across devices when
+there are too few probes to occupy them; otherwise they divide probes.
+Projector results are concatenated; split-probe results are weighted by
+probe count. Each device still stores the full Hamiltonian, so this does
+not combine GPU memory capacities.
+
+One optional symbolic mirror cache (up to 64 MiB/process) and one CUDA
+symbolic plan (up to 64 MiB/device) retain indices, not Hamiltonian values.
+Exact compacted CSR comparisons guard reuse across K. Compatible CUDA
+plans reuse BSR structure, row scheduling and uploaded indices, while
+values and the shifted diagonal are updated. Changed patterns rebuild the
+plan; larger index sets use the uncached path.
+
+For large streamed CUDA jobs with at least 512 moments, short scratch
+trials select a probe batch width by estimated cost of the full task.
+Kernel selection also compares grid sizes. Performance choices are bounded
+and reused; trials do not consume random streams or accumulate moments.
+These heuristics require benchmarking on the target Hamiltonian.
+
+Scalar cache discovery inspects metadata; payload reads and checksum
+validation occur in the active output stage. Invalid entries fall back to
+the alternate cache or computation, with the decision shared across MPI
+ranks. This avoids reading every payload twice or preloading other stages.
+
 K-space sampling
 ----------------
 

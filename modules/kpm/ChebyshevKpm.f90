@@ -14,6 +14,10 @@ module kpm_prepared_state
   real(c_double) :: cached_trial_center, cached_trial_width
   real(c_double), allocatable :: cached_diagonal(:)
   integer(c_int), allocatable :: cached_rows(:), cached_columns(:), cached_entries(:)
+  ! A separate, bounded symbolic cache survives numeric operator scopes.
+  ! It contains no values, bounds, seeds or recurrence vectors.
+  integer(c_int), allocatable :: pattern_rows(:), pattern_columns(:)
+  integer(c_int), allocatable :: pattern_mr(:), pattern_mc(:), pattern_me(:)
 contains
   subroutine kpm_release_operator() bind(C)
 #ifdef KPM_WITH_CUDA
@@ -63,7 +67,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     use_cuda, cpu_parallel, error, error_size, groups, group, phase, orbitals_per_atom, &
     trace_weight, lanczos_steps, color_period, color, block_size, prepared, gpu_devices, &
     fixed_center, fixed_width) result(status) bind(C)
-  use, intrinsic :: iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_double_complex
+  use, intrinsic :: iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_double_complex, c_sizeof
 #ifdef KPM_WITH_CUDA
   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_null_ptr
 #endif
@@ -845,7 +849,7 @@ contains
   ! Index the implicit Hermitian rows without copying complex values.
   subroutine index_mirror(allocation_status)
     integer, intent(out) :: allocation_status
-    integer :: row, col, idx, slot, offdiagonal
+    integer :: row, col, idx, slot, offdiagonal, cache_status
 
     allocation_status = 0
     if (allocated(mirror_rows) .and. allocated(mirror_columns) .and. allocated(mirror_entries)) return
@@ -859,6 +863,20 @@ contains
       if (allocated(mirror_columns)) deallocate(mirror_columns)
       if (allocated(mirror_entries)) deallocate(mirror_entries)
       return
+    end if
+
+    if (allocated(pattern_rows) .and. allocated(pattern_columns) .and. &
+        allocated(pattern_mr) .and. allocated(pattern_mc) .and. allocated(pattern_me)) then
+      if (size(pattern_rows) == n + 1 .and. size(pattern_columns) == offdiagonal) then
+        ! Check the full compacted pattern; equal dimensions are insufficient.
+        if (all(pattern_rows == row_ptr(1:n+1)) .and. &
+            all(pattern_columns == column(1:offdiagonal))) then
+          mirror_rows = pattern_mr
+          mirror_columns = pattern_mc
+          mirror_entries = pattern_me
+          return
+        end if
+      end if
     end if
 
     mirror_rows = 0
@@ -884,6 +902,31 @@ contains
       mirror_rows(row + 1) = mirror_rows(row)
     end do
     mirror_rows(1) = 1
+    if (allocated(pattern_rows)) deallocate(pattern_rows)
+    if (allocated(pattern_columns)) deallocate(pattern_columns)
+    if (allocated(pattern_mr)) deallocate(pattern_mr)
+    if (allocated(pattern_mc)) deallocate(pattern_mc)
+    if (allocated(pattern_me)) deallocate(pattern_me)
+    ! Two row arrays and three entry arrays, at most 64 MiB/process.
+    if (2_c_int64_t * (int(n,c_int64_t) + 1) + 3_c_int64_t * offdiagonal <= &
+        64_c_int64_t * 1024 * 1024 / c_sizeof(0_c_int)) then
+      allocate(pattern_rows(n+1), pattern_columns(offdiagonal), pattern_mr(n+1), &
+          pattern_mc(offdiagonal), pattern_me(offdiagonal), stat=cache_status)
+      if (cache_status == 0) then
+        pattern_rows = row_ptr(1:n+1)
+        pattern_columns = column(1:offdiagonal)
+        pattern_mr = mirror_rows
+        pattern_mc = mirror_columns
+        pattern_me = mirror_entries
+      else
+        ! Optional metadata caching must not turn a successful index into OOM.
+        if (allocated(pattern_rows)) deallocate(pattern_rows)
+        if (allocated(pattern_columns)) deallocate(pattern_columns)
+        if (allocated(pattern_mr)) deallocate(pattern_mr)
+        if (allocated(pattern_mc)) deallocate(pattern_mc)
+        if (allocated(pattern_me)) deallocate(pattern_me)
+      end if
+    end if
   end subroutine index_mirror
 
   recursive subroutine compute_block(first_probe, width, start_seeds, vectors, result)

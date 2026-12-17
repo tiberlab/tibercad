@@ -2850,39 +2850,24 @@ Kpm::do_solve()
       explicit_input.file.close();
       explicit_input.dimension = 0;
     }
-    std::vector<double> moments;
-    std::map<std::pair<std::string, std::string>, std::size_t> cache_failures;
+    // Discovery inspects metadata only. Read and verify each payload once,
+    // when its output stage is active, so other stages do not occupy RAM.
     const std::array<CacheSource*, 2> sources{&previous, &explicit_input};
     for (std::size_t i = 0; i < jobs.size(); ++i)
-    {
-      const auto& job = jobs[i];
       for (std::size_t source = 0; source < sources.size(); ++source)
       {
-        auto& cache = *sources[source];
-        if (cache.dimension == 0 || cache.file.find(job.key) == nullptr ||
-            !cache.file.incompatibility(job.key, config).empty())
-          continue;
-        try
+        const auto& cache = *sources[source];
+        if (cache.dimension > 0 && cache.file.find(jobs[i].key) != nullptr &&
+            cache.file.incompatibility(jobs[i].key, config).empty())
         {
-          kpm::timed_cache([&] { cache.file.read(job.key, moments); });
           reusable[i] = static_cast<int>(source + 1);
           break;
         }
-        catch (const std::exception& error)
-        {
-          ++cache_failures[{cache.path, error.what()}];
-          kpm::progress("KPM cache entry skipped (" + std::string(error.what()) +
-              " at " + moment_point_name(job.point) + ").");
-        }
       }
-    }
-    for (const auto& [failure, count] : cache_failures)
-      Messages::info("WARNING: KPM cache entries skipped: " + std::to_string(count) +
-          " in '" + failure.first + "'; reason: " + failure.second + ".");
     if (!previous.path.empty() || !explicit_input.path.empty())
     {
       const auto hits = std::count_if(reusable.begin(), reusable.end(), [](int source) { return source != 0; });
-      Messages::info("KPM reusing " + std::to_string(hits) + " k-points, computing " +
+      Messages::info("KPM cache candidates " + std::to_string(hits) + " k-points (payloads verified per stage), computing at least " +
           std::to_string(jobs.size() - hits) + " new k-points.");
     }
   });
@@ -2968,7 +2953,7 @@ Kpm::do_solve()
     const bool spectral_first = selected == spectral_output;
     const bool ldos_first = selected == ldos_output;
     const auto& ids = dos_first ? dos_jobs : (spectral_first ? spectral_jobs : ldos_jobs);
-    const auto count = missing(selected);
+    auto count = missing(selected);
     if (root)
     {
       if (ldos_first)
@@ -2993,16 +2978,46 @@ Kpm::do_solve()
       {
         root_operation([&]
         {
-          auto& source = reusable[id] == 1 ? previous : explicit_input;
-          const auto cached = cached_record(source, job.key, *source.file.find(job.key));
-          job.sample.center = cached.center;
-          job.sample.half_width = cached.half_width;
-          kpm::timed_cache([&] { source.file.read(job.key, job.sample.moments); });
-          save_record(job.key, cached, job.sample.moments);
+          bool loaded = false;
+          kpm::MomentFileRecord cached;
+          const std::array<CacheSource*, 2> sources{&previous, &explicit_input};
+          for (std::size_t index = 0; index < sources.size(); ++index)
+          {
+            auto& source = *sources[index];
+            const auto* record = source.file.find(job.key);
+            if (source.dimension == 0 || !record ||
+                !source.file.incompatibility(job.key, config).empty()) continue;
+            try
+            {
+              kpm::timed_cache([&] { source.file.read(job.key, job.sample.moments); });
+              cached = cached_record(source, job.key, *record);
+              reusable[id] = static_cast<int>(index + 1);
+              loaded = true;
+              break;
+            }
+            catch (const std::exception& error)
+            {
+              kpm::progress("KPM cache entry skipped (" + std::string(error.what()) +
+                  " at " + moment_point_name(job.point) + ").");
+            }
+          }
+          if (loaded)
+          {
+            job.sample.center = cached.center;
+            job.sample.half_width = cached.half_width;
+            // Keep output I/O errors outside the cache-read fallback.
+            save_record(job.key, cached, job.sample.moments);
+          }
+          else
+          {
+            reusable[id] = 0;
+            std::vector<double>().swap(job.sample.moments);
+          }
         });
-        job.ready = true;
+        comm.broadcast(reusable[id]);
+        job.ready = reusable[id] != 0;
       }
-      else if (queued.insert(id).second)
+      if (!job.ready && queued.insert(id).second)
       {
         const auto [it, inserted] = folded_indices.try_emplace(job.folded, folded_jobs.size());
         if (inserted)
@@ -3010,6 +3025,9 @@ Kpm::do_solve()
         folded_jobs[it->second].push_back(id);
       }
     }
+
+    count = 0;
+    for (const auto& group : folded_jobs) count += group.size();
 
     if (root && spectral_first && !path.empty() && path.front().cells > 0.0)
       Messages::info("KPM unfolding Hamiltonians to compute: " + std::to_string(folded_jobs.size()) +

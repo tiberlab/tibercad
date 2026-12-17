@@ -19,6 +19,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -108,9 +109,10 @@ namespace
 
   struct KernelChoice
   {
-    int n, degree, lanes, probes, separate, block_size, mirror, sorted, kernel;
+    int n, degree, lanes, probes, separate, block_size, mirror, sorted, kernel, grid;
   };
 
+  struct BatchChoice { int n, degree, total, cap, separate, block_size, mirror, width; };
   struct Workspace
   {
     Stream stream;
@@ -121,6 +123,12 @@ namespace
     DeviceArray<double2> partial;
     kpm::CudaEventPool events, tuning_events;
     std::vector<KernelChoice> kernel_choices;
+    std::vector<BatchChoice> batch_choices;
+    // One bounded symbolic plan per device; never retain Hamiltonian values.
+    std::vector<int> pattern_rows, pattern_columns, pattern_mirror_rows,
+        pattern_mirror_columns, pattern_mirror_entries, pattern_bsr_rows, pattern_bsr_columns;
+    int pattern_n = 0, pattern_block_size = 0;
+    bool pattern_mirror = false, pattern_sorted = false;
     cudaDeviceProp properties{};
     cublasHandle_t bounds_blas = nullptr;
     int device = 0, kernel_timeout = 0;
@@ -219,7 +227,8 @@ namespace
 
   BlockCsr pack_blocks(int n, int block_size, int nnz, const int* rows, const int* columns,
       const void* values, const double* diagonal, const int* mirror_rows,
-      const int* mirror_columns, const int* mirror_entries)
+      const int* mirror_columns, const int* mirror_entries,
+      const std::vector<int>* layout_rows = nullptr, const std::vector<int>* layout_columns = nullptr)
   {
     if (block_size <= 1 || n % block_size != 0)
       return {};
@@ -232,13 +241,14 @@ namespace
       return {};
 
     BlockCsr bsr;
-    bsr.rows.push_back(0);
+    if (layout_rows) { bsr.rows = *layout_rows; bsr.columns = *layout_columns; }
+    else bsr.rows.push_back(0);
     std::vector<int> block_slot(block_rows, -1);
 
     const auto max_packed_blocks = std::min(2 * entries / block_area,
         static_cast<std::size_t>(std::numeric_limits<int>::max()));
 
-    for (int block = 0; block < block_rows; ++block)
+    if (!layout_rows) for (int block = 0; block < block_rows; ++block)
     {
       const auto first_slot = bsr.rows.back();
       bool excess_padding = false;
@@ -714,13 +724,14 @@ namespace
     const std::size_t shared_bytes = static_cast<std::size_t>(matrix.block_size) * Lanes * sizeof(cuDoubleComplex);
     const bool tiled = matrix.block_size > 1 && Lanes >= 4 &&
         shared_bytes + (threads / warp_size) * (Lanes + 1) * sizeof(double2) <= matrix.shared_limit;
+    int grid_limit = max_blocks;
     const auto block_count = [&](int kernel)
     {
       const int workers = kernel == 6 ? 2 : (kernel == 2 || kernel == 4 ? kernel : 1);
       const auto groups = kernel == 1 ? static_cast<std::size_t>(n / matrix.block_size) *
           (1 + (matrix.block_size - 1) / rows_per_block) :
           static_cast<std::size_t>(1 + (n - 1) / (rows_per_block / workers));
-      return static_cast<int>(std::min<std::size_t>(max_blocks, groups));
+      return static_cast<int>(std::min<std::size_t>(grid_limit, groups));
     };
     const auto launch = [&](int kernel, bool first_step, double2* destination)
     {
@@ -760,7 +771,7 @@ namespace
               c.probes == probes && c.separate == (projections > 1) &&
               c.block_size == matrix.block_size && c.mirror == (matrix.mirror_rows != nullptr) &&
               c.sorted == (matrix.row_order != nullptr); });
-      if (found != work.kernel_choices.end()) kernel = found->kernel;
+      if (found != work.kernel_choices.end()) { kernel = found->kernel; grid_limit = found->grid; }
       else
       {
         kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
@@ -771,21 +782,32 @@ namespace
         float best = std::numeric_limits<float>::max();
         const auto start = work.tuning_events.at(0);
         const auto stop = work.tuning_events.at(1);
-        for (int candidate = 0; candidate < count; ++candidate)
+        int best_grid = max_blocks;
+        const std::array<int,3> grids{{max_blocks,
+            std::min(max_blocks,work.properties.multiProcessorCount*2),
+            std::min(max_blocks,work.properties.multiProcessorCount*4)}};
+        const int grid_count = n >= 16384 ? 3 : 1;
+        for (int grid_index=0;grid_index<grid_count;++grid_index)
         {
-          launch(candidates[candidate], true, partial);
-          check_cuda(cudaEventRecord(start, stream), "start sparse kernel selection");
-          for (int repeat = 0; repeat < 3; ++repeat) launch(candidates[candidate], true, partial);
-          check_cuda(cudaEventRecord(stop, stream), "stop sparse kernel selection");
-          check_cuda(cudaEventSynchronize(stop), "finish sparse kernel selection");
-          float milliseconds = 0;
-          check_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "time sparse kernel selection");
-          kpm_profile_count(kpm::Launches, 4);
-          if (milliseconds < best * 0.95f) { best = milliseconds; kernel = candidates[candidate]; }
+          if (grid_index && std::find(grids.begin(),grids.begin()+grid_index,grids[grid_index]) != grids.begin()+grid_index) continue;
+          grid_limit=grids[grid_index];
+          for (int candidate = 0; candidate < count; ++candidate)
+          {
+            launch(candidates[candidate], true, partial);
+            check_cuda(cudaEventRecord(start, stream), "start sparse kernel selection");
+            for (int repeat = 0; repeat < 3; ++repeat) launch(candidates[candidate], true, partial);
+            check_cuda(cudaEventRecord(stop, stream), "stop sparse kernel selection");
+            check_cuda(cudaEventSynchronize(stop), "finish sparse kernel selection");
+            float milliseconds = 0;
+            check_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "time sparse kernel selection");
+            kpm_profile_count(kpm::Launches, 4);
+            if (milliseconds < best * 0.95f) { best = milliseconds; kernel = candidates[candidate]; best_grid=grid_limit; }
+          }
         }
+        grid_limit=best_grid;
         if (work.kernel_choices.size() == 8) work.kernel_choices.erase(work.kernel_choices.begin());
         work.kernel_choices.push_back({n, degree, Lanes, probes, projections > 1,
-            matrix.block_size, matrix.mirror_rows != nullptr, matrix.row_order != nullptr, kernel});
+            matrix.block_size, matrix.mirror_rows != nullptr, matrix.row_order != nullptr, kernel, grid_limit});
       }
     }
     const int blocks = block_count(kernel);
@@ -920,6 +942,64 @@ namespace
     return lanes;
   }
 
+  template<int Lanes>
+  void trial_batch(const SparseMatrix& matrix,int n,int probes,bool separate,Workspace& work)
+  {
+    const auto blocks=std::min(max_blocks,1+(n-1)/(threads/Lanes));
+    advance_probes<Lanes><<<blocks,threads,0,work.stream.get()>>>(matrix,n,probes,true,separate,
+        work.current.get(),work.previous.get(),work.partial.get());
+    check_cuda(cudaGetLastError(),"launch batch-width selection");
+  }
+
+  int select_batch_width(const SparseMatrix& matrix,int n,int total,int cap,bool separate,Workspace& work)
+  {
+    const int average=static_cast<int>((static_cast<std::size_t>(matrix.nonzeros)*
+        (matrix.mirror_rows?2:1)+n)/n);
+    int degree=1;while(degree<average && degree<(1<<29))degree*=2;
+    const auto found=std::find_if(work.batch_choices.begin(),work.batch_choices.end(),
+        [&](const BatchChoice& c){return c.n==n && c.degree==degree && c.total==total &&
+          c.cap==cap && c.separate==separate && c.block_size==matrix.block_size &&
+          c.mirror==(matrix.mirror_rows!=nullptr);});
+    if(found!=work.batch_choices.end())return found->width;
+    kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
+    const auto queue=work.stream.get();
+    // Trial vectors are scratch; real probe initialization follows selection.
+    // Zeroing also avoids evaluating Chebyshev products on uninitialized data.
+    check_cuda(cudaMemsetAsync(work.current.get(),0,static_cast<std::size_t>(n)*cap*sizeof(cuDoubleComplex),queue),
+        "clear batch-selection vectors");
+    const auto start=work.tuning_events.at(0),stop=work.tuning_events.at(1);
+    float best=std::numeric_limits<float>::max();int width=cap;
+    for(int lanes=cap;lanes>=1;lanes/=2)
+    {
+      const auto launch=[&]{
+        const int probes=std::min(total,lanes);
+        switch(lanes) {
+          case 1:trial_batch<1>(matrix,n,probes,separate,work);break;
+          case 2:trial_batch<2>(matrix,n,probes,separate,work);break;
+          case 4:trial_batch<4>(matrix,n,probes,separate,work);break;
+          case 8:trial_batch<8>(matrix,n,probes,separate,work);break;
+          case 16:trial_batch<16>(matrix,n,probes,separate,work);break;
+          case 32:trial_batch<32>(matrix,n,probes,separate,work);break;
+        }
+      };
+      launch();
+      check_cuda(cudaEventRecord(start,queue),"start batch-width selection");
+      for(int repeat=0;repeat<3;++repeat)launch();
+      check_cuda(cudaEventRecord(stop,queue),"stop batch-width selection");
+      check_cuda(cudaEventSynchronize(stop),"finish batch-width selection");
+      float ms=0;check_cuda(cudaEventElapsedTime(&ms,start,stop),"time batch-width selection");
+      kpm_profile_count(kpm::Launches,4);
+      // Compare estimated cost for the complete task, including its short tail,
+      // rather than favoring small batches by their single-launch latency.
+      const float cost=ms*(1+(total-1)/lanes);
+      if(cost<best*0.95f){best=cost;width=lanes;}
+    }
+    if(work.batch_choices.size()==8)work.batch_choices.erase(work.batch_choices.begin());
+    work.batch_choices.push_back({n,degree,total,cap,separate,matrix.block_size,
+        matrix.mirror_rows!=nullptr,width});
+    return width;
+  }
+
   void compute_moments(int n, int nnz, const int* rows, const int* columns, const void* values,
       const double* diagonal, const int* mirror_rows, const int* mirror_columns,
       const int* mirror_entries, int num_moments, int num_probes, int projections, const std::int64_t* initial_seeds,
@@ -933,13 +1013,26 @@ namespace
     const auto queue = work.stream.get();
     const bool resident = reuse_operator && work.operator_ready && work.operator_epoch == epoch && work.operator_n == n &&
         work.operator_nnz == nnz && work.operator_block_size == block_size;
+    const auto equal_pattern = [](const std::vector<int>& saved, const int* data, std::size_t count)
+    {
+      return saved.size() == count && (count == 0 || std::equal(saved.begin(),saved.end(),data));
+    };
+    const bool pattern_match = !resident && work.pattern_n == n && work.pattern_block_size == block_size &&
+        work.pattern_mirror == (mirror_rows != nullptr) &&
+        equal_pattern(work.pattern_rows,rows,static_cast<std::size_t>(n)+1) &&
+        equal_pattern(work.pattern_columns,columns,nnz) &&
+        equal_pattern(work.pattern_mirror_rows,mirror_rows,mirror_rows?static_cast<std::size_t>(n)+1:0) &&
+        equal_pattern(work.pattern_mirror_columns,mirror_columns,mirror_rows?nnz:0) &&
+        equal_pattern(work.pattern_mirror_entries,mirror_entries,mirror_rows?nnz:0);
     BlockCsr local_bsr;
     const BlockCsr* bsr=&local_bsr;
     if (!resident)
     {
       work.operator_ready = false;
       const auto pack=[&] {return pack_blocks(n,block_size,nnz,rows,columns,values,diagonal,
-          mirror_rows,mirror_columns,mirror_entries);};
+          mirror_rows,mirror_columns,mirror_entries,
+          pattern_match && !work.pattern_bsr_rows.empty()?&work.pattern_bsr_rows:nullptr,
+          pattern_match && !work.pattern_bsr_rows.empty()?&work.pattern_bsr_columns:nullptr);};
       if(shared_blocks)bsr=&shared_blocks->get(pack);
       else local_bsr=pack();
     }
@@ -977,10 +1070,10 @@ namespace
     // SELL-sigma's local row-length grouping without padding or a physical
     // basis permutation. All vector/phase/orbital indices stay unchanged.
     std::vector<int> scheduled_rows;
-    bool ordered=resident&&work.operator_sorted;
+    bool ordered=(resident&&work.operator_sorted) || (pattern_match&&work.pattern_sorted);
     if(!resident) {
       work.operator_sorted=false;
-      if(!use_blocks && n>=16384) {
+      if(!pattern_match && !use_blocks && n>=16384) {
         const auto degree=[&](int row){
           return rows[row+1]-rows[row]+(mirror_rows?mirror_rows[row+1]-mirror_rows[row]:0);
         };
@@ -1072,14 +1165,23 @@ namespace
     timeline.begin(kpm::GpuUpload);
     if (!resident)
     {
-      work.rows.upload(use_blocks ? bsr->rows.data() : rows, row_count, queue);
-      work.columns.upload(use_blocks ? bsr->columns.data() : columns, column_count, queue);
+      // Values always change with K; indices and row schedules can stay resident
+      // only after an exact host pattern comparison and matching device layout.
+      const bool same_layout = pattern_match && work.operator_n == n &&
+          work.operator_blocks == use_blocks && work.operator_rows == row_count &&
+          work.operator_columns == column_count;
+      if (!same_layout) {
+        work.rows.upload(use_blocks ? bsr->rows.data() : rows, row_count, queue);
+        work.columns.upload(use_blocks ? bsr->columns.data() : columns, column_count, queue);
+      }
       work.values.upload(use_blocks ? static_cast<const void*>(bsr->values.data()) : values, value_count, queue);
       work.diagonal.upload(diagonal, diagonal_count, queue);
-      work.mirror_rows.upload(mirror_rows, mirror_row_count, queue);
-      work.mirror_columns.upload(mirror_columns, mirror_size, queue);
-      work.mirror_entries.upload(mirror_entries, mirror_size, queue);
-      work.row_order.upload(scheduled_rows.data(),scheduled_rows.size(),queue);
+      if (!same_layout) {
+        work.mirror_rows.upload(mirror_rows, mirror_row_count, queue);
+        work.mirror_columns.upload(mirror_columns, mirror_size, queue);
+        work.mirror_entries.upload(mirror_entries, mirror_size, queue);
+        work.row_order.upload(scheduled_rows.data(),scheduled_rows.size(),queue);
+      }
       work.operator_sorted=ordered;
     }
     work.group.upload(group, projected_rows, queue);
@@ -1090,8 +1192,44 @@ namespace
     {
       check_cuda(cudaStreamSynchronize(queue), "finish sparse matrix upload");
     }
+    if (!resident && !pattern_match)
+    {
+      // Cap retained host indices, including the BSR layout, at 64 MiB/device.
+      const auto integers = static_cast<std::size_t>(n)+1+nnz +
+          (mirror_rows?static_cast<std::size_t>(n)+1+2*static_cast<std::size_t>(nnz):0) +
+          (use_blocks?bsr->rows.size()+bsr->columns.size():0);
+      work.pattern_n=0;
+      const auto clear_pattern=[&] {
+        std::vector<int>().swap(work.pattern_rows);std::vector<int>().swap(work.pattern_columns);
+        std::vector<int>().swap(work.pattern_mirror_rows);std::vector<int>().swap(work.pattern_mirror_columns);
+        std::vector<int>().swap(work.pattern_mirror_entries);std::vector<int>().swap(work.pattern_bsr_rows);
+        std::vector<int>().swap(work.pattern_bsr_columns);
+      };
+      clear_pattern();
+      if(integers <= (64u*1024u*1024u)/sizeof(int))
+      {
+        try
+        {
+          work.pattern_rows.assign(rows,rows+n+1);
+          work.pattern_columns.assign(columns,columns+nnz);
+          if(mirror_rows) {
+            work.pattern_mirror_rows.assign(mirror_rows,mirror_rows+n+1);
+            work.pattern_mirror_columns.assign(mirror_columns,mirror_columns+nnz);
+            work.pattern_mirror_entries.assign(mirror_entries,mirror_entries+nnz);
+          }
+          if(use_blocks) {
+            work.pattern_bsr_rows=bsr->rows;work.pattern_bsr_columns=bsr->columns;
+          }
+          work.pattern_n=n;work.pattern_block_size=block_size;
+          work.pattern_mirror=mirror_rows!=nullptr;work.pattern_sorted=ordered;
+        }
+        catch(const std::bad_alloc&) { work.pattern_n=0;clear_pattern(); }
+      }
+    }
     if(shared_blocks)shared_blocks->consumed();
     else local_bsr=BlockCsr(); // Do not retain another host H during recurrence.
+    if(!fused && n>=16384 && num_moments>=512)
+      batch_limit=select_batch_width(matrix,n,total_probes,static_cast<int>(max_lanes),projections>1,work);
     check_cuda(cudaMemsetAsync(work.products.get(), 0, moment_count * sizeof(double), queue), "clear moment sums");
 
     for (int first_probe = 0; first_probe < total_probes; )
@@ -1294,7 +1432,11 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
     const auto bytes=length*sizeof(double);
     const auto host_limit=std::size_t(256)*1024*1024;
     count=std::min<int>(count,static_cast<int>(std::min<std::size_t>(visible,1+host_limit/bytes)));
-    count=std::min(count,num_probes/4);
+    // Prefer disjoint projectors when probes alone cannot occupy the devices.
+    // Each projector keeps its original seed and complete probe sequence.
+    const bool split_projectors = projections > 1 && projections > num_probes / 4;
+    const int units = split_projectors ? projections : num_probes;
+    count=std::min(count,split_projectors ? projections : std::max(1,num_probes/4));
     if(n<16384 || multi_gpu_disabled)count=1;
     if(count>1)
     {
@@ -1320,32 +1462,43 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
           for(int i=0;i<count;++i)weights[i]=device_bandwidth(devices[i]);
         for(double w:weights)total_weight+=w;
         std::vector<int> probes(count,1),offset(count,0);
-        int remainder=num_probes-count;
+        int remainder=units-count;
         for(int i=0;i<count;++i)probes[i]+=static_cast<int>(std::floor(remainder*weights[i]/total_weight));
         std::int64_t assigned=0;for(int p:probes)assigned+=p;
-        for(int i=0;assigned>num_probes;i=(i+1)%count)if(probes[i]>1){--probes[i];--assigned;}
-        for(int i=0;assigned<num_probes;++i,++assigned)++probes[i%count];
+        for(int i=0;assigned>units;i=(i+1)%count)if(probes[i]>1){--probes[i];--assigned;}
+        for(int i=0;assigned<units;++i,++assigned)++probes[i%count];
         for(int i=1;i<count;++i)offset[i]=offset[i-1]+probes[i-1];
         SharedBlocks packed(count);
         std::vector<std::vector<double>> pieces(count);
-        for(int i=1;i<count;++i)pieces[i].resize(length);
+        for(int i=1;i<count;++i)
+          pieces[i].resize(split_projectors ? static_cast<std::size_t>(probes[i])*num_moments : length);
         std::vector<std::future<int>> futures;futures.reserve(count-1);
         // Wait even when primary compute/worker startup throws; no worker can
         // outlive the host CSR, phase table or piece buffers it reads/writes.
         const auto compute=[&](int i)
         {
           const auto start=kpm_wall_seconds();
+          const int first = split_projectors ? offset[i] : 0;
+          const void* local_phase = groups > 0 ? static_cast<const cuDoubleComplex*>(phase) +
+              static_cast<std::size_t>(first)*(n/orbitals_per_atom) : phase;
           compute_moments(n,nnz,rows,columns,values,diagonal,mirror_rows,mirror_columns,
-              mirror_entries,num_moments,probes[i],projections,seeds,i?pieces[i].data():moments,
-              groups,group,phase,orbitals_per_atom,trace_weight,color_period,color,block_size,
-              reuse_operator!=0,offset[i],epoch,block_size>1?&packed:nullptr);
+              mirror_entries,num_moments,split_projectors?num_probes:probes[i],
+              split_projectors?probes[i]:projections,seeds+first,i?pieces[i].data():moments,
+              groups,groups<0?group+first:group,local_phase,orbitals_per_atom,trace_weight,color_period,color,block_size,
+              reuse_operator!=0,split_projectors?0:offset[i],epoch,block_size>1?&packed:nullptr);
           elapsed[i]=std::max(1e-9,kpm_wall_seconds()-start);return 0;
         };
         struct WaitAll {std::vector<std::future<int>>& jobs;~WaitAll(){for(auto& f:jobs)if(f.valid())f.wait();}} wait{futures};
         for(int i=1;i<count;++i)futures.push_back(pool.get(devices[i]).submit([&,i]{return compute(i);}));
         compute(0);
         for(auto& f:futures)f.get();
-        for(std::size_t m=0;m<length;++m)
+        if(split_projectors)
+        {
+          for(int i=1;i<count;++i)
+            std::copy(pieces[i].begin(),pieces[i].end(),
+                moments+static_cast<std::size_t>(offset[i])*num_moments);
+        }
+        else for(std::size_t m=0;m<length;++m)
         {
           long double sum=static_cast<long double>(moments[m])*probes[0];
           for(int i=1;i<count;++i)sum+=static_cast<long double>(pieces[i][m])*probes[i];
@@ -1353,7 +1506,7 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
         }
         for(int p=0;p<projections;++p)moments[static_cast<std::size_t>(p)*num_moments]=trace_weight;
         pool.rates.clear();
-        for(int i=0;i<count;++i)pool.rates.emplace_back(devices[i],probes[i]/elapsed[i]);
+        for(int i=0;i<count;++i)pool.rates.emplace_back(devices[i],(split_projectors?static_cast<double>(probes[i])*num_probes:static_cast<double>(probes[i])*projections)/elapsed[i]);
         kpm_profile_count(kpm::MultiGpuCalls,1);kpm_profile_max(kpm::MaxGpuDevices,count);
         return 0;
       }
@@ -1362,6 +1515,7 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
       catch(...){kpm_profile_multi_fallback("secondary GPU worker failed");}
       // Preserve the full original probe set if a secondary lacks resources.
       secondary_workers.reset();multi_gpu_disabled=true;reuse_operator=0;
+      if(workspace)workspace->pattern_n=0;
     }
     compute_moments(n, nnz, rows, columns, values, diagonal, mirror_rows, mirror_columns,
         mirror_entries, num_moments, num_probes, projections, seeds, moments, groups, group, phase,
@@ -1378,6 +1532,7 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
   {
     std::snprintf(error, error_size, "KPM CUDA: %s", failure.what());
   }
+  if(workspace)workspace->pattern_n=0;
   kpm_cuda_invalidate_operator();
   return 4;
 }
@@ -1420,7 +1575,7 @@ extern "C" int kpm_cuda_lanczos_bounds(int n,int nnz,const int* rows,const int* 
   try {
     kpm::PhaseTimer whole(kpm::GpuBounds);(void)whole;
     auto& w=get_workspace();const auto q=w.stream.get();
-    w.operator_ready=false;w.operator_sorted=false;
+    w.operator_ready=false;w.operator_sorted=false;w.pattern_n=0;
     const auto mirrored=mr?static_cast<std::size_t>(nnz):0;
     w.rows.reserve(static_cast<std::size_t>(n)+1);w.columns.reserve(nnz);w.values.reserve(nnz);
     w.diagonal.reserve(n);w.mirror_rows.reserve(mr?static_cast<std::size_t>(n)+1:0);
