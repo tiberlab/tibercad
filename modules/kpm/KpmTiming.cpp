@@ -428,6 +428,9 @@ std::vector<std::string> kpm::timing_report() {
     if(omitted_scalar_notes)result.push_back("KPM CUDA scalar diagnostics: omitted "+
         std::to_string(omitted_scalar_notes)+" further lines (256-line cap).");
   }
+  if(times[GpuDynamicCalibration])
+    line("KPM multi-GPU calibration wall (s, sum across overlapping devices): ",
+      {{"total",times[GpuDynamicCalibration]}});
   if(times[ScalarReconCompute] || times[ScalarFileOutput])
     line("KPM scalar output split (s, included in reconstruction/output): ",
       {{"reconstruction compute",times[ScalarReconCompute]},

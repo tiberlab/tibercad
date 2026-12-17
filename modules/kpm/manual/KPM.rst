@@ -258,33 +258,57 @@ Unfolding phase construction parallelizes large atom/projector batches on
 the host, including one-projector batches. Small phase arrays stay serial.
 Relaxed positions, phase sign, normalization and random streams are unchanged.
 
-Large CUDA jobs partition a rectangular projector/probe domain across
-visible devices. Disjoint projection bands cover the full projector list;
-workers within each band cover disjoint contiguous ranges of the original
-probe stream. This allows, for example, two projectors with ten probes to
-use four devices without duplicating stochastic samples. Seeds, global
-probe offsets, colored cycles and exact local-basis offsets are retained.
-One-owner projector results are copied; split-probe results are combined
-with probe-count weights. Each device stores the full Hamiltonian, so this
-does not combine GPU memory capacities.
+Large single-process CUDA jobs (dimension >= 16384, at least 512 moments)
+use a shared pull queue over the projector/probe domain. On first use of a
+workload shape, short scratch CSR recurrences measure several widths and
+kernels on each visible GPU. These measurements consume no production
+random seeds. Trace and projected workloads retain separate profiles.
+The first call for each profile uses the fastest measured device for
+useful full production work with the existing tuner. Later calls compare
+predicted queue time with this measured single-device reference, keeping
+the optimized single-device and bounded CSR queue models separate.
+A workload with only one such call therefore remains single-device.
 
-Automatic scheduling keeps at least four probes per split stream; an
-explicit positive device cap permits splits with two probes. Small jobs
-and host-result-memory limits retain single-device execution. Initial load
-weights use device bandwidth attributes. Later weights use smoothed
-production recurrence/reduction throughput, excluding tuning startup.
-Weights are retained when the active device count changes and reset when
-Hamiltonian dimension, nonzero count or moment order changes.
+The scheduler starts with the fastest measured device, then admits another
+only when predicted wall time improves by at least 8% and a minimum task
+can finish comfortably. Thus an A100 with two K40s may correctly select
+only the A100. A positive ``gpu_devices`` value is a maximum count, not a
+requirement to use slower GPUs; ``gpu_devices = 1`` retains the current
+device and bypasses calibration and scheduling. CUDA_VISIBLE_DEVICES must
+expose every intended device; ``gpu_devices`` cannot reveal masked devices.
 
-The report includes a multi-GPU partition wall/merge timer and per-device
-projection/probe ranges, RHS count, wall/kernel/recurrence/reduction times,
-H2D/D2H, selection wall time and time relative to the slowest worker.
-Worker times overlap and must not be added as total wall time. Multi-GPU
-worker/partition diagnostics have a separate 512-line storage cap, so
-scalar tuning messages do not consume their reporting budget. Failed
-secondary execution waits for all submitted workers before retrying the
-full original job on the primary GPU. All intended devices must be exposed
-by CUDA_VISIBLE_DEVICES; gpu_devices cannot reveal a masked device.
+Each worker pulls another tile after finishing. Tile size follows measured
+throughput, prefers complete projector probe streams, and adapts using
+production recurrence/reduction times. Slow workers stop claiming work
+near the tail when the fastest remaining worker is predicted to finish
+sooner. Tiles use the calibrated CSR configuration, avoiding repeated
+expensive layout/graph searches for changing task shapes. Preferred
+single-device execution retains the existing full kernel/layout tuner.
+Calibration is cached by device, dimension, nonzeros, moment count, block
+request and trace/projected mode. Production feedback excludes tuning
+startup from the per-task overhead estimate.
+
+Tiles cover disjoint contiguous ranges of the original probe streams.
+Seeds, global probe offsets, colored cycles and exact local-basis offsets
+are retained. The merger checks complete coverage and combines results
+in probe-offset order using probe-count weights and long-double sums.
+Task boundaries can change roundoff. Additional host moment-result storage
+has a conservative 256 MiB budget; insufficient granularity retains
+single-device execution.
+
+Each GPU still stores the full Hamiltonian. This does not combine GPU
+memory capacities. Hamiltonian preparation and K advancement remain on
+the caller thread; this queue does not run different K points concurrently.
+MPI ranks retain their explicitly assigned single device.
+
+Reports separate calibration, policy/device admission, per-device tasks,
+RHS count, recurrence/reduction, H2D/D2H, selection and final idle time,
+plus queue wall time and merging. Worker and calibration times overlap
+and must not be added as total wall time. These diagnostics have a
+separate 512-line storage cap. Failed execution drains all workers,
+discards partial results and retries the complete original job on a
+healthy device; if needed, the caller's original single-device fallback
+remains available.
 
 One optional symbolic mirror cache (up to 64 MiB/process) and one CUDA
 symbolic plan (up to 64 MiB/device) retain indices, not Hamiltonian values.
@@ -1365,7 +1389,7 @@ moments are divided across independent probes/projectors; each worker
 holds H. Duplicate host/GPU identities are excluded from moment work.
 MPI does not combine device memory to store a larger single Hamiltonian.
 LDOS and optics remain on the provider root rank. In single-process scalar
-runs, ``gpu_devices = auto`` uses the existing workload/memory guards;
+runs, ``gpu_devices = auto`` uses measured device admission and workload/memory guards;
 optics uses one GPU. Overlap activates only for suitable single-rank jobs.
 
 Automatic sparse layout is a structural eligibility choice, not a promise
