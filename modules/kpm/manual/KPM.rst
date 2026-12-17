@@ -286,13 +286,27 @@ probe streams or alter accumulated production moments. A one-RHS reference
 checks scratch quadratic moments before accepting a layout/kernel candidate.
 The search refines two competitive widths per layout, includes conversion
 cost in the task estimate, and retains bounded performance choices.
+Task estimates count complete batches and the actual final partial batch
+separately. A short tail gets its own width/kernel/grid plan before any
+production moment is accumulated; it does not retain a padded 64-RHS layout
+for only 16 active vectors. The report includes a tail-selection line.
+
+Measured chunk costs are reused across matching CSR patterns, layouts,
+active-RHS counts and launch configurations. The reduction mode (one or
+multiple projectors) is part of the key; cost estimates may be shared
+between different multi-projector counts. Production timing updates these
+performance estimates. At most 512 chunk samples/device are retained, and
+an actual CSR pattern change invalidates both samples and plan choices.
+The selected-plan line reports reused versus newly measured chunks.
 These estimates are not full independent spectral benchmarks.
 
 CUDA Graph trials compare ordinary and captured 16-step chunks, verify
 scratch moments, and account for graph creation cost. Only an observed
 gain above the selection threshold enables captured recurrence chunks.
 The first Chebyshev step, moment reductions and short tails stay outside
-the graph. Capture failure keeps ordinary launches.
+the graph. Capture failure keeps ordinary launches. Both accepted and rejected graph
+decisions are cached with the selected plan, so ordinary execution does not
+trigger another graph trial at every K.
 
 The timing report prints per-layout best trial time (chunk16+reduce_ms),
 preparation cost, estimated task time, selected width/kernel/grid/layout,

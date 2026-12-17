@@ -112,9 +112,13 @@ namespace
 
   struct ScalarChoice {
     int n=0, nnz=0, total=0, projections=0, orders=0, requested=1, cap=1;
-    bool mirror=false, sorted=false, graph=false;
+    bool mirror=false, sorted=false, graph=false, graph_checked=false;
     int layout=0, width=1, kernel=0, grid=max_blocks;
     double chunk_ms=0;
+  };
+  struct ScalarSample {
+    int n,nnz,orders,layout,width,kernel,grid,probes;bool separate;
+    double milliseconds;
   };
   struct Workspace
   {
@@ -126,6 +130,8 @@ namespace
     DeviceArray<double2> partial;
     kpm::CudaEventPool events, tuning_events, scalar_events, init_events;
     std::vector<ScalarChoice> scalar_choices;
+    std::vector<ScalarSample> scalar_samples;
+    std::size_t sample_hits=0,sample_misses=0;
     DeviceArray<int> alternate_rows, alternate_columns;
     DeviceArray<cuDoubleComplex> alternate_values;
     std::vector<int> alternate_host_rows, alternate_host_columns;
@@ -1072,6 +1078,69 @@ namespace
     return ms;
   }
 
+
+  bool scalar_sample_key(const ScalarSample& sample,const ScalarChoice& c,int n,int probes,bool separate)
+  {
+    return sample.n==n && sample.nnz==c.nnz && sample.orders==c.orders && sample.layout==c.layout && sample.width==c.width &&
+        sample.kernel==c.kernel && sample.grid==c.grid && sample.probes==probes && sample.separate==separate;
+  }
+  void remember_scalar_sample(const ScalarChoice& c,int n,int probes,bool separate,double ms,Workspace& w)
+  {
+    auto found=std::find_if(w.scalar_samples.begin(),w.scalar_samples.end(),
+        [&](const ScalarSample& sample){return scalar_sample_key(sample,c,n,probes,separate);});
+    if(found!=w.scalar_samples.end()){found->milliseconds=ms;return;}
+    if(w.scalar_samples.size()==512)w.scalar_samples.erase(w.scalar_samples.begin());
+    w.scalar_samples.push_back({n,c.nnz,c.orders,c.layout,c.width,c.kernel,c.grid,probes,separate,ms});
+  }
+  double scalar_measure(const ScalarChoice& c,const SparseMatrix& matrix,int n,int probes,
+      int orders,int projections,Workspace& w)
+  {
+    const auto found=std::find_if(w.scalar_samples.begin(),w.scalar_samples.end(),
+        [&](const ScalarSample& sample){return scalar_sample_key(sample,c,n,probes,projections>1);});
+    if(found!=w.scalar_samples.end()){++w.sample_hits;return found->milliseconds;}
+    ++w.sample_misses;
+    const auto ms=scalar_trial(c,matrix,n,probes,orders,projections,w);
+    remember_scalar_sample(c,n,probes,projections>1,ms,w);
+    return ms;
+  }
+
+  ScalarChoice select_scalar_tail(const ScalarChoice& plan,const SparseMatrix& matrix,int n,int probes,
+      int orders,int projections,Workspace& w)
+  {
+    // All tail selection happens before production starts. Measurements use
+    // scratch moment buffers and must never erase prior production batches.
+    auto best=plan;best.graph=false;best.graph_checked=true;
+    best.width=1;while(best.width<probes)best.width*=2;
+    best.kernel=best.width==64?7:0;best.grid=max_blocks;
+    best.chunk_ms=scalar_measure(best,matrix,n,probes,orders,projections,w);
+    for(int width=best.width;width<=plan.width;width*=2) {
+      auto candidate=plan;candidate.width=width;candidate.graph=false;candidate.graph_checked=true;
+      std::vector<int> kernels=width==64?std::vector<int>{7}:std::vector<int>{0};
+      if(width<64 && matrix.block_size==1) {
+        kernels.push_back(2);kernels.push_back(4);
+        if(matrix.row_order){kernels.push_back(5);kernels.push_back(6);}
+      } else if(width<64) {
+        const auto shared=static_cast<std::size_t>(matrix.block_size)*width*sizeof(cuDoubleComplex)+
+            (threads/warp_size)*(width+1)*sizeof(double2);
+        if(width>=4 && shared<=matrix.shared_limit)kernels.push_back(1);
+      }
+      std::vector<int> grids{max_blocks};
+      for(int grid:{std::min(max_blocks,w.properties.multiProcessorCount*2),
+                    std::min(max_blocks,w.properties.multiProcessorCount*4)})
+        if(std::find(grids.begin(),grids.end(),grid)==grids.end())grids.push_back(grid);
+      for(int kernel:kernels)for(int grid:grids) {
+        candidate.kernel=kernel;candidate.grid=grid;
+        candidate.chunk_ms=scalar_measure(candidate,matrix,n,probes,orders,projections,w);
+        if(candidate.chunk_ms<best.chunk_ms*0.98)best=candidate;
+      }
+    }
+    std::ostringstream log;log<<"KPM CUDA scalar tail selected: device="<<w.device
+        <<" active_RHS="<<probes<<" full_width="<<plan.width<<" tail_width="<<best.width
+        <<" layout="<<scalar_layout_name(best.layout)<<" kernel="<<scalar_kernel_name(best.kernel)
+        <<" grid="<<best.grid<<" chunk16+reduce_ms="<<best.chunk_ms;
+    scalar_note(log.str());return best;
+  }
+
   bool scalar_layout(int layout,const SparseMatrix& base,int n,int nnz,const int* rows,const int* columns,
       const void* values,const double* diagonal,const int* mr,const int* mc,const int* me,
       bool pattern_valid,Workspace& w,SparseMatrix& matrix,double& preparation_ms,std::string* rejection=nullptr)
@@ -1195,6 +1264,7 @@ namespace
     }
     kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
     const auto started=kpm_wall_seconds();
+    const auto prior_hits=w.sample_hits,prior_misses=w.sample_misses;
     ScalarChoice baseline;
     baseline.n=n;baseline.nnz=nnz;baseline.total=total;baseline.projections=projections;
     baseline.orders=orders;baseline.requested=requested;baseline.cap=cap;baseline.mirror=mr!=nullptr;baseline.sorted=base.row_order!=nullptr;
@@ -1205,12 +1275,22 @@ namespace
     scalar_trial(reference_choice,base,n,1,orders,1,w);
     const auto reference=scalar_trial_products(orders,1,w);
     ScalarChoice winner=baseline;
-    const auto task_cost=[&](const ScalarChoice& c,double prepare){
-      return c.chunk_ms*(1+(total-1)/c.width)*(orders/2.0)/steps_per_reduction+prepare;
+    const auto task_cost=[&](const ScalarChoice& c,const SparseMatrix& matrix,double prepare){
+      const int full=total/c.width,remaining=total%c.width;
+      double chunk_cost=full*c.chunk_ms;
+      if(remaining) {
+        if(full==0)chunk_cost=c.chunk_ms; // Measured with exactly 'total' active RHS.
+        else {
+          auto tail=c;tail.width=1;while(tail.width<remaining)tail.width*=2;
+          tail.kernel=tail.width==64?7:0;tail.grid=max_blocks;
+          chunk_cost+=scalar_measure(tail,matrix,n,remaining,orders,projections,w);
+        }
+      }
+      return chunk_cost*(orders/2.0)/steps_per_reduction+prepare;
     };
-    baseline.chunk_ms=scalar_trial(baseline,base,n,std::min(total,baseline.width),orders,projections,w);
+    baseline.chunk_ms=scalar_measure(baseline,base,n,std::min(total,baseline.width),orders,projections,w);
     winner=baseline;
-    const double baseline_cost=task_cost(baseline,0);
+    const double baseline_cost=task_cost(baseline,base,0);
     double best_cost=baseline_cost;
     std::vector<int> layouts{0};
     if(mr)layouts.push_back(1);
@@ -1233,8 +1313,8 @@ namespace
         // expensive trials on one/two RHS when many vectors are available.
         if(width<4 && total>=4 && cap>=4)continue;
         ScalarChoice c=baseline;c.layout=layout;c.width=width;c.kernel=width==64?7:0;
-        c.chunk_ms=scalar_trial(c,matrix,n,std::min(total,width),orders,projections,w);
-        coarse.emplace_back(task_cost(c,prepare),c);
+        c.chunk_ms=scalar_measure(c,matrix,n,std::min(total,width),orders,projections,w);
+        coarse.emplace_back(task_cost(c,matrix,prepare),c);
         width_times<<(coarse.size()>1?",":"")<<width<<":"<<c.chunk_ms;
       }
       std::stable_sort(coarse.begin(),coarse.end(),
@@ -1264,8 +1344,8 @@ namespace
         for(int kernel:kernels)for(int grid:grids) {
           if(kernel==c.kernel && grid==max_blocks)continue; // Already measured above.
           auto trial=c;trial.kernel=kernel;trial.grid=grid;
-          trial.chunk_ms=scalar_trial(trial,matrix,n,std::min(total,trial.width),orders,projections,w);
-          const double cost=task_cost(trial,prepare);
+          trial.chunk_ms=scalar_measure(trial,matrix,n,std::min(total,trial.width),orders,projections,w);
+          const double cost=task_cost(trial,matrix,prepare);
           if(cost<layout_cost*0.98){layout_cost=cost;layout_best=trial;}
         }
       }
@@ -1296,7 +1376,9 @@ namespace
         <<" layout="<<scalar_layout_name(winner.layout)<<" mirror="<<(selected.mirror_rows?"yes":"no")
         <<" width="<<winner.width<<" kernel="<<scalar_kernel_name(winner.kernel)<<" grid="<<winner.grid
         <<" baseline_chunk16+reduce_ms="<<baseline.chunk_ms<<" baseline_estimated_s="<<baseline_cost*0.001<<" selected_estimated_s="<<best_cost*0.001
-        <<" search_wall_s="<<kpm_wall_seconds()-started<<" (estimates, not full A/B solves)";
+        <<" search_wall_s="<<kpm_wall_seconds()-started
+        <<" reused_chunks="<<w.sample_hits-prior_hits<<" measured_chunks="<<w.sample_misses-prior_misses
+        <<" (tail-aware estimates, not full A/B solves)";
     scalar_note(log.str());
     return winner;
   }
@@ -1305,7 +1387,17 @@ namespace
   void select_scalar_graph(ScalarChoice& c,const SparseMatrix& matrix,int n,int total,
       int orders,int projections,Workspace& w)
   {
-    if(orders<512)return;
+    if(orders<512 || c.graph_checked)return;
+    c.graph_checked=true;
+    const auto remember_graph=[&] {
+      for(auto& prior:w.scalar_choices)
+        if(prior.n==c.n && prior.nnz==c.nnz && prior.total==c.total && prior.orders==c.orders &&
+            prior.projections==c.projections && prior.requested==c.requested && prior.cap==c.cap &&
+            prior.mirror==c.mirror && prior.sorted==c.sorted && prior.layout==c.layout &&
+            prior.width==c.width && prior.kernel==c.kernel && prior.grid==c.grid) {
+          prior.graph=c.graph;prior.graph_checked=true;break;
+        }
+    };
     kpm::PhaseTimer graph_tuning(kpm::GpuTune);(void)graph_tuning;
     const auto began=kpm_wall_seconds();
     ScalarGraph graph;
@@ -1315,7 +1407,7 @@ namespace
     kpm_profile_add(kpm::ScalarGraphBuild,build);
     if(!built) {
       scalar_note("KPM CUDA scalar graph: device="+std::to_string(w.device)+" capture unavailable; using ordinary launches");
-      return;
+      remember_graph();return;
     }
     const double plain1=scalar_trial(c,matrix,n,probes,orders,projections,w);
     const double graph1=scalar_trial(c,matrix,n,probes,orders,projections,w,&graph);
@@ -1337,8 +1429,8 @@ namespace
         <<" plain_chunk16+reduce_ms="<<plain<<" graph_chunk16+reduce_ms="<<captured
         <<" build_ms="<<build*1000<<" validation_rel_error="<<std::scientific<<validation_error
         <<" selected="<<(c.graph?"graph":"ordinary")
-        <<" (requires >=3% gain and build-cost amortization)";
-    scalar_note(log.str());
+        <<" (requires >=3% gain and build-cost amortization; decision cached)";
+    scalar_note(log.str());remember_graph();
   }
 
   void compute_scalar_batch(const ScalarChoice& choice,const SparseMatrix& matrix,int n,int probes,
@@ -1377,6 +1469,9 @@ namespace
       kpm_profile_count(kpm::Launches,count+1); // Count actual graph kernel nodes, not just replay API calls.
     }
     timing.collect();
+    if(choice.n>0)remember_scalar_sample(choice,n,probes,projections>1,
+        (timing.seconds(kpm::ScalarRecurrence)+timing.seconds(kpm::ScalarReduction))*1000*
+            steps_per_reduction/steps,w);
     if(choice.kernel==1)kpm_profile_count(kpm::BsrTiledBatches,1);
     if(choice.kernel==2 || choice.kernel==4 || choice.kernel==6)kpm_profile_count(kpm::CsrCooperativeBatches,1);
     if(choice.kernel==5 || choice.kernel==6)kpm_profile_count(kpm::CsrSortedBatches,1);
@@ -1402,7 +1497,7 @@ namespace
     });
     if(found!=w.scalar_choices.end())return *found;
     kpm::PhaseTimer tuning(kpm::GpuTune);(void)tuning;
-    c.chunk_ms=scalar_trial(c,matrix,n,std::min(total,c.width),orders,projections,w);
+    c.chunk_ms=scalar_measure(c,matrix,n,std::min(total,c.width),orders,projections,w);
     std::vector<int> kernels{0};
     if(matrix.block_size>1) {
       const auto shared=static_cast<std::size_t>(matrix.block_size)*c.width*sizeof(cuDoubleComplex)+
@@ -1415,7 +1510,7 @@ namespace
     for(int kernel:kernels) {
       if(!kernel)continue;
       auto trial=c;trial.kernel=kernel;
-      trial.chunk_ms=scalar_trial(trial,matrix,n,std::min(total,c.width),orders,projections,w);
+      trial.chunk_ms=scalar_measure(trial,matrix,n,std::min(total,c.width),orders,projections,w);
       if(trial.chunk_ms<c.chunk_ms*0.97)c=trial;
     }
     if(w.scalar_choices.size()==8)w.scalar_choices.erase(w.scalar_choices.begin());
@@ -1450,6 +1545,12 @@ namespace
         equal_pattern(work.pattern_mirror_rows,mirror_rows,mirror_rows?static_cast<std::size_t>(n)+1:0) &&
         equal_pattern(work.pattern_mirror_columns,mirror_columns,mirror_rows?nnz:0) &&
         equal_pattern(work.pattern_mirror_entries,mirror_entries,mirror_rows?nnz:0);
+    if(!resident && !pattern_match) {
+      if(!work.scalar_samples.empty() || !work.scalar_choices.empty())
+        scalar_note("KPM CUDA scalar tuning cache reset: device="+std::to_string(work.device)+
+            " (CSR pattern changed or no bounded symbolic snapshot)");
+      work.scalar_samples.clear();work.scalar_choices.clear();
+    }
     BlockCsr local_bsr;
     const BlockCsr* bsr=&local_bsr;
     if (!resident)
@@ -1667,6 +1768,16 @@ namespace
       plan=select_small_scalar_plan(plan,matrix,n,nnz,total_probes,num_moments,projections,block_size,work);
     }
     if(!fused)batch_limit=plan.width;
+    ScalarChoice tail_plan=plan;
+    if(!fused && total_probes>plan.width && total_probes%plan.width) {
+      if(num_moments>=128) {
+        kpm::PhaseTimer tail_tuning(kpm::GpuTune);(void)tail_tuning;
+        tail_plan=select_scalar_tail(plan,execution,n,total_probes%plan.width,num_moments,projections,work);
+      } else {
+        tail_plan.width=probe_lanes(total_probes%plan.width);
+        tail_plan.kernel=tail_plan.width==64?7:0;tail_plan.grid=max_blocks;tail_plan.graph=false;
+      }
+    }
     kpm_profile_count(execution.block_size>1?kpm::BsrCalls:kpm::CsrCalls,1);
     if(execution.block_size==1 && block_size>1)kpm_profile_count(kpm::BsrFallbacks,1);
 
@@ -1674,8 +1785,10 @@ namespace
 
     for (int first_probe = 0; first_probe < total_probes; )
     {
-      const int probes = std::min(batch_limit, total_probes - first_probe);
-      const int lanes = fused ? probes : plan.width;
+      const int remaining=total_probes-first_probe;
+      const auto& batch_plan=(!fused && first_probe>0 && remaining<plan.width)?tail_plan:plan;
+      const int probes=std::min(fused?batch_limit:batch_plan.width,remaining);
+      const int lanes=fused?probes:batch_plan.width;
       if (groups >= 0)
       {
         kpm::PhaseTimer seed_time(kpm::GpuSeeds);(void)seed_time;
@@ -1749,7 +1862,7 @@ namespace
         }
         initialization.end();
         initialization.collect();
-        compute_scalar_batch(plan,execution,n,probes,num_moments,first_probe,projections,work);
+        compute_scalar_batch(batch_plan,execution,n,probes,num_moments,first_probe,projections,work);
       }
       timeline.end();
       first_probe += probes;
