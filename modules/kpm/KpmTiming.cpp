@@ -420,6 +420,10 @@ std::vector<std::string> kpm::timing_report() {
     if(omitted_scalar_notes)result.push_back("KPM CUDA scalar diagnostics: omitted "+
         std::to_string(omitted_scalar_notes)+" further lines (256-line cap).");
   }
+  if(times[ScalarReconCompute] || times[ScalarFileOutput])
+    line("KPM scalar output split (s, included in reconstruction/output): ",
+      {{"reconstruction compute",times[ScalarReconCompute]},
+       {"text formatting/write/close",times[ScalarFileOutput]},{"band-edge analysis",times[ScalarBandEdges]}});
   active=false;return result;
 }
 extern "C" void kpm_profile_cpu_grid_stream(double vectors,double projection) {

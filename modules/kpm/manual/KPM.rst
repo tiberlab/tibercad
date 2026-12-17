@@ -284,7 +284,7 @@ Trials execute 16 recurrence steps with previous-vector reads and moment
 reduction on deterministic scratch vectors. They do not consume stochastic
 probe streams or alter accumulated production moments. A one-RHS reference
 checks scratch quadratic moments before accepting a layout/kernel candidate.
-The search refines two competitive widths per layout, includes conversion
+The search refines competitive widths per layout, includes conversion
 cost in the task estimate, and retains bounded performance choices.
 Task estimates count complete batches and the actual final partial batch
 separately. A short tail gets its own width/kernel/grid plan before any
@@ -298,6 +298,18 @@ between different multi-projector counts. Production timing updates these
 performance estimates. At most 512 chunk samples/device are retained, and
 an actual CSR pattern change invalidates both samples and plan choices.
 The selected-plan line reports reused versus newly measured chunks.
+Packed 20/80-RHS candidates process five RHS per physical lane (4/16
+physical lanes per row). These compact widths are trial-selected alongside
+the power-of-two widths and retain independent per-RHS moment reductions.
+RNG streams, projector ordering and moment normalization are unchanged.
+The 80-RHS candidate obeys the same scratch-memory budget.
+
+Each width is screened at grid 512 and an SM-scaled grid before pruning.
+The two leaders and a third candidate within 8% are refined further.
+This avoids excluding a packed width solely because it performed poorly
+at grid 512. The compact kernels use the existing scratch-moment
+validation and ordinary-launch/graph fallbacks.
+
 These estimates are not full independent spectral benchmarks.
 
 CUDA Graph trials compare ordinary and captured 16-step chunks, verify
@@ -316,7 +328,10 @@ are separate from production recurrence/reduction counters. CUDA task/wall total
 include tuning. The stream kernel total covers production segments;
 GPU trial chunks (including warmup) are reported separately. Overlapping
 host/device timers must not be added together. Diagnostic storage is capped at 256
-lines per run, with an explicit omission count. No input syntax changes
+lines per run, with an explicit omission count. Scalar Jackson DOS and spectral output additionally report reconstruction
+compute, text formatting/write/close, and band-edge analysis separately.
+Tetrahedron post-processing retains its separate existing timer.
+No input syntax changes
 are required; send the complete timing report for comparison.
 
 Scalar cache discovery inspects metadata; payload reads and checksum

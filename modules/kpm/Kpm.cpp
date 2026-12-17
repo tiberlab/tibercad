@@ -3180,6 +3180,7 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
     const MomentCache& samples, const std::vector<double>& energies)
 {
   kpm::PhaseTimer reconstruction(kpm::Reconstruction);
+  kpm::PhaseTimer compute(kpm::ScalarReconCompute);
   const int num_energies = static_cast<int>(energies.size());
   const int workers = worker_count(points.size());
   using EnergyVector = std::vector<double>;
@@ -3224,6 +3225,7 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
       for (int i = 0; i < num_energies; ++i) idos_sum[i] += idos_partials[worker][i];
   }
 
+  compute.stop();
   if (_use_tetrahedra)
   {
     const auto start = KpmClock::now();
@@ -3232,6 +3234,7 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
     return;
   }
 
+  kpm::PhaseTimer file_time(kpm::ScalarFileOutput);
   const auto filename = get_output_directory() + "/kpm_dos.dat";
   std::ofstream output(filename);
   if (!output)
@@ -3259,6 +3262,7 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
 {
   kpm::PhaseTimer reconstruction(kpm::Reconstruction);
   const int num_energies = static_cast<int>(energies.size());
+  const auto file_started=KpmClock::now();
   const auto filename = get_output_directory() + "/kpm_A(k,E).dat";
   std::ofstream output(filename);
   if (!output)
@@ -3268,6 +3272,7 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
          << " from Chebyshev KPM with Jackson damping\n"
          << "# k distance (nm^-1)   Energy (eV)   A(k,E) (states/eV)   kx   ky   kz (nm^-1)\n";
 
+  kpm_profile_add(kpm::ScalarFileOutput,elapsed_seconds(file_started));
   const bool detect_gap = _detect_band_gap &&
       _guess_midgap_energy > energies.front() && _guess_midgap_energy < energies.back();
   if (_detect_band_gap && !detect_gap)
@@ -3286,6 +3291,7 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
   for (std::size_t first = 0; first < path.size(); )
   {
     const auto count = std::min<std::size_t>(workers, path.size() - first);
+    kpm::PhaseTimer compute(kpm::ScalarReconCompute);
     parallel_jobs(count, workers, [&](std::size_t i, int worker)
     {
       const auto& sample = *samples.at(path[first + i].cartesian);
@@ -3295,11 +3301,13 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
         throw SolveFailedException(kpm_error(status));
     });
 
+    compute.stop();
     for (std::size_t i = 0; i < count; ++i)
     {
       const auto& point = path[first + i];
       if (detect_gap)
       {
+        kpm::PhaseTimer edges(kpm::ScalarBandEdges);
         // Treat a flat-topped maximum as one peak. Grid endpoints cannot
         // establish a local maximum because one side of the peak is missing.
         const auto& spectrum = dos[i];
@@ -3338,6 +3346,7 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
           begin = end + 1;
         }
       }
+      kpm::PhaseTimer writing(kpm::ScalarFileOutput);
       for (int j = 0; j < num_energies; ++j)
         output << point.distance << ' ' << energies[j] << ' ' << dos[i][j] << ' '
                << point.cartesian(0) << ' ' << point.cartesian(1) << ' ' << point.cartesian(2) << '\n';
@@ -3345,11 +3354,15 @@ Kpm::write_spectral_function(const std::vector<KPathPoint>& path, const MomentCa
     }
     first += count;
   }
+  const auto close_started=KpmClock::now();
   output.close();
+  kpm_profile_add(kpm::ScalarFileOutput,elapsed_seconds(close_started));
   if (!output)
     throw SolveFailedException("Cannot finish writing '" + filename + "'.");
-  if (detect_gap)
+  if (detect_gap) {
+    kpm::PhaseTimer edges(kpm::ScalarBandEdges);
     report_spectral_gap(path, energies, valence, conduction);
+  }
 }
 
 void

@@ -30,7 +30,7 @@ namespace
   constexpr int threads = 256;
   constexpr int warp_size = 32;
   constexpr int max_blocks = 512;
-  constexpr int max_probe_lanes = 64;
+  constexpr int max_probe_lanes = 80;
   constexpr int rows_per_seed = 128;
   constexpr int steps_per_reduction = 16;
   static_assert(steps_per_reduction%2==0,"scalar graph chunks must preserve vector orientation");
@@ -763,6 +763,72 @@ namespace
     }
   }
 
+
+  // Five RHS per physical lane: compact widths without power-of-two padding.
+  template<int Lanes>
+  __global__ void advance_packed_rhs(SparseMatrix matrix,int n,int probes,bool first_step,
+      bool separate,const cuDoubleComplex* current,cuDoubleComplex* previous,double2* partial)
+  {
+    constexpr int Items=5,Width=Lanes*Items;
+    const int lane=threadIdx.x%Lanes;
+    double2 products[Items];
+    #pragma unroll
+    for(int item=0;item<Items;++item)products[item]=make_double2(0,0);
+    const auto stride=static_cast<std::size_t>(gridDim.x)*(threads/Lanes);
+    for(std::size_t row=static_cast<std::size_t>(blockIdx.x)*(threads/Lanes)+threadIdx.x/Lanes;
+        row<static_cast<std::size_t>(n);row+=stride) {
+      cuDoubleComplex sums[Items];
+      #pragma unroll
+      for(int item=0;item<Items;++item)sums[item]=make_cuDoubleComplex(0,0);
+      const auto add=[&](int column,cuDoubleComplex value) {
+        #pragma unroll
+        for(int item=0;item<Items;++item) {
+          const int rhs=lane+Lanes*item;
+          if(rhs<probes)sums[item]=cuCadd(sums[item],cuCmul(value,current[static_cast<std::size_t>(column)*Width+rhs]));
+        }
+      };
+      if(matrix.block_size>1) {
+        const int size=matrix.block_size,block=row/size;
+        for(int e=matrix.rows[block];e<matrix.rows[block+1];++e)
+          for(int j=0;j<size;++j)
+            add(matrix.columns[e]*size+j,matrix.values[static_cast<std::size_t>(e)*size*size+(row%size)*size+j]);
+      } else {
+        add(row,make_cuDoubleComplex(matrix.diagonal[row],0));
+        for(int e=matrix.rows[row]-1;e<matrix.rows[row+1]-1;++e)add(matrix.columns[e]-1,matrix.values[e]);
+        if(matrix.mirror_rows)
+          for(int e=matrix.mirror_rows[row]-1;e<matrix.mirror_rows[row+1]-1;++e)
+            add(matrix.mirror_columns[e]-1,cuConj(matrix.values[matrix.mirror_entries[e]-1]));
+      }
+      #pragma unroll
+      for(int item=0;item<Items;++item) {
+        const int rhs=lane+Lanes*item;
+        if(rhs<probes) {
+          const auto index=row*Width+rhs;
+          const auto input=current[index];
+          auto value=sums[item];
+          if(!first_step)value=make_cuDoubleComplex(2*value.x-previous[index].x,2*value.y-previous[index].y);
+          previous[index]=value;
+          products[item].x+=input.x*value.x+input.y*value.y;
+          products[item].y+=value.x*value.x+value.y*value.y;
+        }
+      }
+    }
+    if(separate) {
+      #pragma unroll
+      for(int item=0;item<Items;++item) {
+        const auto sum=block_sum<Lanes>(products[item]);
+        if(threadIdx.x<Lanes)partial[static_cast<std::size_t>(blockIdx.x)*Width+item*Lanes+lane]=sum;
+        __syncthreads(); // Each item reuses the same reduction storage.
+      }
+    } else {
+      auto total=make_double2(0,0);
+      #pragma unroll
+      for(int item=0;item<Items;++item){total.x+=products[item].x;total.y+=products[item].y;}
+      total=block_sum(total);
+      if(threadIdx.x==0)partial[blockIdx.x]=total;
+    }
+  }
+
   __global__ void scalar_trial_vectors(std::size_t count,int width,int n,
       cuDoubleComplex* current,cuDoubleComplex* previous)
   {
@@ -925,15 +991,24 @@ namespace
 
   int probe_lanes(int probes)
   {
-    int lanes = 1;
-    while (lanes < probes && lanes < max_probe_lanes) lanes *= 2;
-    return lanes;
+    int lanes=1;while(lanes<probes && lanes<64)lanes*=2;
+    return lanes<probes?80:lanes;
   }
-
-
+  std::vector<int> scalar_widths(int cap) {
+    std::vector<int> result;
+    for(int width=1;width<=std::min(cap,64);width*=2)result.push_back(width);
+    for(int width:{20,80})if(width<=cap)result.push_back(width);
+    std::sort(result.begin(),result.end());return result;
+  }
+  int scalar_tail_width(int count,int cap) {
+    for(int width:scalar_widths(cap))if(width>=count)return width;
+    throw std::logic_error("scalar tail exceeds allocated RHS capacity");
+  }
+  bool scalar_packed(int width){return width==20 || width==64 || width==80;}
+  int scalar_default_kernel(int width){return width==20?8:(width==80?9:(width==64?7:0));}
   int scalar_blocks(const ScalarChoice& choice,const SparseMatrix& matrix,int n)
   {
-    const int lanes=std::min(choice.width,32);
+    const int lanes=choice.width==20?4:(choice.width==80?16:std::min(choice.width,32));
     const int rows=threads/lanes;
     const int workers=choice.kernel==6?2:(choice.kernel==2||choice.kernel==4?choice.kernel:1);
     const auto groups=choice.kernel==1?static_cast<std::size_t>(n/matrix.block_size)*
@@ -971,6 +1046,8 @@ namespace
       case 8:launch_scalar_lanes<8>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
       case 16:launch_scalar_lanes<16>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
       case 32:launch_scalar_lanes<32>(c,matrix,n,probes,first,separate,current,previous,partial,q);break;
+      case 20:advance_packed_rhs<4><<<scalar_blocks(c,matrix,n),threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);break;
+      case 80:advance_packed_rhs<16><<<scalar_blocks(c,matrix,n),threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);break;
       case 64:advance_rhs64<<<scalar_blocks(c,matrix,n),threads,0,q>>>(matrix,n,probes,first,separate,current,previous,partial);break;
       default:throw std::logic_error("invalid scalar RHS width");
     }
@@ -979,7 +1056,7 @@ namespace
 
   const char* scalar_kernel_name(int kernel) {
     switch(kernel) {case 1:return "BSR-tiled";case 2:return "CSR-coop2";case 4:return "CSR-coop4";
-      case 5:return "CSR-sorted";case 6:return "CSR-sorted-coop2";case 7:return "dual-RHS64";default:return "row";}
+      case 5:return "CSR-sorted";case 6:return "CSR-sorted-coop2";case 7:return "dual-RHS64";case 8:return "packed-RHS20";case 9:return "packed-RHS80";default:return "row";}
   }
   std::string scalar_layout_name(int layout) {
     return layout==0?"input-CSR":layout==1?"full-CSR":"BSR"+std::to_string(layout);
@@ -1110,16 +1187,17 @@ namespace
     // All tail selection happens before production starts. Measurements use
     // scratch moment buffers and must never erase prior production batches.
     auto best=plan;best.graph=false;best.graph_checked=true;
-    best.width=1;while(best.width<probes)best.width*=2;
-    best.kernel=best.width==64?7:0;best.grid=max_blocks;
+    best.width=scalar_tail_width(probes,plan.width);
+    best.kernel=scalar_default_kernel(best.width);best.grid=max_blocks;
     best.chunk_ms=scalar_measure(best,matrix,n,probes,orders,projections,w);
-    for(int width=best.width;width<=plan.width;width*=2) {
+    for(int width:scalar_widths(plan.width)) {
+      if(width<probes)continue;
       auto candidate=plan;candidate.width=width;candidate.graph=false;candidate.graph_checked=true;
-      std::vector<int> kernels=width==64?std::vector<int>{7}:std::vector<int>{0};
-      if(width<64 && matrix.block_size==1) {
+      std::vector<int> kernels=scalar_packed(width)?std::vector<int>{scalar_default_kernel(width)}:std::vector<int>{0};
+      if(!scalar_packed(width) && matrix.block_size==1) {
         kernels.push_back(2);kernels.push_back(4);
         if(matrix.row_order){kernels.push_back(5);kernels.push_back(6);}
-      } else if(width<64) {
+      } else if(!scalar_packed(width)) {
         const auto shared=static_cast<std::size_t>(matrix.block_size)*width*sizeof(cuDoubleComplex)+
             (threads/warp_size)*(width+1)*sizeof(double2);
         if(width>=4 && shared<=matrix.shared_limit)kernels.push_back(1);
@@ -1281,8 +1359,8 @@ namespace
       if(remaining) {
         if(full==0)chunk_cost=c.chunk_ms; // Measured with exactly 'total' active RHS.
         else {
-          auto tail=c;tail.width=1;while(tail.width<remaining)tail.width*=2;
-          tail.kernel=tail.width==64?7:0;tail.grid=max_blocks;
+          auto tail=c;tail.width=scalar_tail_width(remaining,c.width);
+          tail.kernel=scalar_default_kernel(tail.width);tail.grid=max_blocks;
           chunk_cost+=scalar_measure(tail,matrix,n,remaining,orders,projections,w);
         }
       }
@@ -1308,12 +1386,19 @@ namespace
       }
       std::vector<std::pair<double,ScalarChoice>> coarse;
       std::ostringstream width_times;width_times<<std::fixed<<std::setprecision(4);
-      for(int width=1;width<=cap;width*=2) {
+      for(int width:scalar_widths(cap)) {
         // Keep narrow candidates for genuinely small workloads; avoid wasting
         // expensive trials on one/two RHS when many vectors are available.
         if(width<4 && total>=4 && cap>=4)continue;
-        ScalarChoice c=baseline;c.layout=layout;c.width=width;c.kernel=width==64?7:0;
+        ScalarChoice c=baseline;c.layout=layout;c.width=width;c.kernel=scalar_default_kernel(width);
         c.chunk_ms=scalar_measure(c,matrix,n,std::min(total,width),orders,projections,w);
+        // Screen every width at both the baseline grid and the SM-scaled
+        // grid before pruning. Packed widths can reverse rank at grid 432.
+        auto seeded=c;seeded.grid=std::min(max_blocks,w.properties.multiProcessorCount*4);
+        if(seeded.grid!=c.grid) {
+          seeded.chunk_ms=scalar_measure(seeded,matrix,n,std::min(total,width),orders,projections,w);
+          if(task_cost(seeded,matrix,prepare)<task_cost(c,matrix,prepare)*0.98)c=seeded;
+        }
         coarse.emplace_back(task_cost(c,matrix,prepare),c);
         width_times<<(coarse.size()>1?",":"")<<width<<":"<<c.chunk_ms;
       }
@@ -1321,13 +1406,14 @@ namespace
           [](const std::pair<double,ScalarChoice>& a,const std::pair<double,ScalarChoice>& b){return a.first<b.first;});
       ScalarChoice layout_best=coarse.front().second;
       double layout_cost=coarse.front().first;
-      // Refine two competitive widths jointly with kernel/grid, not a single
-      // width chosen permanently using only the row kernel.
-      const int refine=std::min<int>(2,coarse.size());
+      // Refine the two leaders, plus a third within 8%, after multi-grid
+      // screening rather than pruning widths using grid 512 alone.
+      int refine=std::min<int>(2,coarse.size());
+      if(coarse.size()>2 && coarse[2].first<=coarse.front().first*1.08)refine=3;
       for(int width_index=0;width_index<refine;++width_index) {
         auto c=coarse[width_index].second;
-        std::vector<int> kernels=c.width==64?std::vector<int>{7}:std::vector<int>{0};
-        if(c.width<64) {
+        std::vector<int> kernels=scalar_packed(c.width)?std::vector<int>{scalar_default_kernel(c.width)}:std::vector<int>{0};
+        if(!scalar_packed(c.width)) {
           if(matrix.block_size>1) {
             const auto shared=static_cast<std::size_t>(matrix.block_size)*c.width*sizeof(cuDoubleComplex)+
                 (threads/warp_size)*(c.width+1)*sizeof(double2);
@@ -1342,7 +1428,7 @@ namespace
                       std::min(max_blocks,w.properties.multiProcessorCount*4)})
           if(std::find(grids.begin(),grids.end(),grid)==grids.end())grids.push_back(grid);
         for(int kernel:kernels)for(int grid:grids) {
-          if(kernel==c.kernel && grid==max_blocks)continue; // Already measured above.
+          if(kernel==c.kernel && grid==c.grid)continue; // Already measured above.
           auto trial=c;trial.kernel=kernel;trial.grid=grid;
           trial.chunk_ms=scalar_measure(trial,matrix,n,std::min(total,trial.width),orders,projections,w);
           const double cost=task_cost(trial,matrix,prepare);
@@ -1360,7 +1446,7 @@ namespace
           <<" layout="<<scalar_layout_name(layout)<<" width="<<layout_best.width
           <<" kernel="<<scalar_kernel_name(layout_best.kernel)<<" grid="<<layout_best.grid
           <<" chunk16+reduce_ms="<<layout_best.chunk_ms<<" prepare_ms="<<prepare
-          <<" estimated_task_s="<<layout_cost*0.001<<" row_width_chunk_ms={"<<width_times.str()<<"}"<<std::scientific<<" validation_rel_error="<<validation_error;
+          <<" estimated_task_s="<<layout_cost*0.001<<" seed_width_chunk_ms={"<<width_times.str()<<"}"<<std::scientific<<" validation_rel_error="<<validation_error;
       scalar_note(log.str());
       if(layout_cost<best_cost*0.97){best_cost=layout_cost;winner=layout_best;}
     }
@@ -1774,8 +1860,21 @@ namespace
         kpm::PhaseTimer tail_tuning(kpm::GpuTune);(void)tail_tuning;
         tail_plan=select_scalar_tail(plan,execution,n,total_probes%plan.width,num_moments,projections,work);
       } else {
-        tail_plan.width=probe_lanes(total_probes%plan.width);
-        tail_plan.kernel=tail_plan.width==64?7:0;tail_plan.grid=max_blocks;tail_plan.graph=false;
+        tail_plan.width=scalar_tail_width(total_probes%plan.width,plan.width);
+        tail_plan.kernel=scalar_default_kernel(tail_plan.width);tail_plan.grid=max_blocks;tail_plan.graph=false;
+      }
+    }
+    if(!fused && num_moments>=128 && total_probes>plan.width && total_probes%plan.width &&
+        (tail_plan.width==20 || tail_plan.width==80)) {
+      auto reference=tail_plan;reference.width=1;reference.kernel=0;
+      scalar_trial(reference,execution,n,1,num_moments,1,work);
+      const auto products=scalar_trial_products(num_moments,1,work);
+      double error=0;
+      if(!validate_scalar_choice(tail_plan,execution,n,total_probes%plan.width,num_moments,projections,
+          products,work,error)) {
+        scalar_note("KPM CUDA packed tail rejected by scratch validation; row-kernel fallback");
+        tail_plan.width=probe_lanes(std::min(16,total_probes%plan.width));
+        tail_plan.kernel=0;tail_plan.grid=max_blocks;tail_plan.graph=false;
       }
     }
     kpm_profile_count(execution.block_size>1?kpm::BsrCalls:kpm::CsrCalls,1);
