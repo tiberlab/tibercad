@@ -1213,7 +1213,9 @@ void Kpm::solve_optics()
                 <<" eV; time step = "<<d.dt*0.6582119569509067<<" fs; time samples = "<<d.steps
                 <<"; maximum |time| = "<<(d.steps-1)*d.dt*0.6582119569509067
                 <<" fs; propagator orders = "<<d.orders<<"; FFT size = "<<d.fft_size
-                <<"; propagation = "<<(_use_gpu?"CUDA (fused small-H / CUDA Graph CSR)":"CPU OpenMP")
+                <<"; H dimension = "<<dimension
+                <<"; propagation H-vector applications/probe/record = "<<4LL*(d.steps-1)*(d.orders-1)
+                <<"; propagation = "<<(_use_gpu?(dimension<=64?"CUDA fused small-H":"CUDA Graph CSR"):"CPU OpenMP")
                 <<"; Fourier = "<<(_use_gpu?"cuFFT":"CPU radix-2")
                 <<"; both time directions; no vector history or two-energy table.";
             Messages::info(line.str());

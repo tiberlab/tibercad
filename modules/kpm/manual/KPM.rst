@@ -246,6 +246,18 @@ Colored probes round the requested count up to a complete cycle; that cost
 can exceed the requested count. Unfolding retains its independent projected
 random probes. LDOS uses orbital basis vectors, not stochastic local probes.
 
+For scalar DOS/spectral moments, ``cpu_parallel = auto`` may use a row
+team even for a single probe or a one-lane recurrence workspace. The lane
+limit caps concurrent vectors rather than CPU row parallelism. Small jobs
+retain probe workers; ``cpu_parallel = probe`` keeps the explicit probe-only
+policy. Row blocking of triangular CSR needs the implicit-Hermitian index;
+allocation failure retains the existing low-memory probe fallback. Reduction
+order can change roundoff without changing probes or the polynomial.
+
+Unfolding phase construction parallelizes large atom/projector batches on
+the host, including one-projector batches. Small phase arrays stay serial.
+Relaxed positions, phase sign, normalization and random streams are unchanged.
+
 K-space sampling
 ----------------
 

@@ -2267,17 +2267,24 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
               kpm::PhaseTimer batch_preparation(kpm::Prepare);
               seeds.resize(count);moments.resize(static_cast<std::size_t>(_num_moments)*count);
               phase.resize(groups?_unfold_positions.size()*count:0);
-              for(int p=0;p<count;++p)
+              for(int p=0;p<count;++p)seeds[p]=requests[first+p].seed;
+              if(groups)
               {
-                const auto& request=requests[first+p];seeds[p]=request.seed;
-                if(groups)
+                const auto atoms=_unfold_positions.size();
+                const double amplitude=1.0/std::sqrt(cells);
+                // Disjoint phase entries: parallelize over atoms as well as
+                // projectors, including a one-projector batch for a large H.
+                // Keep probe seeds, relaxed positions and phase arithmetic unchanged.
+                const auto make_phase=[&](std::size_t index,int)
                 {
+                  const auto& request=requests[first+index/atoms];
                   const double sign=request.time_reversed?-0.1:0.1;
-                  const double amplitude=1.0/std::sqrt(cells);
-                  for(std::size_t a=0;a<_unfold_positions.size();++a)
-                    phase[static_cast<std::size_t>(p)*_unfold_positions.size()+a]=
-                        std::polar(amplitude,sign*(request.point*_unfold_positions[a]));
-                }
+                  phase[index]=std::polar(amplitude,sign*(request.point*_unfold_positions[index%atoms]));
+                };
+                if(phase.size()>=32768)
+                  parallel_jobs(phase.size(),worker_count(phase.size()),make_phase);
+                else
+                  for(std::size_t index=0;index<phase.size();++index)make_phase(index,0);
               }
             }
             int result=0;

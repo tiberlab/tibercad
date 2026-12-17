@@ -396,7 +396,9 @@ contains
     moments = 0.0_c_double
 
     ! Folding groups probes by Hamiltonian. CPU scheduling is independent of that grouping.
-    if (total_probes > 1 .and. workspace_lanes > 1 .and. &
+    ! A single probe/lane can still use the row team. The workspace cap limits
+    ! concurrent probe vectors, not parallelism over rows of a large H.
+    if (((total_probes > 1 .and. workspace_lanes > 1) .or. row_workers > 1) .and. &
         (cpu_parallel == cpu_parallel_block .or. &
          (cpu_parallel == cpu_parallel_auto .and. work_tiles > 1 .and. row_workers >= probe_workers))) then
       call compute_blocks(alloc_status)

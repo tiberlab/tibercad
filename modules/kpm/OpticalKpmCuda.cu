@@ -2375,6 +2375,9 @@ extern "C" int kpm_tbpm_cuda(int n,const kpm::OpticalBatchRecord* record,const k
     cuda_check(cudaMemcpyAsync(spectrum,b.fft.p,std::size_t(d.fft_size)*sizeof(Z),cudaMemcpyDeviceToHost,q));
     cuda_check(cudaMemcpyAsync(&invalid,b.invalid.p,sizeof(int),cudaMemcpyDeviceToHost,q));
     timing.end();cuda_check(cudaStreamSynchronize(q));
+    // CudaTimeline does not collect in its destructor. Flush the final event
+    // segments before this record returns and the shared pool is reused.
+    timing.collect();
     if(invalid)throw std::runtime_error("TBPM CUDA propagator failed the endpoint norm check; check spectral bounds/time step.");
     *trace_mass=total_mass;return 0;
   }catch(const std::exception& e){if(error && error_size>0)std::snprintf(error,error_size,"%s",e.what());return 1;}
