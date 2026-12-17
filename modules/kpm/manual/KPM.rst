@@ -258,11 +258,33 @@ Unfolding phase construction parallelizes large atom/projector batches on
 the host, including one-projector batches. Small phase arrays stay serial.
 Relaxed positions, phase sign, normalization and random streams are unchanged.
 
-Large CUDA jobs can divide disjoint projector ranges across devices when
-there are too few probes to occupy them; otherwise they divide probes.
-Projector results are concatenated; split-probe results are weighted by
-probe count. Each device still stores the full Hamiltonian, so this does
-not combine GPU memory capacities.
+Large CUDA jobs partition a rectangular projector/probe domain across
+visible devices. Disjoint projection bands cover the full projector list;
+workers within each band cover disjoint contiguous ranges of the original
+probe stream. This allows, for example, two projectors with ten probes to
+use four devices without duplicating stochastic samples. Seeds, global
+probe offsets, colored cycles and exact local-basis offsets are retained.
+One-owner projector results are copied; split-probe results are combined
+with probe-count weights. Each device stores the full Hamiltonian, so this
+does not combine GPU memory capacities.
+
+Automatic scheduling keeps at least four probes per split stream; an
+explicit positive device cap permits splits with two probes. Small jobs
+and host-result-memory limits retain single-device execution. Initial load
+weights use device bandwidth attributes. Later weights use smoothed
+production recurrence/reduction throughput, excluding tuning startup.
+Weights are retained when the active device count changes and reset when
+Hamiltonian dimension, nonzero count or moment order changes.
+
+The report includes a multi-GPU partition wall/merge timer and per-device
+projection/probe ranges, RHS count, wall/kernel/recurrence/reduction times,
+H2D/D2H, selection wall time and time relative to the slowest worker.
+Worker times overlap and must not be added as total wall time. Multi-GPU
+worker/partition diagnostics have a separate 512-line storage cap, so
+scalar tuning messages do not consume their reporting budget. Failed
+secondary execution waits for all submitted workers before retrying the
+full original job on the primary GPU. All intended devices must be exposed
+by CUDA_VISIBLE_DEVICES; gpu_devices cannot reveal a masked device.
 
 One optional symbolic mirror cache (up to 64 MiB/process) and one CUDA
 symbolic plan (up to 64 MiB/device) retain indices, not Hamiltonian values.

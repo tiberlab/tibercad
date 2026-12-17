@@ -120,8 +120,10 @@ namespace
     int n,nnz,orders,layout,width,kernel,grid,probes;bool separate;
     double milliseconds;
   };
+  struct DeviceWorkTimes {double kernels=0,recurrence=0,reduction=0,upload=0,download=0,tuning=0;};
   struct Workspace
   {
+    DeviceWorkTimes last_times;
     Stream stream;
     DeviceArray<int> rows, columns, mirror_rows, mirror_columns, mirror_entries, group, color, row_order;
     DeviceArray<cuDoubleComplex> values, phase, current, previous;
@@ -191,7 +193,7 @@ namespace
   {
     std::vector<std::pair<int,std::unique_ptr<kpm::TaskWorker>>> workers;
     std::vector<std::pair<int,double>> rates;
-    int dimension = 0;
+    int dimension = 0, nonzeros = 0, orders = 0;
     kpm::TaskWorker& get(int device)
     {
       for (auto& entry : workers) if (entry.first == device) return *entry.second;
@@ -1555,6 +1557,8 @@ namespace
       kpm_profile_count(kpm::Launches,count+1); // Count actual graph kernel nodes, not just replay API calls.
     }
     timing.collect();
+    w.last_times.recurrence+=timing.seconds(kpm::ScalarRecurrence);
+    w.last_times.reduction+=timing.seconds(kpm::ScalarReduction);
     if(choice.n>0)remember_scalar_sample(choice,n,probes,projections>1,
         (timing.seconds(kpm::ScalarRecurrence)+timing.seconds(kpm::ScalarReduction))*1000*
             steps_per_reduction/steps,w);
@@ -1617,6 +1621,7 @@ namespace
     kpm::PhaseTimer whole(kpm::GpuWork);(void)whole;
     kpm::PhaseTimer setup(kpm::GpuSetup);(void)setup;
     auto& work = get_workspace();
+    work.last_times=DeviceWorkTimes{};
     const auto queue = work.stream.get();
     const bool resident = reuse_operator && work.operator_ready && work.operator_epoch == epoch && work.operator_n == n &&
         work.operator_nnz == nnz && work.operator_block_size == block_size;
@@ -1841,6 +1846,7 @@ namespace
     if(shared_blocks)shared_blocks->consumed();
     else local_bsr=BlockCsr(); // Do not retain another host H during recurrence.
 
+    const double tune_began=kpm_wall_seconds();
     SparseMatrix execution=matrix;
     ScalarChoice plan;
     plan.width=std::min<int>(32,max_lanes);
@@ -1877,6 +1883,7 @@ namespace
         tail_plan.kernel=0;tail_plan.grid=max_blocks;tail_plan.graph=false;
       }
     }
+    work.last_times.tuning=kpm_wall_seconds()-tune_began;
     kpm_profile_count(execution.block_size>1?kpm::BsrCalls:kpm::CsrCalls,1);
     if(execution.block_size==1 && block_size>1)kpm_profile_count(kpm::BsrFallbacks,1);
 
@@ -1974,6 +1981,9 @@ namespace
         cudaMemcpyDeviceToHost, queue), "copy moment sums to host");
     timeline.end();
     timeline.collect(); // Final wait; never synchronize once per polynomial order.
+    work.last_times.kernels=timeline.seconds(kpm::GpuKernels);
+    work.last_times.upload=timeline.seconds(kpm::GpuUpload);
+    work.last_times.download=timeline.seconds(kpm::GpuDownload);
     work.operator_n = n;
     work.operator_nnz = nnz;
     work.operator_block_size = block_size;
@@ -2042,6 +2052,58 @@ extern "C" void kpm_cuda_invalidate_operator()
   if (workspace) workspace->operator_ready = false;
 }
 
+
+namespace {
+struct DeviceTile {int first_projection,projections,first_probe,probes;};
+std::vector<int> weighted_parts(int total,int minimum,const std::vector<double>& weights) {
+  const int count=weights.size();
+  if(!count || static_cast<long long>(minimum)*count>total)throw std::logic_error("invalid GPU partition");
+  std::vector<int> parts(count,minimum);
+  double sum=0;for(double weight:weights)sum+=weight;
+  int assigned=minimum*count;const int remaining=total-assigned;
+  for(int i=0;i<count;++i) {
+    const int extra=std::min(total-assigned,static_cast<int>(std::floor(remaining*weights[i]/sum)));
+    parts[i]+=extra;assigned+=extra;
+  }
+  while(assigned<total) {
+    int best=0;
+    for(int i=1;i<count;++i)
+      if(total*weights[i]/sum-parts[i]>total*weights[best]/sum-parts[best])best=i;
+    ++parts[best];++assigned;
+  }
+  return parts;
+}
+std::vector<DeviceTile> partition_devices(int projections,int probes,int minimum,const std::vector<double>& weights) {
+  const int count=weights.size(),max_probe_groups=std::max(1,probes/minimum);
+  std::vector<DeviceTile> best;double best_cost=std::numeric_limits<double>::infinity();
+  // Projection bands are disjoint; each band's GPU workers cover all probes.
+  for(int bands=1;bands<=std::min(projections,count);++bands) {
+    std::vector<int> sizes(bands,count/bands);
+    for(int i=0;i<count%bands;++i)++sizes[i];
+    if(*std::max_element(sizes.begin(),sizes.end())>max_probe_groups)continue;
+    std::vector<double> band_weights(bands,0);int device=0;
+    for(int band=0;band<bands;++band)
+      for(int j=0;j<sizes[band];++j)band_weights[band]+=weights[device++];
+    const auto widths=weighted_parts(projections,1,band_weights);
+    std::vector<DeviceTile> tiles;device=0;int first_projection=0;double cost=0;
+    for(int band=0;band<bands;++band) {
+      const std::vector<double> local(weights.begin()+device,weights.begin()+device+sizes[band]);
+      const auto parts=weighted_parts(probes,sizes[band]==1?1:minimum,local);
+      int first_probe=0;
+      for(int part:parts) {
+        tiles.push_back({first_projection,widths[band],first_probe,part});
+        cost=std::max(cost,static_cast<double>(widths[band])*part/weights[device++]);first_probe+=part;
+      }
+      first_projection+=widths[band];
+    }
+    // Prefer projector partitioning when predicted loads are equal.
+    if(cost<=best_cost*1.001){best_cost=cost;best=std::move(tiles);}
+  }
+  if(best.size()!=weights.size())throw std::logic_error("cannot tile GPU work");
+  return best;
+}
+}
+
 extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* columns,
     const void* values, const double* diagonal, const int* mirror_rows, const int* mirror_columns,
     const int* mirror_entries, int num_moments, int num_probes, int projections, const std::int64_t* seeds,
@@ -2062,11 +2124,10 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
     const auto bytes=length*sizeof(double);
     const auto host_limit=std::size_t(256)*1024*1024;
     count=std::min<int>(count,static_cast<int>(std::min<std::size_t>(visible,1+host_limit/bytes)));
-    // Prefer disjoint projectors when probes alone cannot occupy the devices.
-    // Each projector keeps its original seed and complete probe sequence.
-    const bool split_projectors = projections > 1 && projections > num_probes / 4;
-    const int units = split_projectors ? projections : num_probes;
-    count=std::min(count,split_projectors ? projections : std::max(1,num_probes/4));
+    const int minimum_probes=device_count==0?4:2;
+    const int max_probe_groups=std::max(1,num_probes/minimum_probes);
+    count=std::min<int>(count,static_cast<int>(std::min<long long>(
+        visible,static_cast<long long>(projections)*max_probe_groups)));
     if(n<16384 || multi_gpu_disabled)count=1;
     if(count>1)
     {
@@ -2074,69 +2135,102 @@ extern "C" int kpm_cuda_moments(int n, int nnz, const int* rows, const int* colu
       {
         if(!secondary_workers)secondary_workers.reset(new DeviceWorkers);
         auto& pool=*secondary_workers;
-        if(pool.dimension!=n){pool.dimension=n;pool.rates.clear();}
+        if(pool.dimension!=n || pool.nonzeros!=nnz || pool.orders!=num_moments) {
+          pool.dimension=n;pool.nonzeros=nnz;pool.orders=num_moments;pool.rates.clear();
+        }
         std::vector<int> devices{selected};
         for(int device=0;device<visible && static_cast<int>(devices.size())<count;++device)
           if(device!=selected)devices.push_back(device);
-        std::vector<double> weights(count),elapsed(count);
-        double total_weight=0;
-        for(int i=0;i<count;++i)
-        {
-          weights[i]=device_bandwidth(devices[i]);
+        const double parallel_began=kpm_wall_seconds();
+        std::vector<double> weights(count),elapsed(count),begin_time(count),end_time(count);
+        std::vector<DeviceWorkTimes> measured(count);
+        bool all_measured=true;
+        for(int i=0;i<count;++i) {
           const auto prior=std::find_if(pool.rates.begin(),pool.rates.end(),
               [&](const std::pair<int,double>& rate){return rate.first==devices[i];});
-          if(prior!=pool.rates.end())weights[i]=prior->second;
+          if(prior==pool.rates.end())all_measured=false;
+          else weights[i]=prior->second;
         }
-        // Never mix measured rates with bandwidth units for newly added devices.
-        if(pool.rates.size()!=static_cast<std::size_t>(count))
-          for(int i=0;i<count;++i)weights[i]=device_bandwidth(devices[i]);
-        for(double w:weights)total_weight+=w;
-        std::vector<int> probes(count,1),offset(count,0);
-        int remainder=units-count;
-        for(int i=0;i<count;++i)probes[i]+=static_cast<int>(std::floor(remainder*weights[i]/total_weight));
-        std::int64_t assigned=0;for(int p:probes)assigned+=p;
-        for(int i=0;assigned>units;i=(i+1)%count)if(probes[i]>1){--probes[i];--assigned;}
-        for(int i=0;assigned<units;++i,++assigned)++probes[i%count];
-        for(int i=1;i<count;++i)offset[i]=offset[i-1]+probes[i-1];
+        if(!all_measured)for(int i=0;i<count;++i)weights[i]=device_bandwidth(devices[i]);
+        const auto tiles=partition_devices(projections,num_probes,minimum_probes,weights);
         SharedBlocks packed(count);
         std::vector<std::vector<double>> pieces(count);
         for(int i=1;i<count;++i)
-          pieces[i].resize(split_projectors ? static_cast<std::size_t>(probes[i])*num_moments : length);
+          pieces[i].resize(static_cast<std::size_t>(tiles[i].projections)*num_moments);
         std::vector<std::future<int>> futures;futures.reserve(count-1);
         // Wait even when primary compute/worker startup throws; no worker can
         // outlive the host CSR, phase table or piece buffers it reads/writes.
         const auto compute=[&](int i)
         {
-          const auto start=kpm_wall_seconds();
-          const int first = split_projectors ? offset[i] : 0;
+          const auto start=kpm_wall_seconds();begin_time[i]=start;
+          const auto& tile=tiles[i];
+          const int first=tile.first_projection;
           const void* local_phase = groups > 0 ? static_cast<const cuDoubleComplex*>(phase) +
               static_cast<std::size_t>(first)*(n/orbitals_per_atom) : phase;
           compute_moments(n,nnz,rows,columns,values,diagonal,mirror_rows,mirror_columns,
-              mirror_entries,num_moments,split_projectors?num_probes:probes[i],
-              split_projectors?probes[i]:projections,seeds+first,i?pieces[i].data():moments,
+              mirror_entries,num_moments,tile.probes,
+              tile.projections,seeds+first,i?pieces[i].data():moments,
               groups,groups<0?group+first:group,local_phase,orbitals_per_atom,trace_weight,color_period,color,block_size,
-              reuse_operator!=0,split_projectors?0:offset[i],epoch,block_size>1?&packed:nullptr);
-          elapsed[i]=std::max(1e-9,kpm_wall_seconds()-start);return 0;
+              reuse_operator!=0,tile.first_probe,epoch,block_size>1?&packed:nullptr);
+          end_time[i]=kpm_wall_seconds();
+          elapsed[i]=std::max(1e-9,end_time[i]-start);
+          measured[i]=get_workspace().last_times;return 0;
         };
         struct WaitAll {std::vector<std::future<int>>& jobs;~WaitAll(){for(auto& f:jobs)if(f.valid())f.wait();}} wait{futures};
         for(int i=1;i<count;++i)futures.push_back(pool.get(devices[i]).submit([&,i]{return compute(i);}));
         compute(0);
         for(auto& f:futures)f.get();
-        if(split_projectors)
-        {
-          for(int i=1;i<count;++i)
-            std::copy(pieces[i].begin(),pieces[i].end(),
-                moments+static_cast<std::size_t>(offset[i])*num_moments);
+        const double merge_began=kpm_wall_seconds();
+        if(tiles.front().first_projection!=0)throw std::logic_error("invalid primary GPU tile");
+        for(int p=0;p<projections;++p) {
+          int coverage=0;std::vector<int> owners;
+          for(int i=0;i<count;++i)
+            if(p>=tiles[i].first_projection && p<tiles[i].first_projection+tiles[i].projections) {
+              owners.push_back(i);coverage+=tiles[i].probes;
+            }
+          if(coverage!=num_probes)throw std::logic_error("incomplete GPU probe coverage");
+          for(int m=0;m<num_moments;++m) {
+            if(owners.size()==1) {
+              const int i=owners.front();
+              const auto index=static_cast<std::size_t>(p-tiles[i].first_projection)*num_moments+m;
+              moments[static_cast<std::size_t>(p)*num_moments+m]=i?pieces[i][index]:moments[index];
+              continue;
+            }
+            long double sum=0;
+            for(int i:owners) {
+              const auto index=static_cast<std::size_t>(p-tiles[i].first_projection)*num_moments+m;
+              sum+=static_cast<long double>(i?pieces[i][index]:moments[index])*tiles[i].probes;
+            }
+            moments[static_cast<std::size_t>(p)*num_moments+m]=static_cast<double>(sum/num_probes);
+          }
+          moments[static_cast<std::size_t>(p)*num_moments]=trace_weight;
         }
-        else for(std::size_t m=0;m<length;++m)
-        {
-          long double sum=static_cast<long double>(moments[m])*probes[0];
-          for(int i=1;i<count;++i)sum+=static_cast<long double>(pieces[i][m])*probes[i];
-          moments[m]=static_cast<double>(sum/num_probes);
+        const double merge_seconds=kpm_wall_seconds()-merge_began;
+        const double longest=*std::max_element(elapsed.begin(),elapsed.end());
+        const double finished=*std::max_element(end_time.begin(),end_time.end());
+        for(int i=0;i<count;++i) {
+          const double seconds=std::max(1e-9,measured[i].recurrence+measured[i].reduction);
+          const double rate=static_cast<double>(tiles[i].probes)*tiles[i].projections/seconds;
+          auto prior=std::find_if(pool.rates.begin(),pool.rates.end(),
+              [&](const std::pair<int,double>& entry){return entry.first==devices[i];});
+          if(prior==pool.rates.end())pool.rates.emplace_back(devices[i],rate);
+          else prior->second=0.5*prior->second+0.5*std::max(prior->second*0.5,std::min(prior->second*2,rate));
+          std::ostringstream log;log<<std::fixed<<std::setprecision(6)
+              <<"KPM multi-GPU worker: device="<<devices[i]<<" projector_first="<<tiles[i].first_projection
+              <<" projectors="<<tiles[i].projections<<" probe_first="<<tiles[i].first_probe
+              <<" probes="<<tiles[i].probes<<" RHS="<<static_cast<long long>(tiles[i].probes)*tiles[i].projections
+              <<" start_offset_s="<<begin_time[i]-parallel_began<<" wall_s="<<elapsed[i]<<" kernels_s="<<measured[i].kernels
+              <<" recurrence_s="<<measured[i].recurrence<<" reduction_s="<<measured[i].reduction
+              <<" H2D_s="<<measured[i].upload<<" D2H_s="<<measured[i].download
+              <<" selection_wall_s="<<measured[i].tuning<<" wait_for_slowest_s="<<std::max(0.0,finished-end_time[i]);
+          scalar_note(log.str());
         }
-        for(int p=0;p<projections;++p)moments[static_cast<std::size_t>(p)*num_moments]=trace_weight;
-        pool.rates.clear();
-        for(int i=0;i<count;++i)pool.rates.emplace_back(devices[i],(split_projectors?static_cast<double>(probes[i])*num_probes:static_cast<double>(probes[i])*projections)/elapsed[i]);
+        std::ostringstream log;log<<std::fixed<<std::setprecision(6)
+            <<"KPM multi-GPU partition: devices="<<count<<" projectors="<<projections<<" probes="<<num_probes
+            <<" weighting="<<(all_measured?"measured recurrence throughput":"device bandwidth")
+            <<" wall_s="<<kpm_wall_seconds()-parallel_began<<" slowest_worker_s="<<longest
+            <<" merge_s="<<merge_seconds<<"; H replicated per GPU";
+        scalar_note(log.str());
         kpm_profile_count(kpm::MultiGpuCalls,1);kpm_profile_max(kpm::MaxGpuDevices,count);
         return 0;
       }

@@ -43,6 +43,8 @@ bool active=false;
 std::string multi_gpu_reason;
 std::vector<std::string> scalar_notes;
 std::size_t omitted_scalar_notes=0;
+std::vector<std::string> multi_gpu_notes;
+std::size_t omitted_multi_gpu_notes=0;
 const char* blas_thread_api() {
 #if defined(__GNUC__) && defined(__linux__)
   if(openblas_get_num_threads)return "OpenBLAS";
@@ -183,7 +185,13 @@ extern "C" void kpm_profile_multi_fallback(const char* reason) {
 extern "C" void kpm_profile_scalar_note(const char* message) {
   std::lock_guard<std::mutex> lock(profile_mutex);
   if(!active)return;
-  if(scalar_notes.size()<256)scalar_notes.emplace_back(message?message:"");
+  const std::string text=message?message:"";
+  if(text.compare(0,14,"KPM multi-GPU ")==0) {
+    if(multi_gpu_notes.size()<512)multi_gpu_notes.push_back(text);
+    else ++omitted_multi_gpu_notes;
+    return;
+  }
+  if(scalar_notes.size()<256)scalar_notes.push_back(text);
   else ++omitted_scalar_notes;
 }
 extern "C" int kpm_set_worker_device(int device) {
@@ -240,7 +248,7 @@ extern "C" void kpm_profile_finish() {
 extern "C" void kpm_profile_reset() {
   kpm_profile_finish();
   std::lock_guard<std::mutex> lock(profile_mutex);
-  times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;active=true;
+  times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;multi_gpu_notes.clear();omitted_multi_gpu_notes=0;active=true;
 }
 std::vector<std::string> kpm::timing_report() {
   std::lock_guard<std::mutex> lock(profile_mutex);
@@ -424,6 +432,9 @@ std::vector<std::string> kpm::timing_report() {
     line("KPM scalar output split (s, included in reconstruction/output): ",
       {{"reconstruction compute",times[ScalarReconCompute]},
        {"text formatting/write/close",times[ScalarFileOutput]},{"band-edge analysis",times[ScalarBandEdges]}});
+  for(const auto& note:multi_gpu_notes)result.push_back(note);
+  if(omitted_multi_gpu_notes)result.push_back("KPM multi-GPU diagnostics: omitted "+
+      std::to_string(omitted_multi_gpu_notes)+" further lines (512-line cap).");
   active=false;return result;
 }
 extern "C" void kpm_profile_cpu_grid_stream(double vectors,double projection) {
