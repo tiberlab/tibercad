@@ -198,18 +198,24 @@ extern "C" void kpm_profile_scalar_note(const char* message) {
   std::lock_guard<std::mutex> lock(profile_mutex);
   if(!active)return;
   const std::string text=message?message:"";
-  // Keep final whole-K timings even when a large grid exhausts task logs.
-  if(text.find("KPM multi-GPU K queue summary:")==0 || text.find("KPM multi-GPU K worker:")==0) {
-    if(k_queue_summaries.size()<64)k_queue_summaries.push_back(text);
+  // Keep actionable warnings; normal tuning/task diagnostics are internal.
+  if(text.find("KPM multi-GPU K queue summary:")==0) {
+    const auto value=[&](const char* key) {
+      const auto begin=text.find(key);
+      if(begin==std::string::npos)return std::string("unknown");
+      const auto first=begin+std::char_traits<char>::length(key);
+      return text.substr(first,text.find(' ',first)-first);
+    };
+    if(k_queue_summaries.size()<64)k_queue_summaries.push_back(
+        "KPM GPU execution: devices used="+value("used_devices=")+
+        ", concurrent="+value("peak_concurrent=")+", completed K="+value("completed_K=")+
+        ", retries="+value("retries="));
     return;
   }
-  if(text.compare(0,14,"KPM multi-GPU ")==0) {
-    if(multi_gpu_notes.size()<512)multi_gpu_notes.push_back(text);
-    else ++omitted_multi_gpu_notes;
-    return;
+  if(text.find("failed")!=std::string::npos || text.find("rejected")!=std::string::npos ||
+      text.find("replay all")!=std::string::npos || text.find("K retry:")!=std::string::npos) {
+    if(scalar_notes.size()<64)scalar_notes.push_back(text);
   }
-  if(scalar_notes.size()<256)scalar_notes.push_back(text);
-  else ++omitted_scalar_notes;
 }
 extern "C" int kpm_k_device_count() {
 #ifdef KPM_WITH_CUDA
@@ -374,20 +380,8 @@ std::vector<std::string> kpm::timing_report() {
         <<", records="<<counts[OpticalCpuBatchedRecords]<<", max requested recurrence team="<<counts[OpticalCpuProbeWorkers]
         <<", contraction groups="<<counts[OpticalCpuContractionGroups];result.push_back(s.str());
   }
-  if(counts[OpticalRecordBatches]) {
-    std::ostringstream s;s<<"KPM CUDA optical record batches: batches="<<counts[OpticalRecordBatches]
-        <<", records="<<counts[OpticalBatchedRecords]<<", max records/batch="<<counts[OpticalMaxBatchRecords]
-        <<", max probe CTAs/launch="<<counts[OpticalMaxBatchBlocks]
-        <<", max resident CTAs/SM="<<counts[OpticalGpuBatchResidentBlocks]
-        <<", max registers/thread="<<counts[OpticalGpuMaxRegisters]
-        <<", reduced-CSR-cache batches="<<counts[OpticalGpuNarrowCacheBatches]
-        <<", grouped GEMMs="<<counts[OpticalGpuGroupedGemms];result.push_back(s.str());
-  }
-  if(counts[OpticalBlockRecords] || counts[OpticalStreamRecords]) {
-    std::ostringstream s;s<<"KPM CUDA CSR block recurrence: records="<<counts[OpticalBlockRecords]
-        <<", cooperative launches="<<counts[OpticalCooperativeLaunches]
-        <<", FastCheb streaming records="<<counts[OpticalStreamRecords];result.push_back(s.str());
-  }
+
+
   if(counts[OpticalCpuHistoryValues]) {
     std::ostringstream s;s<<"KPM CPU history validation: SIMD memory scan; complex values="
         <<counts[OpticalCpuHistoryValues];result.push_back(s.str());
@@ -402,14 +396,11 @@ std::vector<std::string> kpm::timing_report() {
     std::ostringstream s;s<<"KPM CPU optical direct accumulation: records="<<counts[OpticalCpuReducedRecords];
     result.push_back(s.str());
   }
-  if(counts[OpticalDeviceRecords]) {
-    std::ostringstream s;s<<"KPM CUDA optical device accumulation: records="<<counts[OpticalDeviceRecords]
-        <<", downloaded total tables="<<counts[OpticalDeviceTables];result.push_back(s.str());
-  }
-  if(times[TbpmPropagation] || times[TbpmFourier])
+
+  if(!times[GpuWork] && (times[TbpmPropagation] || times[TbpmFourier]))
     line("KPM TBPM compute times (s, included in optical CPU/CUDA): ",
         {{"filter/propagation/correlation",times[TbpmPropagation]},{"window/FFT",times[TbpmFourier]}});
-  if(times[FastChebTransform])
+  if(!times[GpuWork] && times[FastChebTransform])
     line("KPM FastCheb projection/FFT/correlation (included in optical/CUDA times): ",
         {{"seconds",times[FastChebTransform]},{"orbital/probe rows",double(counts[FastChebRows])}});
   if(counts[FastChebCpuProjectionBatches]) {
@@ -418,61 +409,10 @@ std::vector<std::string> kpm::timing_report() {
   }
   if(times[FastChebProjection])
     line("KPM FastCheb CPU bin projection (s, included above): ",{{"BLAS",times[FastChebProjection]}});
-  if(times[OpticalGpuVectors] || times[OpticalGpuContract] || times[FastChebGpuProjection])
-    line("KPM optical CUDA kernel split (s, included in GPU kernels): ",
-        {{"probe vectors",times[OpticalGpuVectors]},{"moment contraction/validation/accumulation",times[OpticalGpuContract]},
-         {"bin projection",times[FastChebGpuProjection]}});
-  if(counts[FastChebGpuBlasRows] || counts[FastChebGpuFftRows]) {
-    std::ostringstream s;s<<"KPM FastCheb CUDA projection rows: cuBLAS="<<counts[FastChebGpuBlasRows]
-        <<", angular cuFFT="<<counts[FastChebGpuFftRows];result.push_back(s.str());
-  }
-  if(times[GpuWall] || times[GpuInit] || times[GpuKQueueWall]) {
-    line("KPM CUDA wall times (s): ",{{"init/check",times[GpuInit]},{"expansions",times[GpuWall]},
-      {"GPU bounds (included in host bounds)",times[GpuBounds]},{"workspace release",times[GpuRelease]}});
-    if(times[GpuKQueueWall])
-      line("KPM CUDA K queue wall (s, includes serial assembly/preparation): ",{{"total",times[GpuKQueueWall]}});
-    line("KPM CUDA task times (s, sum across overlapping devices): ",{{"total",times[GpuWork]},
-      {"setup",times[GpuSetup]},{"probe seeds",times[GpuSeeds]},{"kernel/layout/graph selection (included)",times[GpuTune]},
-      {"submit/wait/post",std::max(0.0,times[GpuWork]-times[GpuSetup]-times[GpuSeeds])}});
-    // Intervals can overlap across GPUs and upload/compute streams.
-    line("KPM CUDA stream times (s, sum, included in GPU tasks/bounds): ",{{"H2D",times[GpuUpload]},
-      {"kernels",times[GpuKernels]},{"D2H",times[GpuDownload]}});
-    std::ostringstream s;s<<"KPM CUDA scalar paths: fused="<<counts[Fused]<<", scalar streamed="<<counts[Streamed]
-      <<", buffer allocations="<<counts[Allocations]<<", scalar kernel launches="<<counts[Launches]
-      <<", trial kernels="<<counts[ScalarTrialKernels]<<", graph replays (trial+production)="<<counts[ScalarGraphReplays];result.push_back(s.str());
-    std::ostringstream f;f<<"KPM CUDA scalar sparse formats actually used: CSR calls="<<counts[CsrCalls]
-      <<", BSR calls="<<counts[BsrCalls]<<", BSR fallbacks to CSR (ineligible or slower)="<<counts[BsrFallbacks]
-      <<", BSR tiled batches="<<counts[BsrTiledBatches]
-      <<", CSR cooperative batches="<<counts[CsrCooperativeBatches]
-      <<", locally sorted CSR batches="<<counts[CsrSortedBatches];
-    if(counts[BsrLogicalEntries]) f<<", BSR stored/logical entries="<<std::fixed<<std::setprecision(3)
-      <<double(counts[BsrStoredEntries])/counts[BsrLogicalEntries];
-    result.push_back(f.str());
-    if(counts[MaxGpuDevices] || counts[MultiGpuFallbacks]) {
-      std::ostringstream m;m<<"KPM multi-GPU: maximum devices="<<counts[MaxGpuDevices]
-        <<", partitioned calls="<<counts[MultiGpuCalls]<<", single-device fallbacks="<<counts[MultiGpuFallbacks];
-      if(!multi_gpu_reason.empty())m<<"; reason: "<<multi_gpu_reason;result.push_back(m.str());
-    }
-    if(counts[OpticalHistoryCalls] || counts[CarrierHistoryCalls]) {
-      std::ostringstream o;o<<"KPM GPU history reuse: optical cached orders (sum/calls)="
-        <<counts[OpticalCachedOrders]<<"/"<<counts[OpticalHistoryCalls]
-        <<", carrier cached steps (sum/calls)="<<counts[CarrierCachedSteps]<<"/"<<counts[CarrierHistoryCalls]
-        <<", overlapped optical uploads="<<counts[OpticalOverlapTiles]<<", optical H reuse="<<counts[OpticalHReuses]
-        <<", optical probe batches="<<counts[OpticalProbeBatches]<<", optical DGEMMs="<<counts[OpticalGemmCalls]
-        <<", optical batches with tiled output="<<counts[OpticalTiledBatches]
-        <<", carrier probe batches="<<counts[CarrierProbeBatches];
-      result.push_back(o.str());
-      if(counts[OpticalCustomLaunches]) {
-        std::ostringstream c;
-        c<<"KPM optical CUDA work: filter H-vector applications="<<counts[OpticalFilterSteps]
-            <<", Chebyshev H/P-vector applications="<<counts[OpticalRecurrenceSteps]
-            <<", application kernel launches="<<counts[OpticalCustomLaunches]
-            <<", DGEMM calls="<<counts[OpticalGemmCalls]
-            <<", occupation filter device reuses="<<counts[OpticalFilterReuses]
-            <<" (application launches exclude validation/accumulation kernels, FFT kernels and cuBLAS; scalar path counters exclude optics)";
-        result.push_back(c.str());
-      }
-    }
+  if(counts[MultiGpuFallbacks]) {
+    std::ostringstream warning;warning<<"WARNING: KPM GPU fallbacks="<<counts[MultiGpuFallbacks];
+    if(!multi_gpu_reason.empty())warning<<"; reason: "<<multi_gpu_reason;
+    result.push_back(warning.str());
   }
   if(counts[MpiCalls]) {
     line("KPM MPI moment times (s, rank 0 wall): ",{{"total",times[MpiWall]},
@@ -484,26 +424,11 @@ std::vector<std::string> kpm::timing_report() {
   if(times[Reconstruction] && !times[OpticalWall] && !times[CarrierWall])
     line("KPM reconstruction/output time (s): ",{{"total",times[Reconstruction]}});
   if(times[CacheIo])line("KPM cache I/O time (s): ",{{"total",times[CacheIo]}});
-  if(times[ScalarRecurrence] || times[ScalarTuneDevice]) {
-    line("KPM CUDA scalar measured work (s; production excludes tuning): ",
-      {{"probe initialization",times[ScalarInit]},{"recurrence",times[ScalarRecurrence]},
-       {"reduction",times[ScalarReduction]},{"tuning GPU trials",times[ScalarTuneDevice]},
-       {"layout host/upload wall",times[ScalarLayoutHost]},{"graph build wall",times[ScalarGraphBuild]},
-       {"scratch validation wall",times[ScalarValidation]}});
-    for(const auto& note:scalar_notes)result.push_back(note);
-    if(omitted_scalar_notes)result.push_back("KPM CUDA scalar diagnostics: omitted "+
-        std::to_string(omitted_scalar_notes)+" further lines (256-line cap).");
-  }
-  if(times[GpuDynamicCalibration])
-    line("KPM multi-GPU calibration wall (s, sum across overlapping devices): ",
-      {{"total",times[GpuDynamicCalibration]}});
   if(times[ScalarReconCompute] || times[ScalarFileOutput])
     line("KPM scalar output split (s, included in reconstruction/output): ",
       {{"reconstruction compute",times[ScalarReconCompute]},
        {"text formatting/write/close",times[ScalarFileOutput]},{"band-edge analysis",times[ScalarBandEdges]}});
-  for(const auto& note:multi_gpu_notes)result.push_back(note);
-  if(omitted_multi_gpu_notes)result.push_back("KPM multi-GPU diagnostics: omitted "+
-      std::to_string(omitted_multi_gpu_notes)+" further lines (512-line cap).");
+  for(const auto& note:scalar_notes)result.push_back(note);
   for(const auto& note:k_queue_summaries)result.push_back(note);
   active=false;return result;
 }
