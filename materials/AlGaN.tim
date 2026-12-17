@@ -1,0 +1,39 @@
+# AlGaN
+
+alloy = 2
+structure = wz
+
+comp_A = AlN
+comp_B = GaN
+
+bandgap {
+  # bowing parameters
+  bow_Eg_G = 0.7
+  bow_Eg_X = 0.61
+  bow_Eg_L = 0.8
+}
+
+polarization {
+  PRB88 {
+    # PRB88 has other sign convention for bowing
+    bow_Pz = -0.021
+    bow_e33 = 0.671
+    bow_e31 = -0.106
+    bow_e15 = 0.032
+  }
+}
+
+# spontaneous polariz.
+pyroelectricity {
+  bow_Pz = -0.021
+}
+
+# The alloy cell dimensions are interpolated from the components.
+lattice {
+  n_basis_specie = 2
+  specie_1 = AlGa
+  specie_2 = N
+}
+
+densityfunctional_tb {
+}

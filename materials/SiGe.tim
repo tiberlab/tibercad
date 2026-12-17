@@ -1,0 +1,21 @@
+# SiGe
+
+alloy = 2
+alloy_type=binary
+structure = zb
+
+comp_A = Si
+comp_B = Ge
+
+# The alloy cell dimensions are interpolated from the components.
+lattice {
+  n_basis_specie = 2
+  n_1 = 1
+  n_2 = 1
+
+  specie_1 = SiGe
+  specie_2 = SiGe
+}
+
+densityfunctional_tb {
+}
