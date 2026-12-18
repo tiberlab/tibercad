@@ -33,6 +33,8 @@ struct OpticalBatchRecord {
   int ni=0,nf=0,kind=0;
   std::int64_t seed=1,operator_tag=0;
   double factor=1;
+  // Optional CUDA table; valid until the next synchronous record callback.
+  double* table=nullptr;
 };
 using OpticalBatchConsumer=void(*)(int,double,void*); // sum of probe masses
 using OpticalCpuPrepare=void(*)(int,int,const void*,const void*,void*);
@@ -42,8 +44,8 @@ extern "C" {
 // Check both complex histories without modifying values; profile validation separately.
 int kpm_optical_cpu_validate_history(std::size_t count,const void* left,const void* right);
 // Status 6 requests the history-backed path before any record is accumulated.
-// CPU modes: 0 grouped moment tables, 1 FastCheb, 2 exact two-energy grid.
-// Modes 1/2 return strided histories through callbacks; mode 2 requires prepare.
+// CPU modes: 0 grouped tables, 1 FastCheb, 2 exact grid, 3 per-record cache tables.
+// Modes 1/2/3 return strided histories; modes 2/3 require prepare.
 // FastCheb validates its record view during FFT input preparation. Two-energy
 // validates the full batch before projection/contraction.
 int kpm_optical_cpu_batch_capacity(int n,int orders,int probes,double workspace_mb,int mode,int weights);

@@ -2346,7 +2346,11 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
                   request.record=record;request.record.center=center;request.record.half_width=width;
                 }
               }
-              if(!status)return totals;
+              if(!status) {
+                if(saved_requests.front().completed)
+                  saved_requests.front().completed->store(true,std::memory_order_release);
+                return totals;
+              }
               // A later projector can expose a missed outlier. Replay every
               // projector of this K with identical seeds on the enclosing scale.
               if(status==3 && attempt==0 && kpm_k_safe_scale(snapshot.get()))
@@ -2461,7 +2465,11 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
                     request.record=record;request.record.center=center;request.record.half_width=width;
                   }
                 }
-                if(!replay)return;
+                if(!replay) {
+                  if(saved_requests.front().completed)
+                    saved_requests.front().completed->store(true,std::memory_order_release);
+                  return;
+                }
                 kpm_profile_scalar_note("KPM CPU K queue: replay all K projectors on Gershgorin bounds");
               }
               throw SolveFailedException("KPM CPU K-queue bounds retry failed");
@@ -2534,6 +2542,8 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
               requests[first+p].record.center=center;requests[first+p].record.half_width=half_width;
             }
           }
+          if(!requests.empty() && requests.front().completed)
+            requests.front().completed->store(true,std::memory_order_release);
           compute_end=kpm_wall_seconds();
           return 0;
         };
@@ -2970,42 +2980,16 @@ Kpm::do_solve()
       {
         kpm::timed_cache([&] { source.file.open(source.path, config); });
         std::mt19937 random(static_cast<std::mt19937::result_type>(_seed));
-        std::string incompatible_record;
-        const auto choose_point = [&](bool allow_rounded)
+        std::size_t candidates=0;
+        source.file.for_each_record([&](const kpm::MomentKey& key,const kpm::MomentFileRecord& record)
         {
-          std::size_t candidates = 0;
-          source.file.for_each_record([&](const kpm::MomentKey& key, const kpm::MomentFileRecord& record)
-          {
-            const auto incompatibility = source.file.incompatibility(key, config);
-            if (!incompatibility.empty())
-            {
-              if (append_target)
-                throw std::runtime_error(incompatibility);
-              if (incompatible_record.empty())
-                incompatible_record = incompatibility;
-              return;
-            }
-            const auto job = job_indices.find(key);
-            if (!record.has_coordinates() && job == job_indices.end() && !allow_rounded)
-              return;
-            if (std::uniform_int_distribution<std::size_t>(1, ++candidates)(random) != 1)
-              return;
-
-            source.checked_key = key;
-            if (record.has_coordinates())
-              source.checked_k = record.folded_k;
-            else if (job != job_indices.end())
-              for (int axis = 0; axis < 3; ++axis)
-                source.checked_k[axis] = jobs[job->second].folded(axis);
-            else
-              for (int axis = 0; axis < 3; ++axis)
-                source.checked_k[axis] = key[axis + 3] / moment_key_scale;
-          });
-          return candidates > 0;
-        };
-        if (!choose_point(false) && !choose_point(true))
-          throw std::runtime_error(incompatible_record.empty() ?
-              "no compatible k-point available for validation" : incompatible_record);
+          if(!record.has_coordinates())
+            throw std::runtime_error("cache record is missing k-point coordinates");
+          if(std::uniform_int_distribution<std::size_t>(1,++candidates)(random)!=1)return;
+          source.checked_key=key;
+          source.checked_k=record.folded_k;
+        });
+        if(!candidates)throw std::runtime_error("no k-point available for cache validation");
         std::vector<double> moments;
         kpm::timed_cache([&] { source.file.read(source.checked_key, moments); });
         k.assign(source.checked_k.begin(), source.checked_k.end());
@@ -3072,8 +3056,7 @@ Kpm::do_solve()
       for (std::size_t source = 0; source < sources.size(); ++source)
       {
         const auto& cache = *sources[source];
-        if (cache.dimension > 0 && cache.file.find(jobs[i].key) != nullptr &&
-            cache.file.incompatibility(jobs[i].key, config).empty())
+        if (cache.dimension > 0 && cache.file.find(jobs[i].key) != nullptr)
         {
           reusable[i] = static_cast<int>(source + 1);
           break;
@@ -3088,52 +3071,34 @@ Kpm::do_solve()
   });
   comm.broadcast(reusable);
 
-  const auto cached_record = [](const CacheSource& source, const kpm::MomentKey& key,
-      const kpm::MomentFileRecord& record)
-  {
-    auto result = record;
-    result.dimension = source.dimension;
-    if (!result.has_coordinates() && key == source.checked_key)
-      result.folded_k = source.checked_k;
-    return result;
-  };
-
   const auto save_record = [&](const kpm::MomentKey& key, const kpm::MomentFileRecord& record,
       const std::vector<double>& moments)
   {
     if (!save_enabled || (previous.dimension > 0 && previous.file.find(key) != nullptr))
       return;
-    if (!output)
+    try
     {
-      config.dimension = record.dimension;
-      if (previous.dimension > 0 && previous.dimension != config.dimension)
+      if (!output)
       {
-        save_enabled = false;
-        Messages::info("KPM append skipped (Hamiltonian dimension changed). The existing cache is intact.");
-        return;
-      }
-      auto staging = kpm::timed_cache([&] { return std::make_unique<kpm::MomentFileWriter>(cache_path, config); });
-      if (previous.dimension > 0)
-      {
-        try
-        {
-          std::vector<double> old_moments;
-          previous.file.for_each_record([&](const kpm::MomentKey& old_key, const kpm::MomentFileRecord& old_record)
-          {
-            kpm::timed_cache([&] { previous.file.read(old_key, old_moments); });
-            kpm::timed_cache([&] { staging->append(old_key, cached_record(previous, old_key, old_record), old_moments); });
-          });
-        }
-        catch (const std::exception& error)
+        config.dimension = record.dimension;
+        if (previous.dimension > 0 && previous.dimension != config.dimension)
         {
           save_enabled = false;
-          Messages::info("KPM append skipped (" + std::string(error.what()) + "). The existing cache is intact.");
+          Messages::info("KPM append skipped (Hamiltonian dimension changed). The existing cache is intact.");
           return;
         }
+        auto staging = kpm::timed_cache([&] { return std::make_unique<kpm::MomentFileWriter>(cache_path, config,
+            previous.dimension > 0 ? &previous.file : nullptr); });
+        output = std::move(staging);
       }
-      output = std::move(staging);
+      kpm::timed_cache([&] { output->append(key, record, moments); });
     }
-    kpm::timed_cache([&] { output->append(key, record, moments); });
+    catch(const kpm::CacheIoError& error)
+    {
+      save_enabled=false;output.reset();
+      Messages::info("WARNING: KPM cache saving disabled: "+std::string(error.what())+
+          "; committed records retained; calculation continues.");
+    }
   };
 
   unsigned pending = (_compute_dos ? dos_output : 0u) | (_plot_spectral_function ? spectral_output : 0u) |
@@ -3200,12 +3165,11 @@ Kpm::do_solve()
           {
             auto& source = *sources[index];
             const auto* record = source.file.find(job.key);
-            if (source.dimension == 0 || !record ||
-                !source.file.incompatibility(job.key, config).empty()) continue;
+            if (source.dimension == 0 || !record) continue;
             try
             {
               kpm::timed_cache([&] { source.file.read(job.key, job.sample.moments); });
-              cached = cached_record(source, job.key, *record);
+              cached = *record;
               reusable[id] = static_cast<int>(index + 1);
               loaded = true;
               break;
@@ -3250,6 +3214,11 @@ Kpm::do_solve()
 
     // Record storage outlives every callback, including on exceptional exits.
     std::vector<std::vector<kpm::MomentFileRecord>> group_records(folded_jobs.size());
+    // Declared before queues: their destructors join all users of these flags.
+    auto completed_groups=(save_requested && root)?
+        std::make_unique<std::atomic<bool>[]>(folded_jobs.size()):nullptr;
+    if(completed_groups)for(std::size_t i=0;i<folded_jobs.size();++i)completed_groups[i].store(false);
+    std::vector<std::size_t> pending_cache_groups;
     std::unique_ptr<kpm::KQueue> k_queue;
     std::unique_ptr<kpm::CpuKQueue> cpu_queue;
     const auto queue_start=KpmClock::now();
@@ -3280,6 +3249,19 @@ Kpm::do_solve()
     if(cpu_queue)
       std::stable_sort(group_order.begin(),group_order.end(),[&](std::size_t a,std::size_t b)
       {return folded_jobs[a].size()>folded_jobs[b].size();});
+    const auto persist_completed_groups=[&] {
+      // Scan only submitted, not-yet-persisted groups. Queue admission bounds
+      // this list; a large requested k-grid does not cause quadratic polling.
+      for(auto it=pending_cache_groups.begin();it!=pending_cache_groups.end();) {
+        const auto k=*it;
+        if(!completed_groups[k].load(std::memory_order_acquire)){++it;continue;}
+        for(std::size_t i=0;i<folded_jobs[k].size();++i) {
+          const auto& job=jobs[folded_jobs[k][i]];
+          save_record(job.key,group_records[k][i],job.sample.moments);
+        }
+        it=pending_cache_groups.erase(it);
+      }
+    };
     std::size_t computed = 0;
     for (const auto group_index:group_order)
     {
@@ -3291,7 +3273,7 @@ Kpm::do_solve()
       {
         auto& job = jobs[group[i]];
         requests.push_back({job.point, job.scaled, job.cells, moment_seed(_seed, job.key),
-            job.sample, records[i], job.time_reversed});
+            job.sample, records[i], job.time_reversed, completed_groups?&completed_groups[group_index]:nullptr});
       }
       std::function<void()> prefetch;
       if (!k_queue && !cpu_queue && _pipeline_enabled && group_index+1<folded_jobs.size())
@@ -3306,9 +3288,11 @@ Kpm::do_solve()
           _prefetched = std::move(prepared);
         };
       }
+      if(save_requested && (k_queue || cpu_queue))pending_cache_groups.push_back(group_index);
       compute_moments(jobs[group.front()].folded, requests, moment_seconds, computed, count,
           nullptr,prefetch,k_queue.get(),group_index,cpu_queue.get());
       computed += group.size();
+      if(save_requested && (k_queue || cpu_queue))root_operation(persist_completed_groups);
       if(!k_queue && !cpu_queue)
       {
         if(save_requested)root_operation([&]
@@ -3331,12 +3315,7 @@ Kpm::do_solve()
           (kpm_profile_value(kpm::Assembly)-assembly_before));
       if(save_requested)root_operation([&]
       {
-        for(std::size_t k=0;k<folded_jobs.size();++k)
-          for(std::size_t i=0;i<folded_jobs[k].size();++i)
-          {
-            const auto& job=jobs[folded_jobs[k][i]];
-            save_record(job.key,group_records[k][i],job.sample.moments);
-          }
+        persist_completed_groups();
       });
       for(const auto& group:folded_jobs)for(auto id:group)jobs[id].ready=true;
       k_queue.reset();
@@ -3374,11 +3353,17 @@ Kpm::do_solve()
         write_spectral_function(path, samples, energies);
         Messages::info("KPM spectral function written to " + get_output_directory() + "/kpm_A(k,E).dat");
       }
-      if (output)
+      if (output)try
       {
         kpm::timed_cache([&] { output->checkpoint(pending == 0); });
-        if (pending == 0) Messages::info("KPM moments saved to " + cache_path);
+        if (pending == 0) Messages::info("KPM moments saved to " + cache_path + "; " + output->statistics());
         else kpm::progress("KPM cache checkpoint saved to " + cache_path);
+      }
+      catch(const kpm::CacheIoError& error)
+      {
+        save_enabled=false;output.reset();
+        Messages::info("WARNING: KPM cache checkpoint failed: "+std::string(error.what())+
+            "; calculation results remain available.");
       }
       output_seconds += elapsed_seconds(output_start);
     });

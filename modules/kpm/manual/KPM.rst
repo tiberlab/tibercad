@@ -588,29 +588,53 @@ of the whole spectrum.
 Reusing calculations and selecting hardware
 -------------------------------------------
 
-Moments can be saved and loaded so that compatible calculations do not
-repeat the Hamiltonian recurrences:
+Moments can be saved so that later runs reuse completed work. For a calculation
+that may be interrupted, use the same result directory and:
 
 ::
 
   cache
   {
-    save_cache = overwrite
-    load_cache_from = previous/kpm_cache.bin
+    save_cache = append
   }
 
-``save_cache`` defaults to ``none``; alternatives are ``overwrite`` and
-``append``. Only enable overwriting when the existing destination can be
-replaced. The module validates compatibility before reuse. Scalar DOS and
-spectral functions can reuse matching moments for a different output energy
-grid; changing the Hamiltonian, moment/probe settings or seed can require
-recalculation. Atomic quantities do not use this scalar moment cache.
+On the next run, compatible completed records are read automatically and only
+missing work is calculated. For optics, put this block inside the existing
+``optics`` block. To read a cache from another directory, add
+``load_cache_from = previous/kpm_cache.bin`` to the scalar block, or the
+appropriate optical filename to the optical block.
 
-Optics has a separate ``cache`` block inside ``optics`` and method-dependent
-cache files. Its compatibility also depends on electronic windows, occupations
-and the method's discretization. Do not assume that an optical cache can
-be reused after changing these inputs. The automatic chemical-potential
-prepass is separate from cached optical response data.
+``save_cache`` defaults to ``none``. ``append`` retains existing compatible
+records; ``overwrite`` starts a new cache and replaces the previous file
+when its first complete record is checkpointed. An incompatible append
+target is preserved and saving is skipped.
+
+New caches save completed records incrementally, with periodic checkpoints
+at record boundaries. An interrupted write at the end of the file is ignored
+on reading and trimmed before a later append. Checkpoints synchronize data
+to the filesystem; protection against machine power loss also depends on
+the filesystem and storage honoring synchronization. Work not yet returned
+from a numerical batch or recorded in the cache still needs recalculation.
+
+A companion ``.idx`` file speeds up opening large caches. It is optional and
+can be rebuilt if absent or invalid; copy the binary cache alone or with its
+index. Payloads are compressed automatically only when a lossless encoding
+saves enough space. Double precision is retained exactly; no compression
+settings or additional libraries are required. The cache summary reports
+raw and stored payload bytes.
+
+Compatibility is validated before reuse. Scalar DOS and spectral functions
+can reuse matching moments for a different output energy grid. Changing the
+Hamiltonian, moment/probe settings or seed can require recalculation.
+Atomic quantities do not use this scalar moment cache.
+
+Optics has a separate cache and method-dependent filenames. Compatibility
+also depends on electronic windows, occupations and the method's
+discretization. Do not assume an optical cache can be reused after changing
+these inputs. The automatic chemical-potential prepass is separate from
+cached optical response data. Batch execution remains available for missing
+records when the selected backend supports it; caches store individual
+unweighted records, not just their integrated sum.
 
 CPU execution is the default. Thread and process allocation follow the
 general :ref:`Parallel` settings and execution environment.

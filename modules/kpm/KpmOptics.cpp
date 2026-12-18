@@ -68,6 +68,7 @@ int kpm_carrier_quadrature(int,const double*,const double*,double*,double*);
 void kpm_optical_add(int,double,const double*,double*);
 int kpm_optical_reconstruct(int, int, int, const double*, const double*, const double*, double*);
 int kpm_optical_cpu_validate(std::size_t,const double*);
+int kpm_optical_cpu_contract(int,int,int,double,const void*,const void*,double*);
 double kpm_optical_cpu_dot(int,const void*,const void*);
 int kpm_optical_cpu_bin_contract(int,int,int,int,int,int,double,double,
     const void*,const void*,const double*,const double*,double*);
@@ -1074,12 +1075,19 @@ void Kpm::solve_optics()
   double history_budget=0;
   std::set<kpm::MomentKey> stored;
   const auto disable_cache=[&](const std::string& reason){
-    // Destroy the incomplete staging file; never replace the previous cache.
+    // Stop saving; complete journal records remain readable after an I/O failure.
     writer.reset();lock.reset();stored.clear();saving=false;
     Messages::info("WARNING: KPM optics cache saving disabled: "+reason+
-        "; existing cache preserved; optical calculation and spectrum output continue.");
+        "; committed cache records retained; optical calculation and spectrum output continue.");
   };
   std::vector<double> moments;
+  const auto save_optical_record=[&](const kpm::MomentKey& key,const kpm::MomentFileRecord& record,
+      const std::vector<double>& values) {
+    if(!writer || stored.count(key))return;
+    try {
+      kpm::timed_cache([&]{writer->append(key,record,values);});stored.insert(key);
+    }catch(const kpm::CacheIoError& e){disable_cache(e.what());}
+  };
   std::size_t reused=0,computed=0;
   std::array<std::unique_ptr<kpm::OccupationFilters>,3> filters;
   double relative_emission_mass=0;
@@ -1127,8 +1135,8 @@ void Kpm::solve_optics()
       const auto prepare_scale=[&]{on_root([&]{
         if(!refresh_first)scale_hamiltonian(preflight,center,half);
         kpm::Fingerprint system;
-        const std::string version=tbpm?"KPM-optics-tbpm-v1-gaussian-window-squared":
-            (fastcheb?"KPM-optics-fastcheb-v1-bin-overlap":"KPM-optics-v4-projected-Jackson");
+        const std::string version=tbpm?"KPM-optics-tbpm-gaussian-window-squared":
+            (fastcheb?"KPM-optics-fastcheb-bin-overlap":"KPM-optics-projected-Jackson");
         if(common){system.add(common_center);system.add(common_half);}
         system.add(o.valence[1]);system.add(o.conduction[0]);
         if(photon_solver) {
@@ -1142,7 +1150,7 @@ void Kpm::solve_optics()
         }
         system.append(version.data(),version.size());
         if(adaptive) {
-          const std::string probes="IAI-common-probes-v1";
+          const std::string probes="IAI-common-probes";
           system.append(probes.data(),probes.size());
         }
         system.add(o.isotropic);
@@ -1312,55 +1320,41 @@ void Kpm::solve_optics()
       }
       const auto prepare_cache=[&]{on_root([&]{
         if(!saving){lock.reset();return;}
-        // Atomic replacement needs the complete new file beside the old one.
-        // Count the union for append; explicit input caches contribute only
-        // records requested on this run, not their unrelated old grid points.
-        // Adaptive node counts are unknown. Per-append I/O guards and atomic
-        // replacement still protect the existing cache if storage runs out.
-        if(!adaptive) {
+        // Append only missing records in the unified release journal.
         const kpm::MomentFileReader* previous=nullptr;
         if(o.save_cache=="append")for(const auto& source:sources)
           if(source.previous && source.reader)previous=source.reader.get();
+        if(!adaptive) {
         std::set<kpm::MomentKey> requested;
         for(const auto& point:points)for(int channel=0;channel<channels;++channel) {
           if(need[bare_index])requested.insert(optical_key(point.cartesian,channel));
           for(int kind=1;kind<3;++kind)if(need[kind])
             requested.insert(population_key(point.cartesian,channel,o,kind));
         }
-        std::uint64_t records=previous?previous->size():0;
+        std::uint64_t records=0;
         for(const auto& key:requested)if(!previous || !previous->find(key))++records;
-        const auto bytes=kpm::MomentFileWriter::bytes_for_records(config,records);
+        const auto bytes=kpm::MomentFileWriter::bytes_for_records(config,records)+
+            (previous?std::uint64_t(previous->size())*2*
+                (kpm::cache_frame_header_bytes+8):0);
         std::error_code error;
         const auto space=std::filesystem::space(directory,error);
         if(!error) {
           std::ostringstream storage;
-          storage<<"KPM optics cache storage: records = "<<records<<", new temporary file = "
-              <<std::setprecision(5)<<double(bytes)/(1024*1024*1024)<<" GiB, available = "
-              <<double(space.available)/(1024*1024*1024)<<" GiB; existing cache is retained until atomic replacement.";
+          storage<<"KPM optics cache storage: records = "<<records<<", additional storage = "
+              <<std::setprecision(5)<<double(bytes)/(1024*1024*1024)<<" GiB upper bound, available = "
+              <<double(space.available)/(1024*1024*1024)<<" GiB; incremental journal append.";
           Messages::info(storage.str());
           if(bytes>space.available) {
-            disable_cache("insufficient free disk space for the new temporary cache (needs "+
+            disable_cache("insufficient free disk space for cache updates (needs "+
                 std::to_string(bytes)+" bytes; available "+std::to_string(space.available)+" bytes)");
             return;
           }
         }else Messages::info("WARNING: KPM optics cache free-space check unavailable: "+error.message()+
             "; cache I/O failures will disable saving and preserve the old cache.");
-        }else Messages::info("KPM IAI cache: temporary storage grows with sampled nodes; per-record I/O guards remain active.");
+        }else Messages::info("KPM IAI cache: journal grows with sampled nodes; complete records are checkpointed incrementally.");
         try {
-          writer=kpm::timed_cache([&] { return std::make_unique<kpm::MomentFileWriter>(cache_path,config); });
-          if(o.save_cache=="append")for(auto& source:sources)if(source.previous && source.reader) {
-            std::string read_failure;
-            source.reader->for_each_record([&](const auto& key,const auto& record){
-              if(!read_failure.empty())return;
-              try {kpm::timed_cache([&] { source.reader->read(key,moments); });}
-              catch(const std::exception& e) {read_failure=e.what();return;}
-              kpm::timed_cache([&] { writer->append(key,record,moments); });stored.insert(key);
-            });
-            if(!read_failure.empty()) {
-              disable_cache("cannot read existing cache during append: "+read_failure);
-              source.reader.reset();break;
-            }
-          }
+          writer=kpm::timed_cache([&] { return std::make_unique<kpm::MomentFileWriter>(cache_path,config,previous); });
+          if(previous)previous->for_each_record([&](const auto& key,const auto&){stored.insert(key);});
         }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
       });};
       prepare_cache();
@@ -1397,12 +1391,18 @@ void Kpm::solve_optics()
         }
       });};
       prepare_sums();
+      // A cached two-energy record needs its individual unweighted table.
+      // Mode 3 batches recurrences, then contracts each record's history.
+      const bool cache_tables=!photon_solver && (writer || !sources.empty());
+      const int cpu_mode=cache_tables?3:(cpu_grid?2:(fastcheb?1:0));
       struct PendingOptical {
         OpticalMatrix h,p;
         const kpm::OccupationFilters* filter;
         std::int64_t seed,tag;
         int kind;
         double factor;
+        kpm::MomentKey key;
+        kpm::MomentFileRecord cache_record;
       };
       std::vector<PendingOptical> pending;
       int batch_capacity=1;
@@ -1451,6 +1451,7 @@ void Kpm::solve_optics()
         if(pending.empty())return;
         kpm::PhaseTimer optical_time(kpm::OpticalWall);
         std::vector<kpm::OpticalBatchRecord> records(pending.size());
+        if(_use_gpu && cache_tables)moments.resize(config.orders);
         for(std::size_t j=0;j<pending.size();++j) {
           const auto& job=pending[j];auto& d=records[j];
           d.hr=job.h.rows.data();d.hc=job.h.columns.data();d.hv=job.h.values.data();
@@ -1458,14 +1459,20 @@ void Kpm::solve_optics()
           d.initial=job.filter->initial.data();d.final=job.filter->final.data();
           d.ni=int(job.filter->initial.size());d.nf=int(job.filter->final.size());
           d.kind=job.kind;d.seed=job.seed;d.factor=job.factor;d.operator_tag=job.tag;
+          if(_use_gpu && cache_tables)d.table=moments.data();
         }
         auto consume=[&](int index,double mass){
           const auto& job=pending.at(std::size_t(index));
           if(fastcheb) {
             kpm::PhaseTimer fft(kpm::FastChebTransform);
             auto result=fast_transform->finish(mass,o.probes);fft.stop();
+            save_optical_record(job.key,job.cache_record,result);
             kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
             kpm_optical_add(config.orders,job.factor,result.data(),sums[job.kind].data());
+          }
+          if(_use_gpu && cache_tables) {
+            save_optical_record(job.key,job.cache_record,moments);
+            kpm_optical_add(config.orders,job.factor,moments.data(),sums[job.kind].data());
           }
           if(guide_gpu)add_guide(job,guide_transform->finish(mass,o.probes));
           update_mass(job,mass/o.probes);
@@ -1478,6 +1485,7 @@ void Kpm::solve_optics()
         bool cpu_projected=false,guide_projected=false;
         auto cpu_prepare=[&](int count,int rows,const void* left,const void* right){
           cpu_pitch=count*rows;
+          if(cache_tables)return;
           if(cpu_grid)cpu_grid->prepare(cpu_pitch,static_cast<const Complex*>(left),static_cast<const Complex*>(right));
           else {
             kpm::PhaseTimer fft(kpm::FastChebTransform);(void)fft;
@@ -1491,7 +1499,20 @@ void Kpm::solve_optics()
           (*static_cast<decltype(cpu_prepare)*>(state))(count,rows,left,right);
         };
         auto cpu_consume=[&](int index,double mass,const void* left,const void* right){
-          if(cpu_grid) {
+          if(cache_tables) {
+            const auto& job=pending.at(std::size_t(index));
+            moments.assign(config.orders,0);
+            kpm::PhaseTimer numeric(kpm::OpticalCpu),contraction(kpm::OpticalCpuContract);
+            if(kpm_optical_cpu_contract(2*dimension*o.probes,2*cpu_pitch,o.moments,
+                1.0/o.probes,left,right,moments.data()))
+              throw std::runtime_error("Cannot contract cached CPU optical record.");
+            moments[0]=mass/o.probes;
+            if(!std::all_of(moments.begin(),moments.end(),[](double v){return std::isfinite(v);}))
+              throw std::runtime_error("Non-finite cached CPU optical record.");
+            contraction.stop();numeric.stop();
+            save_optical_record(job.key,job.cache_record,moments);
+            kpm_optical_add(config.orders,job.factor,moments.data(),sums[job.kind].data());
+          }else if(cpu_grid) {
             const auto& job=pending.at(std::size_t(index));
             cpu_grid->add(dimension*o.probes,cpu_pitch,index*dimension*o.probes,
                 static_cast<const Complex*>(left),static_cast<const Complex*>(right),
@@ -1522,8 +1543,8 @@ void Kpm::solve_optics()
                 records.data(),o.workspace_mb,fastcheb?fast_transform->gpu_data(true,true):nullptr,
                 callback,&consume,error.data(),int(error.size())):
             kpm_optical_cpu_batch(dimension,o.moments,o.probes,batch_capacity,int(pending.size()),
-                records.data(),o.workspace_mb,cpu_grid?2:(fastcheb?1:0),targets.data(),
-                (fastcheb || cpu_grid)?cpu_prepare_callback:nullptr,&cpu_prepare,cpu_callback,&cpu_consume,
+                records.data(),o.workspace_mb,cpu_mode,targets.data(),
+                (fastcheb || cpu_grid || cache_tables)?cpu_prepare_callback:nullptr,&cpu_prepare,cpu_callback,&cpu_consume,
                 error.data(),int(error.size()));
         if(status==6) {
           // No contraction/callback has run: replay every queued record exactly
@@ -1554,6 +1575,7 @@ void Kpm::solve_optics()
               kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
               kpm_optical_add(config.orders,job.factor,moments.data(),sums[job.kind].data());
             }
+            if(!cpu_grid)save_optical_record(job.key,job.cache_record,moments);
             update_mass(job,moments[0]);serial_guide(job);
           }
         }else if(status)throw std::runtime_error(error[0]?error.data():"Optical record batch failed.");
@@ -1563,12 +1585,11 @@ void Kpm::solve_optics()
       };
       const auto configure_batches=[&](int maximum_row){
         if(tbpm)return; // TBPM batches probes inside its O(N*R) time-propagation core.
-        if(!writer && sources.empty() &&
-            (!_use_gpu || (dimension<=64 && (fastcheb || device_sums.active)))) {
+        if(!_use_gpu || (dimension<=64 && (fastcheb || cache_tables || device_sums.active))) {
           batch_capacity=_use_gpu?
               kpm_optical_gpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0,maximum_row):
               kpm_optical_cpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,
-                  cpu_grid?2:(fastcheb?1:0),
+                  cpu_mode,
                   int(std::count(need.begin(),need.end(),true)));
           if(cpu_grid)batch_capacity=std::min(batch_capacity,cpu_grid->rows_limit()/dimension/o.probes);
           batch_capacity=std::max(1,batch_capacity);
@@ -1632,8 +1653,6 @@ void Kpm::solve_optics()
                 try {
                   if(old->dimension!=dimension || old->hamiltonian!=record.hamiltonian || old->center!=c || old->half_width!=a)
                     throw std::runtime_error("H(k), optical operator, dimension or scaling changed at a requested k-point");
-                  const auto reason=source.reader->incompatibility(key,config);
-                  if(!reason.empty())throw std::runtime_error(reason);
                   kpm::timed_cache([&] { source.reader->read(key,moments); });found=true;break;
                 }catch(const std::exception& e) {
                   Messages::info("WARNING: KPM optics cache rejected: "+source.path+"; reason: "+cache_reason(e));
@@ -1664,7 +1683,7 @@ void Kpm::solve_optics()
                   if(double(pending_bytes)+queued_bytes>queue_budget)flush_records();
                   // A memory-triggered flush may have disabled batching.
                   if(batch_capacity>1) {
-                    pending.push_back({h,p,filter.get(),seed,tag,kind,factor});pending_bytes+=queued_bytes;
+                    pending.push_back({h,p,filter.get(),seed,tag,kind,factor,key,record});pending_bytes+=queued_bytes;
                     ++computed;
                     if(pending.size()>=std::size_t(batch_capacity))flush_records();
                     kpm::progress("KPM optics: record queued/computed in optical batch.");
@@ -1747,9 +1766,7 @@ void Kpm::solve_optics()
                   relative_emission_mass=std::max(relative_emission_mass,std::abs(moments[0])/norm_squared);
                 }
               }
-              if(writer && stored.find(key)==stored.end())try {
-                kpm::timed_cache([&] { writer->append(key,record,moments); });stored.insert(key);
-              }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
+              save_optical_record(key,record,moments);
               auto& target=sums[kind];
               if(!record_reduced && (!device_sums.active || !kpm_optical_gpu_consumed())) {
                 kpm::PhaseTimer accumulation(kpm::OpticalHostAdd);(void)accumulation;
@@ -2268,7 +2285,7 @@ void Kpm::solve_optics()
     }
     if(writer)try {
       kpm::timed_cache([&] { writer->checkpoint(true); });
-      Messages::info("KPM optics cache saved to "+cache_path);
+      Messages::info("KPM optics cache saved to "+cache_path+"; "+writer->statistics());
     }catch(const kpm::CacheIoError& e) {disable_cache(e.what());}
     std::string outputs;
     if(_plot_optical_transitions)outputs+=" kpm_optical_transitions.dat";

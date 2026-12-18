@@ -125,7 +125,7 @@ extern "C" int kpm_optical_cpu_validate_history(std::size_t count,const void* le
   return invalid?3:0;
 }
 extern "C" int kpm_optical_cpu_batch_capacity(int n,int m,int r,double workspace_mb,int fast,int weights) {
-  if(fast<0 || fast>2)return 1;
+  if(fast<0 || fast>3)return 1;
   if(n<1 || m<2 || r<1 || !std::isfinite(workspace_mb) || workspace_mb<=0)return 1;
   const int workers=cpu_threads();
   auto desired=std::max(2LL,2*((static_cast<long long>(workers)+r-1)/r));
@@ -165,7 +165,7 @@ extern "C" int kpm_optical_cpu_batch(int n,int m,int r,int capacity,int count,
   try {
     if(n<1 || m<2 || r<1 || capacity<2 || count<1 || count>capacity ||
         !records || !consume || capacity>std::numeric_limits<int>::max()/2/n/r)return 6;
-    if(photon<0 || photon>2 || (photon==2 && !prepare))return 6;
+    if(photon<0 || photon>3 || ((photon==2 || photon==3) && !prepare))return 6;
     const bool fast=photon!=0;
     if(!std::isfinite(workspace_mb) || workspace_mb<=0)return 6;
     if(batch_bytes(n,m,r,capacity)>(fast?0.2:0.85)*workspace_mb*1048576.0)return 6;

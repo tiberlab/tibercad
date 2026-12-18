@@ -30,6 +30,7 @@
 #include "libmesh/point.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -125,6 +126,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       SpectrumMoments& sample;
       kpm::MomentFileRecord& record;
       bool time_reversed = false;
+      std::atomic<bool>* completed = nullptr;
     };
 
     bool local_spectra() const { return _plot_ldos || _plot_pdos || _plot_ldos_statistics; }

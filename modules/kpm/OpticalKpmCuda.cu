@@ -1304,6 +1304,7 @@ extern "C" int kpm_optical_cuda_batch(int n,int orders,int probes,int capacity,i
     auto& c=get_context();const auto q=c.stream;
     StreamFence fence{q,nullptr};(void)fence;
     const bool fast=plan!=nullptr;
+    const bool per_record=!fast && input[0].table!=nullptr;
     const auto table_count=std::size_t(orders)*orders,stride=std::size_t(n)*probes;
     int maximum_row=0;
     for(int j=0;j<count;++j) {
@@ -1313,7 +1314,8 @@ extern "C" int kpm_optical_cuda_batch(int n,int orders,int probes,int capacity,i
           d.hr[n]<1 || d.hr[n]>n*n+1 || d.pr[n]<1 || d.pr[n]>n*n+1 ||
           d.kind<0 || d.kind>=3 || !std::isfinite(d.factor))return 6;
       maximum_row=std::max(maximum_row,optical_maximum_row(n,d.hr));
-      if(!fast && (c.sum_count!=table_count || !c.sums[d.kind]))return 6;
+      if(!fast && ((d.table!=nullptr)!=per_record))return 6;
+      if(!fast && !per_record && (c.sum_count!=table_count || !c.sums[d.kind]))return 6;
     }
     const double required=capacity*BatchBuffers::record_bytes(n,orders,probes)+sizeof(int)+
         6.0*kpm::optical_batch_max_filter*sizeof(double)+(fast?0.0:sizeof(double)*(double(table_count)+capacity+3));
@@ -1327,8 +1329,8 @@ extern "C" int kpm_optical_cuda_batch(int n,int orders,int probes,int capacity,i
     for(int j=0;j<count;++j)b.order[j]=j;
     if(!fast)std::stable_sort(b.order.begin(),b.order.begin()+count,[&](int a,int d){return input[a].kind<input[d].kind;});
     double weight_scale=0;
-    if(!fast)for(int j=0;j<count;++j)weight_scale=std::max(weight_scale,std::abs(input[j].factor));
-    if(!fast && weight_scale>0) {
+    if(!fast && !per_record)for(int j=0;j<count;++j)weight_scale=std::max(weight_scale,std::abs(input[j].factor));
+    if(!fast && !per_record && weight_scale>0) {
       if(!std::isnormal(weight_scale/probes))return 6;
       for(int j=0;j<count;++j)if(input[j].factor!=0 && !std::isnormal(input[j].factor/weight_scale))return 6;
     }
@@ -1359,7 +1361,7 @@ extern "C" int kpm_optical_cuda_batch(int n,int orders,int probes,int capacity,i
     b.pr.put(b.host_pr.data(),std::size_t(count)*(n+1),q);b.pc.put(b.host_pc.data(),std::size_t(count)*n*n,q);
     b.hv.put(b.host_hv.data(),std::size_t(count)*n*n,q);b.pv.put(b.host_pv.data(),std::size_t(count)*n*n,q);
     b.seeds.put(b.host_seeds.data(),std::size_t(count)*stride,q);b.records.put(b.host_records.data(),count,q);
-    if(!fast)b.factors.put(b.host_factors.data(),count,q);
+    if(!fast && !per_record)b.factors.put(b.host_factors.data(),count,q);
     timing.end();
     optical_record_residency(n,maximum_row,true);setup.stop();
     timing.begin(kpm::OpticalGpuVectors,kpm::GpuKernels);
@@ -1371,7 +1373,7 @@ extern "C" int kpm_optical_cuda_batch(int n,int orders,int probes,int capacity,i
     timing.end();timing.collect(); // Recycle events before FastCheb's timeline.
     for(int j=0;j<count;++j)for(int r=0;r<probes;++r)
       if(!std::isfinite(b.norms[std::size_t(j)*probes+r]))throw std::runtime_error("Non-finite optical batch trace mass");
-    if(!fast && weight_scale>0) {
+    if(!fast && !per_record && weight_scale>0) {
       std::array<double,3> group_mass{{0,0,0}};
       for(int slot=0;slot<count;++slot) {
         const auto& d=input[b.order[slot]];
@@ -1414,12 +1416,31 @@ extern "C" int kpm_optical_cuda_batch(int n,int orders,int probes,int capacity,i
     }
     for(int j=0;j<count;++j) {
       const auto& d=input[j];const int slot=b.inverse[j];
+      if(per_record) {
+        const double alpha=1.0/probes,zero=0;
+        const int pitch=2*int(stride)*count;
+        const auto offset=std::size_t(slot)*stride;
+        timing.begin(kpm::OpticalGpuContract,kpm::GpuKernels);
+        cuda_check(cudaMemsetAsync(b.invalid.p,0,sizeof(int),q));
+        blas_check(cublasDgemm(c.blas,CUBLAS_OP_T,CUBLAS_OP_N,orders,orders,2*int(stride),&alpha,
+            reinterpret_cast<const double*>(b.left.p+offset),pitch,
+            reinterpret_cast<const double*>(b.right.p+offset),pitch,&zero,b.result.p,orders));
+        check_optical(table_count,b.result.p,b.invalid.p,q);
+        timing.end();timing.begin(kpm::GpuDownload);
+        int invalid=0;
+        cuda_check(cudaMemcpyAsync(d.table,b.result.p,table_count*sizeof(double),cudaMemcpyDeviceToHost,q));
+        cuda_check(cudaMemcpyAsync(&invalid,b.invalid.p,sizeof(int),cudaMemcpyDeviceToHost,q));
+        timing.end();timing.collect();
+        if(invalid)throw std::runtime_error("Non-finite cached optical moments");
+        kpm_profile_count(kpm::OpticalGemmCalls,1);
+      }
       if(fast) {
         const auto offset=std::size_t(slot)*stride*orders;
         fast_cuda_add(c,photon,int(stride),b.left.p+offset,b.right.p+offset,true);
       }else kpm_profile_count(kpm::OpticalDeviceRecords,1);
       double mass=0;for(int r=0;r<probes;++r)mass+=b.norms[std::size_t(slot)*probes+r];
       if(!std::isfinite(mass))throw std::runtime_error("Non-finite optical batch mass sum");
+      if(per_record)d.table[0]=mass/probes;
       consume(j,mass,state);
       kpm_profile_count(kpm::OpticalFilterSteps,static_cast<long long>(probes)*(d.ni-1+2LL*(d.nf-1)));
       kpm_profile_count(kpm::OpticalRecurrenceSteps,static_cast<long long>(probes)*(3LL*orders-2));

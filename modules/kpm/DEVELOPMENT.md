@@ -58,7 +58,9 @@ small. Unfolding groups requests sharing a folded supercell wave vector.
 | [KpmLdos.h](KpmLdos.h) | File-backed accumulation and streaming of atomic spectra, including temporary-file lifetime management. |
 | [KpmObservables.cpp](KpmObservables.cpp) | Module workflows for populations, atomic charge, thermodynamics, grouped PDOS, local statistics and Green functions. |
 | [KpmObservables.h](KpmObservables.h) | Spectral functional coefficients and reconstruction helpers; uses occupation functions. |
-| [KpmMomentFile.h](KpmMomentFile.h) | Scalar binary moment records, signatures, checksums and cache I/O. |
+| [KpmMomentFile.h](KpmMomentFile.h) | Shared record/configuration types, writer lock and temporary-file ownership; includes the current storage implementation. |
+| [KpmCacheStorage.h](KpmCacheStorage.h) | Shared release journal reader/writer, recoverable record framing, persistent index, synchronization and checkpoint policy for scalar and optical caches. |
+| [KpmCacheCodec.h](KpmCacheCodec.h) | Dependency-free, bit-preserving byte-plane/XOR and zero-run codec with a compression pilot and raw fallback. |
 
 ### Optical calculation
 
@@ -181,6 +183,59 @@ declarations, CPU implementation and CUDA implementation. Check the explicit
 Makefile prerequisites as well as C++ includes.
 
 ## Caches and numerical invariants
+
+### Storage contracts
+
+KpmMomentFile.h includes KpmCacheStorage.h after defining the shared types,
+file utilities. Do not include KpmCacheStorage.h directly.
+The release header includes a generation identifier; the optional atomic .idx
+sidecar is bound to this generation, configuration and a prefix extent.
+Readers load the index and scan only an unindexed tail. A missing, stale or
+damaged sidecar falls back to scanning record headers/commit footers without
+loading unrelated payloads. Requested payloads are checked after decoding.
+
+Each record contains key, operator fingerprint, scaling, coordinates,
+stored byte count, codec, raw-payload checksum and header checksum. A matching
+commit footer follows its payload. Incomplete trailing frames are ignored;
+invalid complete frames are rejected. Append trims an incomplete tail and
+extends the existing file under the caller-held writer lock. Duplicate keys
+are not rewritten, so append creates no obsolete record versions to compact.
+Overwrite publishes its new generation at its first checkpoint.
+
+Spectral workers publish a release/acquire completion flag after all projectors
+of a K have succeeded, including any scaling replay. The producer saves ready
+groups between submissions and drains the remainder after joining queues.
+Only this producer performs cache I/O; flags/record buffers outlive queue
+destructors even on exceptions.
+
+New journals publish their first complete record immediately. Later appends
+checkpoint at record boundaries after five seconds or 64 MiB of added frames;
+finalization forces a checkpoint. Data is flushed and fsynced before index
+publication, and renamed files have their parent directory synchronized.
+Durability depends on filesystem support. Index publication failures are
+nonfatal because committed records remain self-indexing. Geometric/4096-entry
+index refreshes avoid rewriting the full metadata index for every record.
+Concurrent readers see their original index snapshot and validate payloads;
+the index is an acceleration structure, never the source of truth.
+
+Codec 1 transposes binary64 bytes into eight planes, XOR-predicts consecutive
+values in each plane, and encodes zero runs/literals. It performs no numeric
+conversion. Small photon vectors use a single bounded trial; larger records
+use a three-region pilot to skip unsuitable data. Payloads below 2 KiB or
+above the 64 MiB codec-memory cap stay raw; compression must save
+more than one eighth and allocation failure falls back to raw storage. Decode
+bounds and the original-byte checksum are validated before using moments.
+No external codec library or lossy precision reduction is involved.
+
+Optical batches retain per-record cache keys/operator metadata. CPU mode 3
+returns validated strided histories and contracts unweighted tables per
+record. Small-H CUDA batches can return one host table at a time through
+OpticalBatchRecord.table; its storage lasts through the synchronous callback.
+FastCheb callbacks save the unweighted photon vector. Weighting is applied
+exactly once to output sums, after cache persistence. Aggregate-only grid or
+device-sum paths remain for runs that do not need individual cached records.
+Cache hits and newly batched records use the same normalization.
+
 
 Scalar moments, atomic data and optical responses have different lifetimes
 and reuse rules. [KpmMomentFile.h](KpmMomentFile.h) owns the scalar file format;
