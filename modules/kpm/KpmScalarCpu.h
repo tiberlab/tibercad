@@ -13,6 +13,11 @@ void kpm_cpu_scalar_rows(int n,int lanes,int first,int last,const int* rows,cons
 void* kpm_cpu_plan_create(int n,int lanes,const int* rows,const int* columns,const void* values,
     const double* diagonal,const void* mr,const void* mc,const void* me,
     const void* packed_rows,const void* packed_columns,const void* packed_real,const void* packed_imag);
+void* kpm_cpu_plan_classified(void* packed,std::int64_t reserved);
+void kpm_profile_cpu_coefficients(std::int64_t real,std::int64_t imag,std::int64_t general,std::int64_t zero);
+void kpm_profile_cpu_probe_reuse(int requested,int unique,double seconds);
+int kpm_cpu_unique_probes(int n,int lanes,int width,int orders,double* vectors,int* owners);
+void kpm_cpu_expand_probes(int orders,int width,const int* owners,double* moments);
 void kpm_cpu_plan_destroy(void* plan);
 void kpm_cpu_plan_rows(void* plan,int first,int last,int blocks,int partial_stride,
     const double* input,double* previous,double alpha,double beta,double* inner,double* norm);

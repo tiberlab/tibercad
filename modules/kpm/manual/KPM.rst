@@ -340,14 +340,15 @@ loads/stores without reading past their vector planes. AVX-512 is never
 selected solely because the CPU supports it. No global native-architecture
 build flag is needed. The recurrence budget is capped at 256 MiB and one quarter of
 available host memory headroom; it includes padded vectors, moments,
-seeds and double-buffered row reductions. A bounded optional CSR pack
-splits real/imaginary matrix values and materializes conjugate mirror rows,
+seeds, probe-equivalence metadata and double-buffered row reductions.
+A bounded optional CSR pack splits real/imaginary matrix values and materializes conjugate mirror rows,
 avoiding indirect mirror-value gathers in every recurrence. For at least
-512 moments, up to twenty first-step passes jointly compare direct/packed,
-one/two/four probe groups and base/AVX-512 kernels in opposite-order rounds
-within the same team. Four-group candidates require at least four resident
-SIMD blocks and AVX-512; unsupported candidates and ineffective grouping are
-skipped. CPUs without AVX-512 retain at most eight passes.
+512 moments, up to thirty first-step passes jointly compare direct, ordinary
+packed and coefficient-classified layouts, one/two/four probe groups and
+base/AVX-512 kernels in opposite-order rounds within the same team.
+Four-group candidates require at least four resident SIMD blocks and AVX-512;
+unsupported candidates and ineffective grouping are skipped. CPUs without
+AVX-512 use at most twelve passes, including four classified-layout passes.
 For the shared pool, each submitted batch accumulates its own numeric
 worker elapsed time using the existing per-claim clocks. This is the score
 for kernel selection; time spent waiting for or helping a different K is
@@ -358,10 +359,10 @@ least 3% measured gain and finite tile inner products/norms matching that
 baseline within a scaled tolerance of 1e-10. The selected kernel is also
 checked independently against the complex base reference before recurrence.
 A failed guard disables the optimized ISA/pair functions for that plan.
-Trials consume no RNG states and do not modify q0. Its storage
-is limited to 256 MiB and one eighth of remaining host memory headroom,
-after reserving the recurrence workspace. Unavailable memory retains
-direct CSR/mirror kernels; recurrence allocation failure retains the
+Trials consume no RNG states and do not modify q0. The ordinary pack,
+classified copy and row boundaries together are limited to 256 MiB and one
+eighth of remaining host memory headroom after reserving the recurrence
+workspace. Unavailable memory retains direct CSR/mirror kernels; recurrence allocation failure retains the
 previous block/probe implementation.
 
 The requested row team remains persistent through initialization and
@@ -386,12 +387,38 @@ partials with the original complex single-group implementation on q0.
 It overwrites only the disposable previous buffer. Failed checks retain
 the reference kernel. The requested probe streams and q0 remain intact.
 
+Mixed-complex operators also admit an optional coefficient-classified pack.
+Each row has separate purely real, purely imaginary and general complex
+segments; exactly zero entries are skipped. Pure entries need two real
+products per complex RHS instead of four. Classification uses exact zero
+comparisons, without discarding small coefficients. A separately owned copy
+preserves the original candidates' traversal order. It is omitted for
+already-real operators, matrices without useful pure/zero entries, short
+expansions or insufficient pack memory, and freed when another layout wins.
+The same finite-value, numerical-error and measured-speed guards apply.
+
+Within each resident CPU batch, initialized q0 vectors are fingerprinted and
+then compared in full before sharing moments. Only exactly equal vectors
+up to a global phase in {1, -1, i, -i} qualify: their quadratic Chebyshev
+moments coincide. A hash match alone never qualifies. All original probe
+streams are initialized; equivalent RHS are compacted only for recurrence,
+and moment columns are expanded back to the original order and multiplicity
+before accumulation. This preserves projector weights and stochastic sample
+counts. It does not merge general linear dependencies, which require cross
+moments, or probes from different K points/batches. The scan is skipped below
+128 moments and retains the original RHS on optional allocation failure or
+excessive fingerprint collisions; full-vector comparison work is bounded
+linearly in the batch's vector storage.
+
 Moment reductions accumulate all lanes together through contiguous partial
 sums, shortening the serial master section while retaining tile order per
 probe. The CPU summary reports real-H, paired-probe, quad-probe and actually
-selected AVX-512 calls, guarded kernel fallbacks, the plan-scoring metric and
-the reasons for rejecting optional CSR packing. Quad-probe calls are a
-subset of paired-probe calls (grouping of at least two blocks), and are also
+selected AVX-512/classified-H calls, guarded kernel fallbacks, the plan-scoring
+metric and the reasons for rejecting optional CSR packing. Coefficient counts
+sum stored off-diagonal CSR entries over prepared SoA calls, excluding implicit
+mirrors and the extracted diagonal. Probe-reuse counters report input,
+computed and reused RHS, with scan/compaction time included in probe init.
+Quad-probe calls are a subset of paired-probe calls (grouping of at least two blocks), and are also
 included in AVX-512 calls.
 
 ``cpu_parallel = probe`` keeps the original independent-probe path.

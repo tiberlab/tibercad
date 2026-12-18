@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <memory>
 #include <vector>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
@@ -23,6 +24,7 @@ namespace {
 struct Matrix {
   const int *rows,*columns,*mr,*mc,*me,*pr,*pc;
   const double *values,*diagonal,*re,*im;
+  const int* cuts; // one-based ends of real, imaginary and complex segments
 };
 bool avx2_available() {
 #ifdef KPM_CPU_AVX2
@@ -64,7 +66,7 @@ inline void visit_row(const Matrix& h,int row,const Add& add) {
     }
   }
 }
-template<int L,bool Packed,bool Mirror,bool Real=false>
+template<int L,bool Packed,bool Mirror,bool Real=false,bool Classified=false>
 void portable_rows(const Matrix& h,int n,int first,int last,const double* input,double* previous,
     double alpha,double beta,double* inner,double* norm) {
   const auto plane=static_cast<std::size_t>(n)*L;
@@ -76,15 +78,47 @@ void portable_rows(const Matrix& h,int n,int first,int last,const double* input,
       re[lane]=h.diagonal[row]*input[offset+lane];
       im[lane]=h.diagonal[row]*input[plane+offset+lane];
     }
-    visit_row<Packed,Mirror>(h,row,[&](int col,double hr,double hi) {
-      const auto neighbor=static_cast<std::size_t>(col)*L;
+    if(Classified) {
+      for(int e=h.pr[row]-1;e<h.cuts[3*row+0]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const double hr=h.re[e];
 #pragma omp simd
-      for(int lane=0;lane<L;++lane) {
-        const double xr=input[neighbor+lane],xi=input[plane+neighbor+lane];
-        if(Real){re[lane]+=hr*xr;im[lane]+=hr*xi;}
-        else {re[lane]+=hr*xr-hi*xi;im[lane]+=hr*xi+hi*xr;}
+        for(int lane=0;lane<L;++lane) {
+          const double xr=input[neighbor+lane],xi=input[plane+neighbor+lane];
+          re[lane]+=hr*xr;im[lane]+=hr*xi;
+        }
       }
-    });
+      for(int e=h.cuts[3*row+0]-1;e<h.cuts[3*row+1]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const double hi=h.im[e];
+#pragma omp simd
+        for(int lane=0;lane<L;++lane) {
+          const double xr=input[neighbor+lane],xi=input[plane+neighbor+lane];
+          re[lane]-=hi*xi;im[lane]+=hi*xr;
+        }
+      }
+      for(int e=h.cuts[3*row+1]-1;e<h.cuts[3*row+2]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const double hr=h.re[e];
+        const double hi=h.im[e];
+#pragma omp simd
+        for(int lane=0;lane<L;++lane) {
+          const double xr=input[neighbor+lane],xi=input[plane+neighbor+lane];
+          re[lane]+=hr*xr;im[lane]+=hr*xi;
+          re[lane]-=hi*xi;im[lane]+=hi*xr;
+        }
+      }
+    } else {
+      visit_row<Packed,Mirror>(h,row,[&](int col,double hr,double hi) {
+        const auto neighbor=static_cast<std::size_t>(col)*L;
+#pragma omp simd
+        for(int lane=0;lane<L;++lane) {
+          const double xr=input[neighbor+lane],xi=input[plane+neighbor+lane];
+          if(Real){re[lane]+=hr*xr;im[lane]+=hr*xi;}
+          else {re[lane]+=hr*xr-hi*xi;im[lane]+=hr*xi+hi*xr;}
+        }
+      });
+    }
 #pragma omp simd
     for(int lane=0;lane<L;++lane) {
       const double yr=alpha*re[lane]+beta*previous[offset+lane];
@@ -98,7 +132,7 @@ void portable_rows(const Matrix& h,int n,int first,int last,const double* input,
 #ifdef KPM_CPU_AVX2
 // Keep each complex vector as separate contiguous real/imaginary planes.
 // No global -march flag: an older CPU never enters this function.
-template<int L,bool Packed,bool Mirror,bool Real=false>
+template<int L,bool Packed,bool Mirror,bool Real=false,bool Classified=false>
 KPM_AVX2_TARGET void avx2_rows(const Matrix& h,int n,int first,int last,const double* input,
     double* previous,double alpha,double beta,double* inner,double* norm) {
   constexpr int parts=L/4;
@@ -116,21 +150,57 @@ KPM_AVX2_TARGET void avx2_rows(const Matrix& h,int n,int first,int last,const do
     }
     // Explicit edge loops keep all AVX operations inside the targeted function;
     // a generic lambda's call operator would otherwise lose its target ISA.
-    const int passes=Packed?1:(Mirror?2:1);
-    for(int pass=0;pass<passes;++pass) {
-      const int* rows=Packed?h.pr:(pass?h.mr:h.rows);
-      const int* cols=Packed?h.pc:(pass?h.mc:h.columns);
-      for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
-        const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
-        const auto hr=_mm256_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
-        const auto hi=Real?_mm256_setzero_pd():
-            _mm256_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
-        const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
+    if(Classified) {
+      for(int e=h.pr[row]-1;e<h.cuts[3*row+0]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hr=_mm256_set1_pd(h.re[e]);
         for(int p=0;p<parts;++p) {
           const auto xr=_mm256_loadu_pd(input+neighbor+4*p);
           const auto xi=_mm256_loadu_pd(input+plane+neighbor+4*p);
-          re[p]=_mm256_fmadd_pd(hr,xr,re[p]);im[p]=_mm256_fmadd_pd(hr,xi,im[p]);
-          if(!Real){re[p]=_mm256_fnmadd_pd(hi,xi,re[p]);im[p]=_mm256_fmadd_pd(hi,xr,im[p]);}
+          re[p]=_mm256_fmadd_pd(hr,xr,re[p]);
+          im[p]=_mm256_fmadd_pd(hr,xi,im[p]);
+        }
+      }
+      for(int e=h.cuts[3*row+0]-1;e<h.cuts[3*row+1]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hi=_mm256_set1_pd(h.im[e]);
+        for(int p=0;p<parts;++p) {
+          const auto xr=_mm256_loadu_pd(input+neighbor+4*p);
+          const auto xi=_mm256_loadu_pd(input+plane+neighbor+4*p);
+          re[p]=_mm256_fnmadd_pd(hi,xi,re[p]);
+          im[p]=_mm256_fmadd_pd(hi,xr,im[p]);
+        }
+      }
+      for(int e=h.cuts[3*row+1]-1;e<h.cuts[3*row+2]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hr=_mm256_set1_pd(h.re[e]);
+        const auto hi=_mm256_set1_pd(h.im[e]);
+        for(int p=0;p<parts;++p) {
+          const auto xr=_mm256_loadu_pd(input+neighbor+4*p);
+          const auto xi=_mm256_loadu_pd(input+plane+neighbor+4*p);
+          re[p]=_mm256_fmadd_pd(hr,xr,re[p]);
+          im[p]=_mm256_fmadd_pd(hr,xi,im[p]);
+          re[p]=_mm256_fnmadd_pd(hi,xi,re[p]);
+          im[p]=_mm256_fmadd_pd(hi,xr,im[p]);
+        }
+      }
+    } else {
+      const int passes=Packed?1:(Mirror?2:1);
+      for(int pass=0;pass<passes;++pass) {
+        const int* rows=Packed?h.pr:(pass?h.mr:h.rows);
+        const int* cols=Packed?h.pc:(pass?h.mc:h.columns);
+        for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
+          const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
+          const auto hr=_mm256_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
+          const auto hi=Real?_mm256_setzero_pd():
+              _mm256_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
+          const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
+          for(int p=0;p<parts;++p) {
+            const auto xr=_mm256_loadu_pd(input+neighbor+4*p);
+            const auto xi=_mm256_loadu_pd(input+plane+neighbor+4*p);
+            re[p]=_mm256_fmadd_pd(hr,xr,re[p]);im[p]=_mm256_fmadd_pd(hr,xi,im[p]);
+            if(!Real){re[p]=_mm256_fnmadd_pd(hi,xi,re[p]);im[p]=_mm256_fmadd_pd(hi,xr,im[p]);}
+          }
         }
       }
     }
@@ -166,7 +236,7 @@ void dispatch(const Matrix& h,int n,int first,int last,const double* input,doubl
 // Two independent probe tiles share each CSR index and H coefficient load.
 // Keep dot/norm partials in L1 between rows so the edge loop does not need
 // live reduction registers in addition to the two complex accumulator sets.
-template<int L,bool Packed,bool Mirror,bool Real>
+template<int L,bool Packed,bool Mirror,bool Real,bool Classified=false>
 KPM_AVX2_TARGET void paired_rows(const Matrix& h,int n,int first,int last,const double* input,
     double* previous,double alpha,double beta,double* inner,double* norm,
     std::size_t vector_stride,std::size_t partial_stride) {
@@ -185,23 +255,59 @@ KPM_AVX2_TARGET void paired_rows(const Matrix& h,int n,int first,int last,const 
       re[b][p]=_mm256_mul_pd(diagonal,_mm256_loadu_pd(input+pos));
       im[b][p]=_mm256_mul_pd(diagonal,_mm256_loadu_pd(input+plane+pos));
     }
-    const int passes=Packed?1:(Mirror?2:1);
-    for(int pass=0;pass<passes;++pass) {
-      const int* rows=Packed?h.pr:(pass?h.mr:h.rows);
-      const int* cols=Packed?h.pc:(pass?h.mc:h.columns);
-      for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
-        const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
-        const auto hr=_mm256_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
-        const auto hi=Real?_mm256_setzero_pd():
-            _mm256_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
-        const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
+    if(Classified) {
+      for(int e=h.pr[row]-1;e<h.cuts[3*row+0]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hr=_mm256_set1_pd(h.re[e]);
         for(int b=0;b<2;++b)for(int p=0;p<parts;++p) {
           const auto pos=b*vector_stride+neighbor+4*p;
           const auto xr=_mm256_loadu_pd(input+pos),xi=_mm256_loadu_pd(input+plane+pos);
-          re[b][p]=_mm256_fmadd_pd(hr,xr,re[b][p]);im[b][p]=_mm256_fmadd_pd(hr,xi,im[b][p]);
-          if(!Real){
-            re[b][p]=_mm256_fnmadd_pd(hi,xi,re[b][p]);
-            im[b][p]=_mm256_fmadd_pd(hi,xr,im[b][p]);
+          re[b][p]=_mm256_fmadd_pd(hr,xr,re[b][p]);
+          im[b][p]=_mm256_fmadd_pd(hr,xi,im[b][p]);
+        }
+      }
+      for(int e=h.cuts[3*row+0]-1;e<h.cuts[3*row+1]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hi=_mm256_set1_pd(h.im[e]);
+        for(int b=0;b<2;++b)for(int p=0;p<parts;++p) {
+          const auto pos=b*vector_stride+neighbor+4*p;
+          const auto xr=_mm256_loadu_pd(input+pos),xi=_mm256_loadu_pd(input+plane+pos);
+          re[b][p]=_mm256_fnmadd_pd(hi,xi,re[b][p]);
+          im[b][p]=_mm256_fmadd_pd(hi,xr,im[b][p]);
+        }
+      }
+      for(int e=h.cuts[3*row+1]-1;e<h.cuts[3*row+2]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hr=_mm256_set1_pd(h.re[e]);
+        const auto hi=_mm256_set1_pd(h.im[e]);
+        for(int b=0;b<2;++b)for(int p=0;p<parts;++p) {
+          const auto pos=b*vector_stride+neighbor+4*p;
+          const auto xr=_mm256_loadu_pd(input+pos),xi=_mm256_loadu_pd(input+plane+pos);
+          re[b][p]=_mm256_fmadd_pd(hr,xr,re[b][p]);
+          im[b][p]=_mm256_fmadd_pd(hr,xi,im[b][p]);
+          re[b][p]=_mm256_fnmadd_pd(hi,xi,re[b][p]);
+          im[b][p]=_mm256_fmadd_pd(hi,xr,im[b][p]);
+        }
+      }
+    } else {
+      const int passes=Packed?1:(Mirror?2:1);
+      for(int pass=0;pass<passes;++pass) {
+        const int* rows=Packed?h.pr:(pass?h.mr:h.rows);
+        const int* cols=Packed?h.pc:(pass?h.mc:h.columns);
+        for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
+          const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
+          const auto hr=_mm256_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
+          const auto hi=Real?_mm256_setzero_pd():
+              _mm256_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
+          const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
+          for(int b=0;b<2;++b)for(int p=0;p<parts;++p) {
+            const auto pos=b*vector_stride+neighbor+4*p;
+            const auto xr=_mm256_loadu_pd(input+pos),xi=_mm256_loadu_pd(input+plane+pos);
+            re[b][p]=_mm256_fmadd_pd(hr,xr,re[b][p]);im[b][p]=_mm256_fmadd_pd(hr,xi,im[b][p]);
+            if(!Real){
+              re[b][p]=_mm256_fnmadd_pd(hi,xi,re[b][p]);
+              im[b][p]=_mm256_fmadd_pd(hi,xr,im[b][p]);
+            }
           }
         }
       }
@@ -225,7 +331,7 @@ KPM_AVX2_TARGET void paired_rows(const Matrix& h,int n,int first,int last,const 
 // arithmetic; paired probes reuse H/index loads and keep dot/norm accumulators
 // in registers rather than loading/storing them after every sparse row.
 // Four-lane batches use masked memory accesses, including the final H row.
-template<int L,int B,bool Packed,bool Mirror,bool Real>
+template<int L,int B,bool Packed,bool Mirror,bool Real,bool Classified=false>
 KPM_AVX512_TARGET void wide_rows(const Matrix& h,int n,int first,int last,const double* input,
     double* previous,double alpha,double beta,double* inner,double* norm,
     std::size_t vector_stride,std::size_t partial_stride) {
@@ -243,23 +349,62 @@ KPM_AVX512_TARGET void wide_rows(const Matrix& h,int n,int first,int last,const 
       re[b]=_mm512_mul_pd(diagonal,_mm512_maskz_loadu_pd(mask,input+pos));
       im[b]=_mm512_mul_pd(diagonal,_mm512_maskz_loadu_pd(mask,input+plane+pos));
     }
-    const int passes=Packed?1:(Mirror?2:1);
-    for(int pass=0;pass<passes;++pass) {
-      const int* rows=Packed?h.pr:(pass?h.mr:h.rows);
-      const int* cols=Packed?h.pc:(pass?h.mc:h.columns);
-      for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
-        const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
-        const auto hr=_mm512_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
-        const auto hi=Real?_mm512_setzero_pd():
-            _mm512_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
-        const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
+    if(Classified) {
+      for(int e=h.pr[row]-1;e<h.cuts[3*row+0]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hr=_mm512_set1_pd(h.re[e]);
         for(int b=0;b<B;++b) {
           const auto pos=b*vector_stride+neighbor;
           const auto xr=_mm512_maskz_loadu_pd(mask,input+pos);
           const auto xi=_mm512_maskz_loadu_pd(mask,input+plane+pos);
-          re[b]=_mm512_fmadd_pd(hr,xr,re[b]);im[b]=_mm512_fmadd_pd(hr,xi,im[b]);
-          if(!Real) {
-            re[b]=_mm512_fnmadd_pd(hi,xi,re[b]);im[b]=_mm512_fmadd_pd(hi,xr,im[b]);
+          re[b]=_mm512_fmadd_pd(hr,xr,re[b]);
+          im[b]=_mm512_fmadd_pd(hr,xi,im[b]);
+        }
+      }
+      for(int e=h.cuts[3*row+0]-1;e<h.cuts[3*row+1]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hi=_mm512_set1_pd(h.im[e]);
+        for(int b=0;b<B;++b) {
+          const auto pos=b*vector_stride+neighbor;
+          const auto xr=_mm512_maskz_loadu_pd(mask,input+pos);
+          const auto xi=_mm512_maskz_loadu_pd(mask,input+plane+pos);
+          re[b]=_mm512_fnmadd_pd(hi,xi,re[b]);
+          im[b]=_mm512_fmadd_pd(hi,xr,im[b]);
+        }
+      }
+      for(int e=h.cuts[3*row+1]-1;e<h.cuts[3*row+2]-1;++e) {
+        const auto neighbor=static_cast<std::size_t>(h.pc[e]-1)*L;
+        const auto hr=_mm512_set1_pd(h.re[e]);
+        const auto hi=_mm512_set1_pd(h.im[e]);
+        for(int b=0;b<B;++b) {
+          const auto pos=b*vector_stride+neighbor;
+          const auto xr=_mm512_maskz_loadu_pd(mask,input+pos);
+          const auto xi=_mm512_maskz_loadu_pd(mask,input+plane+pos);
+          re[b]=_mm512_fmadd_pd(hr,xr,re[b]);
+          im[b]=_mm512_fmadd_pd(hr,xi,im[b]);
+          re[b]=_mm512_fnmadd_pd(hi,xi,re[b]);
+          im[b]=_mm512_fmadd_pd(hi,xr,im[b]);
+        }
+      }
+    } else {
+      const int passes=Packed?1:(Mirror?2:1);
+      for(int pass=0;pass<passes;++pass) {
+        const int* rows=Packed?h.pr:(pass?h.mr:h.rows);
+        const int* cols=Packed?h.pc:(pass?h.mc:h.columns);
+        for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
+          const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
+          const auto hr=_mm512_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
+          const auto hi=Real?_mm512_setzero_pd():
+              _mm512_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
+          const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
+          for(int b=0;b<B;++b) {
+            const auto pos=b*vector_stride+neighbor;
+            const auto xr=_mm512_maskz_loadu_pd(mask,input+pos);
+            const auto xi=_mm512_maskz_loadu_pd(mask,input+plane+pos);
+            re[b]=_mm512_fmadd_pd(hr,xr,re[b]);im[b]=_mm512_fmadd_pd(hr,xi,im[b]);
+            if(!Real) {
+              re[b]=_mm512_fnmadd_pd(hi,xi,re[b]);im[b]=_mm512_fmadd_pd(hi,xr,im[b]);
+            }
           }
         }
       }
@@ -279,25 +424,25 @@ KPM_AVX512_TARGET void wide_rows(const Matrix& h,int n,int first,int last,const 
     _mm512_mask_storeu_pd(norm+b*partial_stride,mask,norms[b]);
   }
 }
-template<int L,bool Packed,bool Mirror,bool Real>
+template<int L,bool Packed,bool Mirror,bool Real,bool Classified=false>
 KPM_AVX512_TARGET void wide_single(const Matrix& h,int n,int first,int last,const double* input,
     double* previous,double alpha,double beta,double* inner,double* norm) {
-  wide_rows<L,1,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm,0,0);
+  wide_rows<L,1,Packed,Mirror,Real,Classified>(h,n,first,last,input,previous,alpha,beta,inner,norm,0,0);
 }
-template<int L,bool Packed,bool Mirror,bool Real>
+template<int L,bool Packed,bool Mirror,bool Real,bool Classified=false>
 KPM_AVX512_TARGET void wide_pair(const Matrix& h,int n,int first,int last,const double* input,
     double* previous,double alpha,double beta,double* inner,double* norm,
     std::size_t vector_stride,std::size_t partial_stride) {
-  wide_rows<L,2,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm,
+  wide_rows<L,2,Packed,Mirror,Real,Classified>(h,n,first,last,input,previous,alpha,beta,inner,norm,
       vector_stride,partial_stride);
 }
 // Four SIMD probe groups reuse one H/index traversal. This is only an
 // autotuned candidate; scalar/pair tails keep every remaining probe.
-template<int L,bool Packed,bool Mirror,bool Real>
+template<int L,bool Packed,bool Mirror,bool Real,bool Classified=false>
 KPM_AVX512_TARGET void wide_quad(const Matrix& h,int n,int first,int last,const double* input,
     double* previous,double alpha,double beta,double* inner,double* norm,
     std::size_t vector_stride,std::size_t partial_stride) {
-  wide_rows<L,4,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm,
+  wide_rows<L,4,Packed,Mirror,Real,Classified>(h,n,first,last,input,previous,alpha,beta,inner,norm,
       vector_stride,partial_stride);
 }
 #endif
@@ -305,13 +450,15 @@ using RowKernel=void(*)(const Matrix&,int,int,int,const double*,double*,double,d
 using PairKernel=void(*)(const Matrix&,int,int,int,const double*,double*,double,double,double*,double*,
     std::size_t,std::size_t);
 struct CpuPlan {
-  Matrix h;int n,lanes;bool real=false,guard_fallback=false,use_pair=true,wide=false,use_quad=false;
+  Matrix h;int n,lanes;bool real=false,guard_fallback=false,use_pair=true,wide=false,use_quad=false,classified=false;
+  std::vector<int> cuts,class_columns;
+  std::vector<double> class_real,class_imag;
   RowKernel single=nullptr,reference=nullptr,base_single=nullptr,wide_single=nullptr;
   PairKernel pair=nullptr,base_pair=nullptr,wide_pair=nullptr,wide_quad=nullptr;
   void reference_fallback() {
     single=base_single=reference;pair=base_pair=nullptr;
     wide_single=nullptr;wide_pair=nullptr;wide_quad=nullptr;wide=false;use_quad=false;
-    real=false;guard_fallback=true;
+    real=false;classified=false;guard_fallback=true;
   }
   int group_width() const {
     return use_quad && wide_quad?4:(use_pair && pair?2:1);
@@ -331,22 +478,22 @@ struct CpuPlan {
         inner+static_cast<std::size_t>(b)*partial_stride,norm+static_cast<std::size_t>(b)*partial_stride);
   }
 };
-template<int L,bool Packed,bool Mirror,bool Real>
+template<int L,bool Packed,bool Mirror,bool Real,bool Classified=false>
 void bind_plan(CpuPlan& p) {
 #ifdef KPM_CPU_AVX2
   if(avx2_available()){
-    p.single=&avx2_rows<L,Packed,Mirror,Real>;
+    p.single=&avx2_rows<L,Packed,Mirror,Real,Classified>;
     p.reference=&avx2_rows<L,Packed,Mirror,false>;
-    p.pair=&paired_rows<L,Packed,Mirror,Real>;
+    p.pair=&paired_rows<L,Packed,Mirror,Real,Classified>;
     if(avx512_available()) {
-      p.wide_single=&wide_single<L,Packed,Mirror,Real>;
-      p.wide_pair=&wide_pair<L,Packed,Mirror,Real>;
-      p.wide_quad=&wide_quad<L,Packed,Mirror,Real>;
+      p.wide_single=&wide_single<L,Packed,Mirror,Real,Classified>;
+      p.wide_pair=&wide_pair<L,Packed,Mirror,Real,Classified>;
+      p.wide_quad=&wide_quad<L,Packed,Mirror,Real,Classified>;
     }
     return;
   }
 #endif
-  p.single=&portable_rows<L,Packed,Mirror,Real>;
+  p.single=&portable_rows<L,Packed,Mirror,Real,Classified>;
   p.reference=&portable_rows<L,Packed,Mirror,false>;
 }
 template<int L,bool Real>
@@ -382,7 +529,7 @@ extern "C" void kpm_cpu_scalar_rows(int n,int lanes,int first,int last,const int
     double alpha,double beta,double* inner,double* norm) {
   Matrix h{row,col,static_cast<const int*>(mr),static_cast<const int*>(mc),static_cast<const int*>(me),
       static_cast<const int*>(pr),static_cast<const int*>(pc),static_cast<const double*>(values),diagonal,
-      static_cast<const double*>(hr),static_cast<const double*>(hi)};
+      static_cast<const double*>(hr),static_cast<const double*>(hi),nullptr};
   if(lanes==8)dispatch<8>(h,n,first-1,last,input,previous,alpha,beta,inner,norm);
   else dispatch<4>(h,n,first-1,last,input,previous,alpha,beta,inner,norm);
 }
@@ -394,8 +541,17 @@ extern "C" void* kpm_cpu_plan_create(int n,int lanes,const int* row,const int* c
     std::unique_ptr<CpuPlan> p(new CpuPlan);
     p->h={row,col,static_cast<const int*>(mr),static_cast<const int*>(mc),static_cast<const int*>(me),
         static_cast<const int*>(pr),static_cast<const int*>(pc),static_cast<const double*>(values),diagonal,
-        static_cast<const double*>(hr),static_cast<const double*>(hi)};
+        static_cast<const double*>(hr),static_cast<const double*>(hi),nullptr};
     p->n=n;p->lanes=lanes;p->real=true;
+    if(!pr) {
+      std::int64_t count[4]{};
+      for(int e=0;e<row[n]-1;++e) {
+        const double re=p->h.values[2*static_cast<std::size_t>(e)];
+        const double im=p->h.values[2*static_cast<std::size_t>(e)+1];
+        ++count[re==0?(im==0?3:1):(im==0?0:2)];
+      }
+      kpm_profile_cpu_coefficients(count[0],count[1],count[2],count[3]);
+    }
     const auto entries=static_cast<std::size_t>((p->h.pr?p->h.pr[n]:row[n])-1);
     for(std::size_t e=0;e<entries;++e)
       if((p->h.pr?p->h.im[e]:p->h.values[2*e+1])!=0){p->real=false;break;}
@@ -404,6 +560,49 @@ extern "C" void* kpm_cpu_plan_create(int n,int lanes,const int* row,const int* c
     p->base_single=p->single;p->base_pair=p->pair;
     return p.release();
   }catch(...){return nullptr;}
+}
+// Own a separately permuted copy. Both original CSR and the ordinary packed
+// candidate retain their traversal order, including when classification loses.
+extern "C" void* kpm_cpu_plan_classified(void* packed,std::int64_t reserved) {
+  if(!packed)return nullptr;
+  auto& base=*static_cast<CpuPlan*>(packed);
+  if(!base.h.pr || base.real)return nullptr; // global real-H kernel already saves these operations
+  bool useful=false;
+  for(int e=0;e<base.h.pr[base.n]-1;++e)
+    if(base.h.re[e]==0 || base.h.im[e]==0){useful=true;break;}
+  if(!useful)return nullptr;
+  const auto entries=static_cast<std::size_t>(base.h.pr[base.n]-1);
+  // Existing pack + classified copy + boundaries share the optional pack cap.
+  const auto bytes=entries*40+(static_cast<std::size_t>(base.n)+1)*4+static_cast<std::size_t>(base.n)*12;
+  if(bytes>static_cast<std::size_t>(kpm_cpu_pack_budget(reserved)))return nullptr;
+  try {
+    std::unique_ptr<CpuPlan> p(new CpuPlan);
+    p->h=base.h;p->n=base.n;p->lanes=base.lanes;p->classified=true;
+    p->cuts.resize(static_cast<std::size_t>(base.n)*3);
+    p->class_columns.assign(base.h.pc,base.h.pc+entries);
+    p->class_real.assign(base.h.re,base.h.re+entries);
+    p->class_imag.assign(base.h.im,base.h.im+entries);
+    auto* columns=p->class_columns.data();
+    auto* re=p->class_real.data();
+    auto* im=p->class_imag.data();
+    p->h.pc=columns;p->h.re=re;p->h.im=im;
+    const auto kind=[&](int e){return re[e]==0?(im[e]==0?3:1):(im[e]==0?0:2);};
+    for(int row=0;row<base.n;++row) {
+      int next=base.h.pr[row]-1;
+      const int end=base.h.pr[row+1]-1;
+      for(int type=0;type<3;++type) {
+        for(int e=next;e<end;++e)if(kind(e)==type) {
+          std::swap(columns[e],columns[next]);std::swap(re[e],re[next]);std::swap(im[e],im[next]);++next;
+        }
+        p->cuts[3*static_cast<std::size_t>(row)+type]=next+1;
+      }
+    }
+    p->h.cuts=p->cuts.data();
+    if(p->lanes==8)bind_plan<8,true,false,false,true>(*p);
+    else bind_plan<4,true,false,false,true>(*p);
+    p->base_single=p->single;p->base_pair=p->pair;
+    return p.release();
+  }catch(...){return nullptr;} // Optional classification never removes the base plan.
 }
 extern "C" void kpm_cpu_plan_destroy(void* plan){delete static_cast<CpuPlan*>(plan);}
 extern "C" void kpm_cpu_plan_rows(void* plan,int first,int last,int blocks,int partial_stride,
@@ -451,7 +650,7 @@ extern "C" void kpm_cpu_plan_pair(void* plan,int enabled) {
 extern "C" int kpm_cpu_plan_flags(void* plan) {
   if(!plan)return 0;
   const auto& p=*static_cast<const CpuPlan*>(plan);
-  return (p.real?1:0)+(p.pair && p.use_pair?2:0)+(p.guard_fallback?4:0)+(p.wide?8:0)+(p.use_quad && p.wide_quad?16:0);
+  return (p.real?1:0)+(p.pair && p.use_pair?2:0)+(p.guard_fallback?4:0)+(p.wide?8:0)+(p.use_quad && p.wide_quad?16:0)+(p.classified?32:0);
 }
 
 // Called by the K controller; helpers only touch disjoint row/probe outputs.
@@ -501,4 +700,121 @@ extern "C" void kpm_cpu_pool_zero(int n,int lanes,int tiles,const int* first,con
   auto* pool=kpm::cpu_tasks::context().pool;
   if(pool)pool->rows(count,run,&work,1);
   else for(std::size_t i=0;i<count;++i)run(&work,i);
+}
+
+// A linear dependency is insufficient for moment reuse: cross moments would
+// also be needed. We share only actual q0 vectors equal modulo a Z4 phase.
+extern "C" int kpm_cpu_unique_probes(int n,int lanes,int width,int orders,double* vectors,int* owners) {
+  const double began=kpm_wall_seconds();
+  for(int p=0;p<width;++p)owners[p]=p;
+  int result=width;
+  if(width>1 && orders>=128)try {
+    const auto reduce=[&]() -> int {
+      const auto bucket_count=2*static_cast<std::size_t>(width)+1;
+      std::vector<std::uint64_t> hashes(width);
+      std::vector<int> rotations(width),head(bucket_count,-1),next(width,-1),representative(width);
+      const auto plane=static_cast<std::size_t>(n)*lanes;
+      const auto offset=[&](int p,int row) {
+        return static_cast<std::size_t>(p/lanes)*plane*4+static_cast<std::size_t>(row)*lanes+p%lanes;
+      };
+      struct Value {double re,im;};
+      const auto canonical=[](double re,double im,int rotation) {
+        Value v;
+        if(rotation==0)v={re,im};
+        else if(rotation==1)v={im,-re};
+        else if(rotation==2)v={-re,-im};
+        else v={-im,re};
+        if(v.re==0)v.re=0;
+        if(v.im==0)v.im=0;
+        return v;
+      };
+      // Allocate and compare before moving any vector. Failures leave q0 intact.
+      for(int p=0;p<width;++p) {
+        int rotation=0,pivot=n;
+        for(int row=0;row<n;++row) {
+          const auto pos=offset(p,row);
+          const double re=vectors[pos],im=vectors[pos+plane];
+          if(!std::isfinite(re) || !std::isfinite(im))return width;
+          if(re!=0 || im!=0) {
+            pivot=row;
+            rotation=re>0 && im>=0?0:(re<=0 && im>0?1:(re<0 && im<=0?2:3));
+            break;
+          }
+        }
+        rotations[p]=rotation;
+        // Cheap rejection fingerprint; exact full-vector comparison below
+        // is the proof. Typical distinct projectors do not require O(n) hashing.
+        std::uint64_t hash=14695981039346656037ULL^static_cast<std::uint64_t>(pivot);
+        const int samples=std::min(n,32);
+        for(int sample=0;sample<samples;++sample) {
+          const int row=samples==1?0:static_cast<int>(static_cast<std::size_t>(sample)*(n-1)/(samples-1));
+          const auto pos=offset(p,row);
+          const double re=vectors[pos],im=vectors[pos+plane];
+          if(!std::isfinite(re) || !std::isfinite(im))return width;
+          const auto v=canonical(re,im,rotation);
+          std::uint64_t r=0,i=0;
+          std::memcpy(&r,&v.re,sizeof(r));std::memcpy(&i,&v.im,sizeof(i));
+          hash=(hash^r)*1099511628211ULL;hash=(hash^i)*1099511628211ULL;
+        }
+        hashes[p]=hash;
+      }
+      int unique=0;
+      std::uint64_t compared=0;
+      const auto comparison_budget=4*static_cast<std::uint64_t>(n)*width;
+      for(int p=0;p<width;++p) {
+        const auto bucket=hashes[p]%bucket_count;
+        int found=-1;
+        for(int candidate=head[bucket];candidate>=0;candidate=next[candidate]) {
+          const int q=representative[candidate];
+          if(hashes[p]!=hashes[q])continue;
+          bool same=true;
+          for(int row=0;row<n;++row) {
+            // Adversarial fingerprint collisions must not turn this optional
+            // scan into quadratic work. No q0 has been moved at this point.
+            if(++compared>comparison_budget) {
+              for(int i=0;i<width;++i)owners[i]=i;
+              return width;
+            }
+            const auto a=offset(p,row),b=offset(q,row);
+            const auto x=canonical(vectors[a],vectors[a+plane],rotations[p]);
+            const auto y=canonical(vectors[b],vectors[b+plane],rotations[q]);
+            if(!std::isfinite(x.re) || !std::isfinite(x.im) ||
+                !std::isfinite(y.re) || !std::isfinite(y.im) ||
+                x.re!=y.re || x.im!=y.im){same=false;break;}
+          }
+          if(same){found=candidate;break;} // hash matches always get a full comparison
+        }
+        if(found<0) {
+          found=unique++;representative[found]=p;
+          next[found]=head[bucket];head[bucket]=found;
+        }
+        owners[p]=found;
+      }
+      if(unique==width)return unique;
+      // Increasing representative indices make forward compaction safe.
+      for(int p=0;p<unique;++p)if(representative[p]!=p)
+        for(int row=0;row<n;++row) {
+          const auto from=offset(representative[p],row),to=offset(p,row);
+          const double re=vectors[from],im=vectors[from+plane];
+          vectors[to]=re;vectors[to+plane]=im;
+        }
+      const int padded=lanes*(1+(unique-1)/lanes);
+      for(int p=unique;p<padded;++p)for(int row=0;row<n;++row) {
+        const auto pos=offset(p,row);vectors[pos]=vectors[pos+plane]=0;
+      }
+      return unique;
+    };
+    result=reduce();
+  }catch(...) {
+    // All potentially throwing work precedes q0 compaction.
+    for(int p=0;p<width;++p)owners[p]=p;
+  }
+  kpm_profile_cpu_probe_reuse(width,result,kpm_wall_seconds()-began);
+  return result;
+}
+extern "C" void kpm_cpu_expand_probes(int orders,int width,const int* owners,double* moments) {
+  // owner[p] <= p: descending expansion preserves every unread source column.
+  for(int p=width-1;p>=0;--p)if(owners[p]!=p)
+    std::copy_n(moments+static_cast<std::size_t>(owners[p])*orders,orders,
+        moments+static_cast<std::size_t>(p)*orders);
 }

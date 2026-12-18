@@ -909,11 +909,12 @@ contains
   ! shuffles and runtime-width loops in the sparse inner product.
   recursive subroutine compute_soa(allocation_status)
     integer, intent(out) :: allocation_status
-    integer :: lanes, max_blocks, blocks, capacity, width, first_probe
+    integer :: lanes, max_blocks, blocks, capacity, width, first_probe, requested_width
     integer :: tile, block, step, current, previous, spare, slot, lane, probe, active, actual_workers, trial
     integer :: layout_reason, guard_status, mode, chosen_mode
-    logical :: packed_mode
-    real(c_double) :: mode_time(10), mode_error(10)
+    logical :: packed_mode, classified_mode, wide_mode
+    integer :: mode_groups
+    real(c_double) :: mode_time(15), mode_error(15)
     integer(c_int64_t) :: lane_bytes, reserved
     real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start
     real(c_double) :: stage_start,init_seconds,tune_seconds,reduce_seconds,collect_seconds
@@ -921,9 +922,10 @@ contains
     real(c_double), allocatable, target :: work(:, :, :, :, :), probe_moments(:, :)
     real(c_double), allocatable, target :: inner(:, :, :, :), squared(:, :, :, :)
     integer(c_int64_t), allocatable :: probe_seeds(:)
+    integer(c_int), allocatable :: probe_owners(:)
     integer(c_int), allocatable, target :: packed_rows(:), packed_columns(:)
     real(c_double), allocatable, target :: packed_real(:), packed_imag(:)
-    type(c_ptr) :: mr, mc, me, pr, pc, hr, hi, direct_plan, packed_plan, active_plan
+    type(c_ptr) :: mr, mc, me, pr, pc, hr, hi, direct_plan, packed_plan, classified_plan, active_plan
     interface
       function kpm_cpu_plan_create(n,lanes,rows,cols,vals,diag,mr,mc,me,pr,pc,hr,hi) result(plan) bind(C)
         import c_int,c_double,c_double_complex,c_ptr
@@ -946,6 +948,25 @@ contains
         integer(c_int),value :: tiles,blocks
         integer(c_int),intent(in) :: first(*),last(*)
         real(c_double),value :: alpha,beta
+      end subroutine
+      function kpm_cpu_plan_classified(plan,reserved) result(classified) bind(C)
+        import c_ptr,c_int64_t
+        type(c_ptr),value :: plan
+        integer(c_int64_t),value :: reserved
+        type(c_ptr) :: classified
+      end function
+      function kpm_cpu_unique_probes(n,lanes,width,orders,vectors,owners) result(unique) bind(C)
+        import c_ptr,c_int
+        integer(c_int),value :: n,lanes,width,orders
+        type(c_ptr),value :: vectors
+        integer(c_int),intent(out) :: owners(*)
+        integer(c_int) :: unique
+      end function
+      subroutine kpm_cpu_expand_probes(orders,width,owners,moments) bind(C)
+        import c_int,c_double
+        integer(c_int),value :: orders,width
+        integer(c_int),intent(in) :: owners(*)
+        real(c_double),intent(inout) :: moments(*)
       end subroutine
       subroutine kpm_cpu_plan_destroy(plan) bind(C)
         import c_ptr
@@ -1014,8 +1035,9 @@ contains
     end if
     call balance_row_tiles(allocation_status)
     if (allocation_status /= 0) return
-    ! Two complex vectors, moments, double-buffered row reductions and seeds.
-    lane_bytes = 32_c_int64_t * n + 8_c_int64_t * num_moments + 32_c_int64_t * num_tiles + 8
+    ! Two complex vectors, moments, double-buffered reductions, seeds,
+    ! owners and bounded per-lane probe-equivalence metadata.
+    lane_bytes = 32_c_int64_t * n + 8_c_int64_t * num_moments + 32_c_int64_t * num_tiles + 40
     lanes = merge(8, 4, total_probes >= 16)
     if (lane_bytes * lanes > effective_cpu_workspace) lanes = 4
     max_blocks = int(min(int(1 + (total_probes - 1) / lanes, c_int64_t), &
@@ -1028,7 +1050,7 @@ contains
     reserved = lane_bytes * capacity
     allocate(work(lanes, n, 2, 2, max_blocks), probe_moments(0:num_moments-1, capacity), &
         inner(lanes, num_tiles, max_blocks, 2), squared(lanes, num_tiles, max_blocks, 2), &
-        probe_seeds(capacity), stat=allocation_status)
+        probe_seeds(capacity), probe_owners(capacity), stat=allocation_status)
     if (allocation_status /= 0) return
     pack_start = kpm_wall_seconds()
     call pack_cpu_rows(reserved, packed_rows, packed_columns, packed_real, packed_imag)
@@ -1057,6 +1079,10 @@ contains
         pr = c_null_ptr; pc = c_null_ptr; hr = c_null_ptr; hi = c_null_ptr
       end if
     end if
+    pack_start = kpm_wall_seconds()
+    classified_plan = c_null_ptr
+    if (num_moments >= 512) classified_plan = kpm_cpu_plan_classified(packed_plan,reserved)
+    packed_seconds = packed_seconds + kpm_wall_seconds() - pack_start
     active_plan = direct_plan
     actual_workers = 1; layout_reason = 0
     compute_start = kpm_wall_seconds()
@@ -1064,6 +1090,7 @@ contains
     first_probe = 1
     do
       width = min(capacity, total_probes - first_probe + 1)
+      requested_width = width
       blocks = 1 + (width - 1) / lanes
       stage_start = kpm_wall_seconds()
       call prepare_batch(first_probe, width, probe_seeds(1:width))
@@ -1073,10 +1100,12 @@ contains
 !$omp     lanes,blocks,width,first_probe,num_tiles,tile_begin,tile_end,row_workers,n, &
 !$omp     num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi,row_ptr,column,values,diagonal,actual_workers, &
 !$omp     packed_rows,packed_columns,packed_real,packed_imag,trial_start,layout_error,layout_reason,nnz, &
-!$omp     direct_plan,packed_plan,active_plan,max_blocks,chosen_mode,mode_time,mode_error,pool_threads, &
+!$omp     direct_plan,packed_plan,classified_plan,active_plan,max_blocks,chosen_mode, &
+!$omp     mode_time,mode_error,pool_threads, &
+!$omp     requested_width,probe_owners, &
 !$omp     stage_start,init_seconds,tune_seconds,reduce_seconds) &
 !$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta, &
-!$omp     trial,guard_status,mode,packed_mode) &
+!$omp     trial,guard_status,mode,packed_mode,classified_mode,wide_mode,mode_groups) &
 !$omp     num_threads(row_workers) if(row_workers > 1)
 !$omp single
 !$    actual_workers = omp_get_num_threads()
@@ -1103,6 +1132,11 @@ contains
       end do
 !$omp end do
 !$omp master
+      width = kpm_cpu_unique_probes(n,lanes,requested_width,num_moments,c_loc(work(1,1,1,1,1)),probe_owners)
+      blocks = 1 + (width - 1) / lanes
+!$omp end master
+!$omp barrier
+!$omp master
       init_seconds = init_seconds + kpm_wall_seconds() - stage_start
       stage_start = kpm_wall_seconds()
 !$omp end master
@@ -1116,18 +1150,19 @@ contains
       end if
       ! Joint operator-plan comparison, with no row-team resizing.
       if (first_probe == 1 .and. num_moments >= 512) then
-        ! Modes 1..4: base ISA; 5..8: AVX-512 single/pair.
-        ! Modes 9/10: AVX-512 four-group direct/packed, when enough blocks fit.
-        do trial = 1, 20
+        ! Modes 1..10 retain original layouts/ISAs/groups; 11..15 add
+        ! coefficient-classified packed kernels. Unsupported modes are skipped.
+        do trial = 1, 30
           mode = trial
-          if (trial > 10) mode = 21 - trial
-          packed_mode = mod(mode-1,4) >= 2
-          if (mode > 8) packed_mode = mode == 10
+          if (trial > 15) mode = 31 - trial
+          call decode_cpu_mode(mode,packed_mode,classified_mode,wide_mode,mode_groups)
           if (packed_mode .and. .not. c_associated(packed_plan)) cycle
-          if (mode <= 8 .and. mod(mode,2) == 0 .and. blocks < 2) cycle
-          if (mode > 8 .and. blocks < 4) cycle
-          if (mode > 4) then
-            if (packed_mode) then
+          if (classified_mode .and. .not. c_associated(classified_plan)) cycle
+          if (blocks < mode_groups) cycle
+          if (wide_mode) then
+            if (classified_mode) then
+              if (kpm_cpu_plan_wide_available(classified_plan) == 0) cycle
+            else if (packed_mode) then
               if (kpm_cpu_plan_wide_available(packed_plan) == 0) cycle
             else
               if (kpm_cpu_plan_wide_available(direct_plan) == 0) cycle
@@ -1136,8 +1171,9 @@ contains
 !$omp master
           active_plan = direct_plan
           if (packed_mode) active_plan = packed_plan
-          call kpm_cpu_plan_isa(active_plan,merge(1,0,mode>4))
-          call kpm_cpu_plan_groups(active_plan,merge(4,1+mod(mode-1,2),mode>8))
+          if (classified_mode) active_plan = classified_plan
+          call kpm_cpu_plan_isa(active_plan,merge(1,0,wide_mode))
+          call kpm_cpu_plan_groups(active_plan,mode_groups)
           layout_error = 0.0_c_double
           trial_start = kpm_wall_seconds()
 !$omp end master
@@ -1184,16 +1220,16 @@ contains
         end do
 !$omp master
         chosen_mode = 1
-        do mode = 2, 10
+        do mode = 2, 15
           if (mode_error(mode) <= 1.0e-10_c_double .and. &
               mode_time(mode) < 0.97_c_double*mode_time(chosen_mode)) chosen_mode = mode
         end do
+        call decode_cpu_mode(chosen_mode,packed_mode,classified_mode,wide_mode,mode_groups)
         active_plan = direct_plan
-        packed_mode = mod(chosen_mode-1,4) >= 2
-        if (chosen_mode > 8) packed_mode = chosen_mode == 10
         if (packed_mode) active_plan = packed_plan
-        call kpm_cpu_plan_isa(active_plan,merge(1,0,chosen_mode>4))
-        call kpm_cpu_plan_groups(active_plan,merge(4,1+mod(chosen_mode-1,2),chosen_mode>8))
+        if (classified_mode) active_plan = classified_plan
+        call kpm_cpu_plan_isa(active_plan,merge(1,0,wide_mode))
+        call kpm_cpu_plan_groups(active_plan,mode_groups)
         ! Independently recheck the selected ISA/pair against the complex
         ! reference before recurrence. q0 is unchanged; previous is disposable.
         guard_status = kpm_cpu_plan_validate(active_plan,blocks,c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)))
@@ -1203,9 +1239,13 @@ contains
             layout_reason = 2
             if (min(mode_error(3),mode_error(4),mode_error(7),mode_error(8),mode_error(10)) > &
                 1.0e-10_c_double) layout_reason = 3
+            call kpm_cpu_plan_destroy(classified_plan); classified_plan = c_null_ptr
             call kpm_cpu_plan_destroy(packed_plan); packed_plan = c_null_ptr
             deallocate(packed_rows,packed_columns,packed_real,packed_imag)
           end if
+        end if
+        if (.not. classified_mode) then
+          call kpm_cpu_plan_destroy(classified_plan); classified_plan = c_null_ptr
         end if
 !$omp end master
 !$omp barrier
@@ -1247,6 +1287,8 @@ contains
       end do
 !$omp end parallel
       stage_start = kpm_wall_seconds()
+      call kpm_cpu_expand_probes(num_moments,requested_width,probe_owners,probe_moments)
+      width = requested_width
       call accumulate_batch(first_probe, width, probe_moments(:, 1:width))
       collect_seconds = collect_seconds + kpm_wall_seconds() - stage_start
       if (width == total_probes - first_probe + 1) exit
@@ -1259,10 +1301,30 @@ contains
     if (max_blocks < 2) guard_status = iand(guard_status,not(2))
     if (max_blocks < 4) guard_status = iand(guard_status,not(16))
     call kpm_profile_cpu_layout(layout_reason,guard_status)
+    call kpm_cpu_plan_destroy(classified_plan)
     call kpm_cpu_plan_destroy(packed_plan)
     call kpm_cpu_plan_destroy(direct_plan)
   end subroutine compute_soa
 
+
+  pure subroutine decode_cpu_mode(mode,packed,classified,wide,groups)
+    integer, intent(in) :: mode
+    logical, intent(out) :: packed,classified,wide
+    integer, intent(out) :: groups
+    classified = mode > 10
+    if (classified) then
+      packed = .true.
+      wide = mode >= 13
+      groups = 1 + mod(mode-11,2)
+      if (mode == 15) groups = 4
+    else
+      packed = mod(mode-1,4) >= 2
+      if (mode > 8) packed = mode == 10
+      wide = mode > 4
+      groups = 1 + mod(mode-1,2)
+      if (mode > 8) groups = 4
+    end if
+  end subroutine decode_cpu_mode
 
   recursive subroutine reduce_soa(lanes,width,blocks,allocated_blocks,slot,step,inner,squared,result)
     integer, intent(in) :: lanes,width,blocks,allocated_blocks,slot,step

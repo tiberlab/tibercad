@@ -2356,9 +2356,9 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
           const std::size_t lanes=rhs>=16?8:4,padded=((rhs+lanes-1)/lanes)*lanes;
           const std::size_t tiles=std::min(n,std::max<std::size_t>(1,(n+2*nnz+16383)/16384));
           const std::size_t recurrence=std::min(cap,std::max(
-              padded*(32*n+8*static_cast<std::size_t>(_num_moments)+32*tiles+8),
+              padded*(32*n+8*static_cast<std::size_t>(_num_moments)+32*tiles+40),
               48*n*std::min<std::size_t>(16,rhs)));
-          const std::size_t packing=std::min(cap,40*nnz+4*(n+1));
+          const std::size_t packing=std::min(cap,80*nnz+4*(n+1)+12*n);
           // Raw replay copy, compacted/symbolic operators, actual padded RHS
           // workspace and optional pack; small K jobs do not reserve 512 MiB.
           const std::size_t task_bytes=raw_bytes+(n+1)*20+n*40+nnz*52+
