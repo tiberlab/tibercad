@@ -53,7 +53,7 @@ std::array<double,kpm::PhaseCount> times{};
 std::array<long long,kpm::CounterCount> counts{};
 bool active=false;
 long long cpu_pack_unavailable=0,cpu_pack_speed=0,cpu_pack_validation=0;
-long long cpu_real_calls=0,cpu_pair_calls=0,cpu_kernel_fallbacks=0,cpu_wide_calls=0;
+long long cpu_real_calls=0,cpu_pair_calls=0,cpu_kernel_fallbacks=0,cpu_wide_calls=0,cpu_quad_calls=0;
 std::string multi_gpu_reason;
 std::vector<std::string> scalar_notes;
 std::size_t omitted_scalar_notes=0;
@@ -272,7 +272,7 @@ extern "C" void kpm_profile_cpu_layout(int reason,int flags) {
   if(!active)return;
   cpu_pack_unavailable+=reason==0;cpu_pack_speed+=reason==2;cpu_pack_validation+=reason==3;
   cpu_real_calls+=(flags&1)!=0;cpu_pair_calls+=(flags&2)!=0;cpu_kernel_fallbacks+=(flags&4)!=0;
-  cpu_wide_calls+=(flags&8)!=0;
+  cpu_wide_calls+=(flags&8)!=0;cpu_quad_calls+=(flags&16)!=0;
 }
 extern "C" void kpm_profile_cpu_scalar(int lanes,int rhs,int threads,int packed,double packing,double recurrence) {
   kpm_profile_count(kpm::CpuScalarSimdCalls,1);
@@ -344,7 +344,7 @@ extern "C" void kpm_profile_reset() {
   kpm_profile_finish();
   std::lock_guard<std::mutex> lock(profile_mutex);
   cpu_pack_unavailable=cpu_pack_speed=cpu_pack_validation=0;
-  cpu_real_calls=cpu_pair_calls=cpu_kernel_fallbacks=cpu_wide_calls=0;
+  cpu_real_calls=cpu_pair_calls=cpu_kernel_fallbacks=cpu_wide_calls=cpu_quad_calls=0;
   times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;multi_gpu_notes.clear();k_queue_summaries.clear();omitted_multi_gpu_notes=0;active=true;
 }
 std::vector<std::string> kpm::timing_report() {
@@ -373,7 +373,8 @@ std::vector<std::string> kpm::timing_report() {
         <<"; model="<<cpu_model();
     result.push_back(s.str());
     std::ostringstream plan;plan<<"KPM CPU execution: real-H calls="<<cpu_real_calls
-        <<"; paired-probe calls="<<cpu_pair_calls<<"; AVX-512 calls="<<cpu_wide_calls
+        <<"; paired-probe calls="<<cpu_pair_calls<<"; quad-probe calls="<<cpu_quad_calls
+        <<"; AVX-512 calls="<<cpu_wide_calls
         <<"; guarded kernel fallbacks="<<cpu_kernel_fallbacks
         <<"; packed rejected speed/validation="<<cpu_pack_speed<<"/"<<cpu_pack_validation
         <<"; packing unavailable="<<cpu_pack_unavailable;

@@ -331,8 +331,9 @@ Row and probe tiling share matrix data and avoid repeating a complete
 moment loop and team synchronization for each small probe block.
 
 Runtime CPU detection keeps AVX2/FMA as the base implementation on supported
-x86 systems, with portable SIMD elsewhere. AVX-512F/FMA single/paired kernels
-are additional candidates only when runtime feature checks allow them.
+x86 systems, with portable SIMD elsewhere. AVX-512F/FMA single, paired and
+four-group kernels are additional candidates only when runtime feature
+checks allow them.
 They process all eight lanes in one register and retain paired dot/norm
 accumulators in registers across sparse rows. Four-lane batches use masked
 loads/stores without reading past their vector planes. AVX-512 is never
@@ -342,10 +343,11 @@ available host memory headroom; it includes padded vectors, moments,
 seeds and double-buffered row reductions. A bounded optional CSR pack
 splits real/imaginary matrix values and materializes conjugate mirror rows,
 avoiding indirect mirror-value gathers in every recurrence. For at least
-512 moments, up to sixteen first-step passes jointly compare direct/packed,
-single/paired and base/AVX-512 kernels in opposite-order rounds within the
-same team. Unsupported candidates and ineffective single-block pairing are
-skipped; CPUs without AVX-512 retain at most eight passes.
+512 moments, up to twenty first-step passes jointly compare direct/packed,
+one/two/four probe groups and base/AVX-512 kernels in opposite-order rounds
+within the same team. Four-group candidates require at least four resident
+SIMD blocks and AVX-512; unsupported candidates and ineffective grouping are
+skipped. CPUs without AVX-512 retain at most eight passes.
 For the shared pool, each submitted batch accumulates its own numeric
 worker elapsed time using the existing per-claim clocks. This is the score
 for kernel selection; time spent waiting for or helping a different K is
@@ -366,9 +368,15 @@ The requested row team remains persistent through initialization and
 recurrence. There is no separate row-team throughput pilot. Row tiles
 own every resident probe group, so one call advances the tile's entire
 probe batch. ISA and sparse layout dispatch are resolved once per operator.
-When selected, paired AVX2 or AVX-512 kernels advance two probe groups in
-the same CSR traversal, reusing column indices and H coefficients. Other supported CPUs retain
-the portable kernels with the same batch interface.
+When selected, paired AVX2/AVX-512 kernels advance two probe groups in the
+same CSR traversal; the AVX-512 four-group candidate shares H/index loads
+across four groups (up to 32 RHS with eight lanes). It reuses the same
+recurrence/partial buffers and adds no workspace. Remaining blocks use the
+pair and single kernels, so probe counts need not be multiples of four.
+Kernel grouping and worker count are independent. If the wider candidate
+fails the numerical guard or speed comparison, the existing candidates
+remain available. Other supported CPUs retain portable kernels with the
+same batch interface.
 
 An exactly real prepared Hamiltonian uses real-H kernels for both real
 and imaginary probe planes. This classification scans the actual values
@@ -380,9 +388,11 @@ the reference kernel. The requested probe streams and q0 remain intact.
 
 Moment reductions accumulate all lanes together through contiguous partial
 sums, shortening the serial master section while retaining tile order per
-probe. The CPU summary reports real-H, paired-probe and actually selected
-AVX-512 calls, guarded kernel fallbacks, the plan-scoring metric and the
-reasons for rejecting optional CSR packing.
+probe. The CPU summary reports real-H, paired-probe, quad-probe and actually
+selected AVX-512 calls, guarded kernel fallbacks, the plan-scoring metric and
+the reasons for rejecting optional CSR packing. Quad-probe calls are a
+subset of paired-probe calls (grouping of at least two blocks), and are also
+included in AVX-512 calls.
 
 ``cpu_parallel = probe`` keeps the original independent-probe path.
 Smaller jobs retain existing scheduling. Probe seeds, Hadamard cycles,

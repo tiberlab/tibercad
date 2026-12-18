@@ -912,7 +912,8 @@ contains
     integer :: lanes, max_blocks, blocks, capacity, width, first_probe
     integer :: tile, block, step, current, previous, spare, slot, lane, probe, active, actual_workers, trial
     integer :: layout_reason, guard_status, mode, chosen_mode
-    real(c_double) :: mode_time(8), mode_error(8)
+    logical :: packed_mode
+    real(c_double) :: mode_time(10), mode_error(10)
     integer(c_int64_t) :: lane_bytes, reserved
     real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start
     real(c_double) :: stage_start,init_seconds,tune_seconds,reduce_seconds,collect_seconds
@@ -976,6 +977,11 @@ contains
         import c_double
         real(c_double) :: seconds
       end function
+      subroutine kpm_cpu_plan_groups(plan,groups) bind(C)
+        import c_ptr,c_int
+        type(c_ptr),value :: plan
+        integer(c_int),value :: groups
+      end subroutine
       subroutine kpm_cpu_plan_pair(plan,enabled) bind(C)
         import c_ptr,c_int
         type(c_ptr),value :: plan
@@ -1069,7 +1075,8 @@ contains
 !$omp     packed_rows,packed_columns,packed_real,packed_imag,trial_start,layout_error,layout_reason,nnz, &
 !$omp     direct_plan,packed_plan,active_plan,max_blocks,chosen_mode,mode_time,mode_error,pool_threads, &
 !$omp     stage_start,init_seconds,tune_seconds,reduce_seconds) &
-!$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta,trial,guard_status,mode) &
+!$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta, &
+!$omp     trial,guard_status,mode,packed_mode) &
 !$omp     num_threads(row_workers) if(row_workers > 1)
 !$omp single
 !$    actual_workers = omp_get_num_threads()
@@ -1109,15 +1116,18 @@ contains
       end if
       ! Joint operator-plan comparison, with no row-team resizing.
       if (first_probe == 1 .and. num_moments >= 512) then
-        ! Modes 1..4: base ISA, 5..8: AVX-512. Each quartet compares
-        ! direct/packed and single/paired kernels. Unsupported modes are skipped.
-        do trial = 1, 16
+        ! Modes 1..4: base ISA; 5..8: AVX-512 single/pair.
+        ! Modes 9/10: AVX-512 four-group direct/packed, when enough blocks fit.
+        do trial = 1, 20
           mode = trial
-          if (trial > 8) mode = 17 - trial
-          if (mod(mode-1,4) >= 2 .and. .not. c_associated(packed_plan)) cycle
-          if (mod(mode,2) == 0 .and. blocks < 2) cycle
+          if (trial > 10) mode = 21 - trial
+          packed_mode = mod(mode-1,4) >= 2
+          if (mode > 8) packed_mode = mode == 10
+          if (packed_mode .and. .not. c_associated(packed_plan)) cycle
+          if (mode <= 8 .and. mod(mode,2) == 0 .and. blocks < 2) cycle
+          if (mode > 8 .and. blocks < 4) cycle
           if (mode > 4) then
-            if (mod(mode-1,4) >= 2) then
+            if (packed_mode) then
               if (kpm_cpu_plan_wide_available(packed_plan) == 0) cycle
             else
               if (kpm_cpu_plan_wide_available(direct_plan) == 0) cycle
@@ -1125,9 +1135,9 @@ contains
           end if
 !$omp master
           active_plan = direct_plan
-          if (mod(mode-1,4) >= 2) active_plan = packed_plan
+          if (packed_mode) active_plan = packed_plan
           call kpm_cpu_plan_isa(active_plan,merge(1,0,mode>4))
-          call kpm_cpu_plan_pair(active_plan,merge(1,0,mod(mode,2)==0))
+          call kpm_cpu_plan_groups(active_plan,merge(4,1+mod(mode-1,2),mode>8))
           layout_error = 0.0_c_double
           trial_start = kpm_wall_seconds()
 !$omp end master
@@ -1174,22 +1184,25 @@ contains
         end do
 !$omp master
         chosen_mode = 1
-        do mode = 2, 8
+        do mode = 2, 10
           if (mode_error(mode) <= 1.0e-10_c_double .and. &
               mode_time(mode) < 0.97_c_double*mode_time(chosen_mode)) chosen_mode = mode
         end do
         active_plan = direct_plan
-        if (mod(chosen_mode-1,4) >= 2) active_plan = packed_plan
+        packed_mode = mod(chosen_mode-1,4) >= 2
+        if (chosen_mode > 8) packed_mode = chosen_mode == 10
+        if (packed_mode) active_plan = packed_plan
         call kpm_cpu_plan_isa(active_plan,merge(1,0,chosen_mode>4))
-        call kpm_cpu_plan_pair(active_plan,merge(1,0,mod(chosen_mode,2)==0))
+        call kpm_cpu_plan_groups(active_plan,merge(4,1+mod(chosen_mode-1,2),chosen_mode>8))
         ! Independently recheck the selected ISA/pair against the complex
         ! reference before recurrence. q0 is unchanged; previous is disposable.
         guard_status = kpm_cpu_plan_validate(active_plan,blocks,c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)))
         if (c_associated(packed_plan)) then
           layout_reason = 1
-          if (mod(chosen_mode-1,4) < 2) then
+          if (.not. packed_mode) then
             layout_reason = 2
-            if (min(mode_error(3),mode_error(4),mode_error(7),mode_error(8)) > 1.0e-10_c_double) layout_reason = 3
+            if (min(mode_error(3),mode_error(4),mode_error(7),mode_error(8),mode_error(10)) > &
+                1.0e-10_c_double) layout_reason = 3
             call kpm_cpu_plan_destroy(packed_plan); packed_plan = c_null_ptr
             deallocate(packed_rows,packed_columns,packed_real,packed_imag)
           end if
@@ -1244,6 +1257,7 @@ contains
     call kpm_profile_cpu_stages(init_seconds,tune_seconds,reduce_seconds,collect_seconds)
     guard_status = kpm_cpu_plan_flags(active_plan)
     if (max_blocks < 2) guard_status = iand(guard_status,not(2))
+    if (max_blocks < 4) guard_status = iand(guard_status,not(16))
     call kpm_profile_cpu_layout(layout_reason,guard_status)
     call kpm_cpu_plan_destroy(packed_plan)
     call kpm_cpu_plan_destroy(direct_plan)

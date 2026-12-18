@@ -291,23 +291,39 @@ KPM_AVX512_TARGET void wide_pair(const Matrix& h,int n,int first,int last,const 
   wide_rows<L,2,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm,
       vector_stride,partial_stride);
 }
+// Four SIMD probe groups reuse one H/index traversal. This is only an
+// autotuned candidate; scalar/pair tails keep every remaining probe.
+template<int L,bool Packed,bool Mirror,bool Real>
+KPM_AVX512_TARGET void wide_quad(const Matrix& h,int n,int first,int last,const double* input,
+    double* previous,double alpha,double beta,double* inner,double* norm,
+    std::size_t vector_stride,std::size_t partial_stride) {
+  wide_rows<L,4,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm,
+      vector_stride,partial_stride);
+}
 #endif
 using RowKernel=void(*)(const Matrix&,int,int,int,const double*,double*,double,double,double*,double*);
 using PairKernel=void(*)(const Matrix&,int,int,int,const double*,double*,double,double,double*,double*,
     std::size_t,std::size_t);
 struct CpuPlan {
-  Matrix h;int n,lanes;bool real=false,guard_fallback=false,use_pair=true,wide=false;
+  Matrix h;int n,lanes;bool real=false,guard_fallback=false,use_pair=true,wide=false,use_quad=false;
   RowKernel single=nullptr,reference=nullptr,base_single=nullptr,wide_single=nullptr;
-  PairKernel pair=nullptr,base_pair=nullptr,wide_pair=nullptr;
+  PairKernel pair=nullptr,base_pair=nullptr,wide_pair=nullptr,wide_quad=nullptr;
   void reference_fallback() {
     single=base_single=reference;pair=base_pair=nullptr;
-    wide_single=nullptr;wide_pair=nullptr;wide=false;
+    wide_single=nullptr;wide_pair=nullptr;wide_quad=nullptr;wide=false;use_quad=false;
     real=false;guard_fallback=true;
+  }
+  int group_width() const {
+    return use_quad && wide_quad?4:(use_pair && pair?2:1);
   }
   void advance(int first,int last,int blocks,int partial_stride,const double* input,double* previous,
       double alpha,double beta,double* inner,double* norm) const {
     const auto stride=static_cast<std::size_t>(n)*lanes*4;
     int b=0;
+    if(use_quad && wide_quad)for(;b+3<blocks;b+=4)wide_quad(h,n,first,last,
+        input+b*stride,previous+b*stride,alpha,beta,
+        inner+static_cast<std::size_t>(b)*partial_stride,norm+static_cast<std::size_t>(b)*partial_stride,
+        stride,partial_stride);
     if(pair && use_pair)for(;b+1<blocks;b+=2)pair(h,n,first,last,input+b*stride,previous+b*stride,alpha,beta,
         inner+static_cast<std::size_t>(b)*partial_stride,norm+static_cast<std::size_t>(b)*partial_stride,
         stride,partial_stride);
@@ -325,6 +341,7 @@ void bind_plan(CpuPlan& p) {
     if(avx512_available()) {
       p.wide_single=&wide_single<L,Packed,Mirror,Real>;
       p.wide_pair=&wide_pair<L,Packed,Mirror,Real>;
+      p.wide_quad=&wide_quad<L,Packed,Mirror,Real>;
     }
     return;
   }
@@ -419,16 +436,22 @@ extern "C" int kpm_cpu_plan_wide_available(void* plan) {
 extern "C" void kpm_cpu_plan_isa(void* plan,int wide) {
   auto& p=*static_cast<CpuPlan*>(plan);
   p.wide=wide && p.wide_single;
+  if(!p.wide)p.use_quad=false;
   p.single=p.wide?p.wide_single:p.base_single;
   p.pair=p.wide?p.wide_pair:p.base_pair;
 }
+extern "C" void kpm_cpu_plan_groups(void* plan,int groups) {
+  auto& p=*static_cast<CpuPlan*>(plan);
+  p.use_pair=groups>=2;
+  p.use_quad=groups>=4 && p.wide && p.wide_quad;
+}
 extern "C" void kpm_cpu_plan_pair(void* plan,int enabled) {
-  static_cast<CpuPlan*>(plan)->use_pair=enabled!=0;
+  kpm_cpu_plan_groups(plan,enabled?2:1);
 }
 extern "C" int kpm_cpu_plan_flags(void* plan) {
   if(!plan)return 0;
   const auto& p=*static_cast<const CpuPlan*>(plan);
-  return (p.real?1:0)+(p.pair && p.use_pair?2:0)+(p.guard_fallback?4:0)+(p.wide?8:0);
+  return (p.real?1:0)+(p.pair && p.use_pair?2:0)+(p.guard_fallback?4:0)+(p.wide?8:0)+(p.use_quad && p.wide_quad?16:0);
 }
 
 // Called by the K controller; helpers only touch disjoint row/probe outputs.
@@ -445,7 +468,7 @@ extern "C" void kpm_cpu_pool_rows(void* plan,int tiles,const int* first,const in
   struct Work {
     const CpuPlan& p;int tiles;const int *first,*last;int blocks,grain;
     const double* input;double* previous;double alpha,beta;double *inner,*norm;
-  } work{p,tiles,first,last,blocks,p.pair && p.use_pair?2:1,input,previous,alpha,beta,inner,norm};
+  } work{p,tiles,first,last,blocks,p.group_width(),input,previous,alpha,beta,inner,norm};
   const auto groups=(blocks+work.grain-1)/work.grain;
   const auto count=static_cast<std::size_t>(tiles)*groups;
   const auto run=[](void* data,std::size_t index) {
