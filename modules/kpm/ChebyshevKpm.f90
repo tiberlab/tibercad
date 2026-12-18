@@ -882,6 +882,8 @@ contains
     integer, intent(out) :: allocation_status
     integer :: lanes, max_blocks, blocks, capacity, width, first_probe
     integer :: tile, block, step, current, previous, spare, slot, lane, probe, active, actual_workers, trial
+    integer :: team_options(3), candidate, round, repeat, requested_workers, layout_reason
+    real(c_double) :: team_scores(3), pilot_start, pilot_elapsed, tuning_start, tuning_seconds
     integer(c_int64_t) :: lane_bytes, reserved
     real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start, direct_time, packed_time
     real(c_double) :: layout_error
@@ -905,6 +907,11 @@ contains
         real(c_double), intent(out) :: inner(lanes), squared(lanes)
         type(c_ptr), value :: mr, mc, me, pr, pc, hr, hi
         real(c_double), value :: alpha, beta
+      end subroutine
+      subroutine kpm_profile_cpu_plan(requested, selected, reason, reference, chosen, tuning) bind(C)
+        import c_int, c_double
+        integer(c_int), value :: requested, selected, reason
+        real(c_double), value :: reference, chosen, tuning
       end subroutine
       subroutine kpm_profile_cpu_scalar(lanes, rhs, threads, packed, packing, recurrence) bind(C)
         import c_int, c_double
@@ -950,6 +957,8 @@ contains
     end if
 
     actual_workers = 1
+    requested_workers = row_workers; tuning_seconds = 0.0_c_double; layout_reason = 0
+    team_scores = 0.0_c_double
     compute_start = kpm_wall_seconds()
     first_probe = 1
     do
@@ -961,7 +970,7 @@ contains
 !$omp parallel default(none) shared(work,probe_moments,probe_seeds,inner,squared, &
 !$omp     lanes,blocks,width,first_probe,num_tiles,tile_begin,tile_end,row_workers,n, &
 !$omp     num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi,row_ptr,column,values,diagonal,actual_workers, &
-!$omp     packed_rows,packed_columns,packed_real,packed_imag,direct_time,packed_time,trial_start,layout_error,nnz) &
+!$omp     packed_rows,packed_columns,packed_real,packed_imag,direct_time,packed_time,trial_start,layout_error,layout_reason,nnz) &
 !$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta,trial) &
 !$omp     num_threads(row_workers) if(row_workers > 1)
 !$omp single
@@ -1031,13 +1040,82 @@ contains
 !$omp barrier
         end do
 !$omp master
-        if (packed_time >= 0.97_c_double * direct_time .or. layout_error > 1.0e-10_c_double) then
+        layout_reason = 1
+        if (packed_time >= 0.97_c_double * direct_time) layout_reason = 2
+        if (layout_error > 1.0e-10_c_double) layout_reason = 3
+        if (layout_reason /= 1) then
           pr = c_null_ptr; pc = c_null_ptr; hr = c_null_ptr; hi = c_null_ptr
           deallocate(packed_rows,packed_columns,packed_real,packed_imag)
         end if
 !$omp end master
 !$omp barrier
       end if
+
+!$omp end parallel
+      ! Tune actual row teams, not nested teams inside the initialization
+      ! region. Repeat q0 -> H*q0 only; production replaces both moments and
+      ! the disposable previous buffer. Both seed streams and q0 stay intact.
+      if (first_probe == 1 .and. cpu_parallel == cpu_parallel_auto .and. &
+          requested_workers > 1 .and. num_moments >= 512) then
+        tuning_start = kpm_wall_seconds()
+        team_options = [requested_workers, max(1,requested_workers/2), max(1,requested_workers/4)]
+        team_scores = huge(1.0_c_double)
+        do round = 1, 2
+          do trial = 1, 3
+            candidate = trial
+            if (round == 2) candidate = 4 - trial
+            if (candidate > 1) then
+              if (any(team_options(1:candidate-1) == team_options(candidate))) cycle
+            end if
+!$omp parallel default(none) shared(work,probe_moments,inner,squared,lanes,blocks,width,num_tiles, &
+!$omp     tile_begin,tile_end,n,row_ptr,column,values,diagonal,mr,mc,me,pr,pc,hr,hi,nnz,max_blocks, &
+!$omp     team_options,candidate,pilot_start,trace_weight) &
+!$omp     private(repeat,tile,block,slot,lane,probe) num_threads(team_options(candidate))
+!$omp master
+            pilot_start = kpm_wall_seconds()
+!$omp end master
+!$omp barrier
+            do repeat = 1, 4
+              slot = 1 + mod(repeat-1,2)
+!$omp do collapse(2) schedule(static)
+              do tile = 1, num_tiles
+                do block = 1, blocks
+                  call kpm_cpu_scalar_rows(n, lanes, tile_begin(tile), tile_end(tile), row_ptr, column, values, diagonal, &
+                      mr, mc, me, pr, pc, hr, hi, work(1,1,1,1,block), work(1,1,1,2,block), &
+                      1.0_c_double, 0.0_c_double, inner(1,tile,block,slot), squared(1,tile,block,slot))
+                end do
+              end do
+!$omp end do
+!$omp master
+              call reduce_soa(lanes,width,blocks,max_blocks,slot,1,inner,squared,probe_moments)
+!$omp end master
+            end do
+!$omp end parallel
+            pilot_elapsed = (kpm_wall_seconds()-pilot_start)/4
+            team_scores(candidate) = min(team_scores(candidate),pilot_elapsed)
+          end do
+        end do
+        row_workers = requested_workers
+        pilot_elapsed = team_scores(1)
+        do candidate = 2, 3
+          if (team_scores(candidate) < 0.95_c_double*pilot_elapsed) then
+            row_workers = team_options(candidate); pilot_elapsed = team_scores(candidate)
+          end if
+        end do
+        tuning_seconds = kpm_wall_seconds()-tuning_start
+        call kpm_profile_cpu_plan(requested_workers,row_workers,layout_reason,team_scores(1), &
+            pilot_elapsed,tuning_seconds)
+      else if (first_probe == 1) then
+        call kpm_profile_cpu_plan(requested_workers,row_workers,layout_reason,0.0_c_double,0.0_c_double,0.0_c_double)
+      end if
+!$omp parallel default(none) shared(work,probe_moments,inner,squared,lanes,blocks,width,num_tiles, &
+!$omp     tile_begin,tile_end,row_workers,n,num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi, &
+!$omp     row_ptr,column,values,diagonal,nnz,actual_workers,max_blocks) &
+!$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,alpha,beta) &
+!$omp     num_threads(row_workers) if(row_workers > 1)
+!$omp single
+!$    actual_workers = omp_get_num_threads()
+!$omp end single
       current = 1; previous = 2; slot = 1
       alpha = 1.0_c_double; beta = 0.0_c_double
       do step = 1, num_moments / 2
@@ -1053,19 +1131,7 @@ contains
         end do
 !$omp end do
 !$omp master
-        do block = 1, blocks
-          do lane = 1, min(lanes, width - (block - 1) * lanes)
-            probe = (block - 1) * lanes + lane
-            if (step == 1) then
-              probe_moments(1, probe) = sum(inner(lane, :, block, slot))
-            else
-              probe_moments(2*step-1, probe) = 2.0_c_double * sum(inner(lane, :, block, slot)) - &
-                  probe_moments(1, probe)
-            end if
-            if (step <= (num_moments - 1) / 2) &
-                probe_moments(2*step, probe) = 2.0_c_double * sum(squared(lane, :, block, slot)) - trace_weight
-          end do
-        end do
+        call reduce_soa(lanes,width,blocks,max_blocks,slot,step,inner,squared,probe_moments)
 !$omp end master
         spare = previous; previous = current; current = spare
         slot = 3 - slot
@@ -1079,6 +1145,37 @@ contains
     call kpm_profile_cpu_scalar(lanes, min(capacity,total_probes), actual_workers, &
         merge(1,0,allocated(packed_rows)), packed_seconds, kpm_wall_seconds() - compute_start)
   end subroutine compute_soa
+
+
+  recursive subroutine reduce_soa(lanes,width,blocks,allocated_blocks,slot,step,inner,squared,result)
+    integer, intent(in) :: lanes,width,blocks,allocated_blocks,slot,step
+    real(c_double), intent(in) :: inner(lanes,num_tiles,allocated_blocks,2)
+    real(c_double), intent(in) :: squared(lanes,num_tiles,allocated_blocks,2)
+    real(c_double), intent(inout) :: result(0:num_moments-1,width)
+    real(c_double) :: dots(8),norms(8)
+    integer :: block,tile,lane,probe
+    do block = 1, blocks
+      dots = 0.0_c_double; norms = 0.0_c_double
+      ! Tile order per probe stays fixed, but SIMD lanes load contiguous
+      ! partial sums instead of walking each lane with a 4/8-double stride.
+      do tile = 1, num_tiles
+!$omp simd
+        do lane = 1, lanes
+          dots(lane) = dots(lane) + inner(lane,tile,block,slot)
+          norms(lane) = norms(lane) + squared(lane,tile,block,slot)
+        end do
+      end do
+      do lane = 1, min(lanes,width-(block-1)*lanes)
+        probe = (block-1)*lanes+lane
+        if(step == 1) then
+          result(1,probe) = dots(lane)
+        else
+          result(2*step-1,probe) = 2.0_c_double*dots(lane)-result(1,probe)
+        end if
+        if(step <= (num_moments-1)/2)result(2*step,probe) = 2.0_c_double*norms(lane)-trace_weight
+      end do
+    end do
+  end subroutine reduce_soa
 
   recursive subroutine initialize_soa(first_probe, width, lanes, seeds, vectors)
     integer, intent(in) :: first_probe, width, lanes

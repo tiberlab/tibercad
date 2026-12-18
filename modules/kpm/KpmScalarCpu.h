@@ -10,6 +10,7 @@ void kpm_cpu_scalar_rows(int n,int lanes,int first,int last,const int* rows,cons
     const void* values,const double* diagonal,const void* mr,const void* mc,const void* me,
     const void* packed_rows,const void* packed_columns,const void* packed_real,const void* packed_imag,
     const double* input,double* previous,double alpha,double beta,double* inner,double* norm);
+void kpm_profile_cpu_plan(int requested,int selected,int reason,double reference,double chosen,double tuning);
 void kpm_profile_cpu_scalar(int lanes,int rhs,int threads,int packed,double packing,double recurrence);
 }
 #endif

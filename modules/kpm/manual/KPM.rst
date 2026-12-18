@@ -273,6 +273,20 @@ after reserving the recurrence workspace. Unavailable memory retains
 direct CSR/mirror kernels; recurrence allocation failure retains the
 previous block/probe implementation.
 
+For ``auto`` with at least 512 moments, the first resident batch also
+measures the requested row team, half that size and one quarter. Two
+opposite-order rounds include sparse work, row barriers and moment
+reductions. A smaller team needs at least 5% measured improvement before
+selection. These pilots retain q0 and seeds, and overwrite only disposable
+previous-vector/partial/moment buffers before real recurrence begins.
+The measured configuration is kept for the remaining batches of that call.
+Moment reductions accumulate all lanes together through contiguous partial
+sums, shortening the serial master section while retaining tile order per
+probe.
+``block`` retains the requested row-team policy for explicit comparison.
+The CPU summary distinguishes packing unavailable, slower packing and
+numerical rejection, and reports selected team ranges and pilot timings.
+
 ``cpu_parallel = probe`` keeps the original independent-probe path.
 Smaller jobs retain existing scheduling. Probe seeds, Hadamard cycles,
 unfolding phases and trace normalization are unchanged. The two-moments
