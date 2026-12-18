@@ -915,6 +915,7 @@ contains
     real(c_double) :: mode_time(4), mode_error(4)
     integer(c_int64_t) :: lane_bytes, reserved
     real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start
+    real(c_double) :: stage_start,init_seconds,tune_seconds,reduce_seconds,collect_seconds
     real(c_double) :: layout_error
     real(c_double), allocatable, target :: work(:, :, :, :, :), probe_moments(:, :)
     real(c_double), allocatable, target :: inner(:, :, :, :), squared(:, :, :, :)
@@ -974,6 +975,10 @@ contains
       subroutine kpm_profile_cpu_layout(reason,flags) bind(C)
         import c_int
         integer(c_int),value :: reason,flags
+      end subroutine
+      subroutine kpm_profile_cpu_stages(initialize,tuning,reduce,collect) bind(C)
+        import c_double
+        real(c_double),value :: initialize,tuning,reduce,collect
       end subroutine
       subroutine kpm_profile_cpu_scalar(lanes, rhs, threads, packed, packing, recurrence) bind(C)
         import c_int, c_double
@@ -1035,10 +1040,12 @@ contains
     active_plan = direct_plan
     actual_workers = 1; layout_reason = 0
     compute_start = kpm_wall_seconds()
+    init_seconds = 0; tune_seconds = 0; reduce_seconds = 0; collect_seconds = 0
     first_probe = 1
     do
       width = min(capacity, total_probes - first_probe + 1)
       blocks = 1 + (width - 1) / lanes
+      stage_start = kpm_wall_seconds()
       call prepare_batch(first_probe, width, probe_seeds(1:width))
       probe_moments(0, 1:width) = trace_weight
       mode_time = huge(1.0_c_double); mode_error = 0.0_c_double; layout_error = 0.0_c_double
@@ -1046,7 +1053,8 @@ contains
 !$omp     lanes,blocks,width,first_probe,num_tiles,tile_begin,tile_end,row_workers,n, &
 !$omp     num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi,row_ptr,column,values,diagonal,actual_workers, &
 !$omp     packed_rows,packed_columns,packed_real,packed_imag,trial_start,layout_error,layout_reason,nnz, &
-!$omp     direct_plan,packed_plan,active_plan,max_blocks,chosen_mode,mode_time,mode_error,pool_threads) &
+!$omp     direct_plan,packed_plan,active_plan,max_blocks,chosen_mode,mode_time,mode_error,pool_threads, &
+!$omp     stage_start,init_seconds,tune_seconds,reduce_seconds) &
 !$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta,trial,guard_status,mode) &
 !$omp     num_threads(row_workers) if(row_workers > 1)
 !$omp single
@@ -1073,6 +1081,10 @@ contains
             work(:, :, :, :, block))
       end do
 !$omp end do
+!$omp master
+      init_seconds = init_seconds + kpm_wall_seconds() - stage_start
+      stage_start = kpm_wall_seconds()
+!$omp end master
       if (first_probe == 1) then
 !$omp master
         guard_status = kpm_cpu_plan_validate(direct_plan,blocks,c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)))
@@ -1157,6 +1169,9 @@ contains
 !$omp barrier
       end if
 
+!$omp master
+      tune_seconds = tune_seconds + kpm_wall_seconds() - stage_start
+!$omp end master
       current = 1; previous = 2; slot = 1
       alpha = 1.0_c_double; beta = 0.0_c_double
       do step = 1, num_moments / 2
@@ -1175,19 +1190,24 @@ contains
         end do
 !$omp end do
 !$omp master
+        stage_start = kpm_wall_seconds()
         call reduce_soa(lanes,width,blocks,max_blocks,slot,step,inner,squared,probe_moments)
+        reduce_seconds = reduce_seconds + kpm_wall_seconds() - stage_start
 !$omp end master
         spare = previous; previous = current; current = spare
         slot = 3 - slot
         alpha = 2.0_c_double; beta = -1.0_c_double
       end do
 !$omp end parallel
+      stage_start = kpm_wall_seconds()
       call accumulate_batch(first_probe, width, probe_moments(:, 1:width))
+      collect_seconds = collect_seconds + kpm_wall_seconds() - stage_start
       if (width == total_probes - first_probe + 1) exit
       first_probe = first_probe + width
     end do
     call kpm_profile_cpu_scalar(lanes, min(capacity,total_probes), actual_workers, &
         merge(1,0,allocated(packed_rows)), packed_seconds, kpm_wall_seconds() - compute_start)
+    call kpm_profile_cpu_stages(init_seconds,tune_seconds,reduce_seconds,collect_seconds)
     guard_status = kpm_cpu_plan_flags(active_plan)
     if (max_blocks < 2) guard_status = iand(guard_status,not(2))
     call kpm_profile_cpu_layout(layout_reason,guard_status)

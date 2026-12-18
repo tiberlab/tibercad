@@ -282,6 +282,12 @@ extern "C" void kpm_profile_cpu_scalar(int lanes,int rhs,int threads,int packed,
   kpm_profile_add(kpm::CpuScalarPack,packing);
   kpm_profile_add(kpm::CpuScalarWork,recurrence);
 }
+extern "C" void kpm_profile_cpu_stages(double initialize,double tuning,double reduce,double collect) {
+  kpm_profile_add(kpm::CpuScalarInit,initialize);
+  kpm_profile_add(kpm::CpuScalarTune,tuning);
+  kpm_profile_add(kpm::CpuScalarReduce,reduce);
+  kpm_profile_add(kpm::CpuScalarCollect,collect);
+}
 extern "C" int kpm_set_worker_device(int device) {
 #ifdef KPM_WITH_CUDA
   return kpm_cuda_set_worker_device(device);
@@ -373,6 +379,10 @@ std::vector<std::string> kpm::timing_report() {
     line(times[CpuKQueueWall]?"KPM CPU scalar times (s, sum of K tasks): ":"KPM CPU scalar times (s, included in CPU recurrence): ",
         {{"packing",times[CpuScalarPack]},{"batch compute/init",times[CpuScalarWork]}});
   }
+  if(counts[CpuScalarSimdCalls])
+    line("KPM CPU scalar stage elapsed (s, sum of K stages; includes pool helping/wait): ",
+      {{"probe init/first-touch",times[CpuScalarInit]},{"plan validation/tuning",times[CpuScalarTune]},
+       {"moment reductions",times[CpuScalarReduce]},{"batch accumulation",times[CpuScalarCollect]}});
   if(counts[ProviderReinits] || counts[ProviderKUpdates]) {
     std::ostringstream s;s<<"KPM provider: full initialization="<<counts[ProviderReinits]
       <<", structure-reusing k updates="<<counts[ProviderKUpdates]

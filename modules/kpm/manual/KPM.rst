@@ -249,23 +249,32 @@ random probes. LDOS uses orbital basis vectors, not stochastic local probes.
 With one MPI rank, ``cpu_parallel = auto`` uses a shared CPU task pool for
 DOS, spectral functions and unfolding. There are no fixed K compute groups.
 A K controller prepares its operator and submits bounded row-tile/probe-pair
-tasks. Each worker claims one task at a time; while waiting for its own K,
-a controller helps ready numeric tasks from other K jobs. All ready numeric
-work takes priority over starting a new K, with older resident K jobs served
-first to finish their work and release storage. When a batch's last tasks
-are already running, spare workers can advance another K. A controller never
-enters another K's Fortran frame, preserving thread-local prepared state.
+tasks. Workers claim small contiguous ranges of ready tiles: approximately
+four claim waves per available CPU per batch. A claim runs its tiles without
+queue locks or allocations between them. This amortizes scheduler traffic
+while retaining multiple load-balancing opportunities per worker. Numeric
+tile boundaries, SIMD groups and moment reduction order are unchanged.
+
+Waiting K controllers help numeric work from other K jobs. All ready work
+takes priority over starting a new K, with older resident K jobs served
+first to finish their work and release storage. Launch decisions retain each
+K's exposed parallelism across gaps between polynomial steps; a momentary
+empty queue does not trigger uncontrolled K replication. One extra K can
+cover controller/reduction gaps, and K jobs exposing fewer tasks allow more
+concurrent K jobs. These are shared worker tasks, not fixed compute groups.
+The producer prepares at most one queued lookahead K, subject to the same
+RAM and resident-job limits. A controller never enters another K's Fortran
+frame, preserving thread-local prepared state.
 
 Tasks balance sparse entries, including implicit Hermitian neighbors, and
 retain SIMD probe groups (pairs when the selected kernel supports pairing).
 They do not split individual arithmetic operations into scheduler tasks.
 Row-tile counts are based on sparse work rather than a fixed thread count.
 Vector first-touch initialization and large unfolding-phase batches also
-use the shared pool.
-One descriptor represents a complete row/probe batch; task claims allocate
-no heap storage. Completion is joined per K and polynomial step, with no
-barrier across all K jobs. Reductions retain a fixed tile order, independent
-of task completion order; changed tiling can change roundoff.
+use the shared pool. One descriptor represents a complete batch; task claims
+allocate no heap storage. Completion is joined per K and polynomial step,
+with no barrier across all K jobs. Reduction order is independent of task
+completion order.
 
 The pool uses up to T-1 OpenMP workers for a caller budget of T threads.
 The remaining thread builds Hamiltonians and handles provider/MPI/cache
@@ -287,11 +296,30 @@ MPI thread support must be at least ``FUNNELED``. With multiple MPI ranks,
 ``cpu_parallel = block`` or ``probe``, the existing scheduling paths remain.
 Probe seeds, projector normalization and cache/output ordering are preserved.
 A later projector that changes a Lanczos interval replays all projectors of
-that K using enclosing Gershgorin bounds. The summary reports numeric task
-claims, peak concurrent K jobs, queue wall time, producer wait and reserved
-memory. Recurrence/packing times sum overlapping K tasks and can exceed wall
-time. Speed depends on available work, preparation and memory bandwidth;
-CPU utilization alone is not a measure of useful throughput.
+that K using enclosing Gershgorin bounds. The summary distinguishes logical
+numeric tiles from grouped scheduler claims, reporting peak concurrent K
+jobs, queue wall time, producer backpressure and reserved memory.
+
+Timing has three different scopes and must not be added across scopes:
+
+* Worker elapsed sums separate H-row kernels (including layout trials),
+  first-touch and phase kernels, explicit mutex acquisition, condition-variable
+  sleep/wakeup and claim selection. Kernel time excludes queue lock acquisition.
+  Sleep/wakeup includes condition-variable mutex reacquisition. Clocks run
+  around claim groups, not individual tiles. These are summed elapsed intervals,
+  including OS preemption, not hardware CPU-cycle or bandwidth measurements.
+* Per-K stage elapsed sums separate probe initialization/first-touch,
+  plan validation/tuning, moment reduction and batch accumulation. Pool work
+  inside these stages includes helping other K jobs and waiting; it overlaps
+  the worker/kernel figures above.
+* Batch elapsed sums and K latency (min/max/sum) describe waiting/completion
+  latency and can exceed queue wall time. Producer backpressure also includes
+  useful helper work, which is reported separately as producer helper time.
+
+Workers are joined before final timing publication, including their last
+sleep intervals. Recurrence/packing times sum overlapping K tasks and are
+not CPU utilization. Speed depends on available work, preparation, scheduler
+traffic and memory bandwidth; CPU utilization alone is not useful throughput.
 
 For large CPU scalar DOS/spectral/unfolding jobs (dimension >= 16384,
 at least four probe/projector RHS and 128 moments), ``cpu_parallel = auto`` and ``block``

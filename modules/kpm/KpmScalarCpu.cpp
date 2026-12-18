@@ -366,6 +366,6 @@ extern "C" void kpm_cpu_pool_zero(int n,int lanes,int tiles,const int* first,con
   };
   const auto count=static_cast<std::size_t>(tiles)*blocks;
   auto* pool=kpm::cpu_tasks::context().pool;
-  if(pool)pool->rows(count,run,&work);
+  if(pool)pool->rows(count,run,&work,1);
   else for(std::size_t i=0;i<count;++i)run(&work,i);
 }
