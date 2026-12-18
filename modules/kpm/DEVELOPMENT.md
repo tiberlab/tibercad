@@ -90,6 +90,12 @@ FastCheb's finite-frequency contraction when changing transforms.
 TBPM uses time propagation and Fourier reconstruction with its own broadening.
 The shared TBPM core preserves operator order across CPU and CUDA.
 
+The row-parallel optical Fortran kernel keeps four split-complex work slots
+with contiguous probe lanes. Its CSR row helper uses explicit nonoverlapping
+source/destination arrays and real arithmetic for SIMD. Velocity projection
+reuses the next-state row as scratch; complex histories retain their external
+(orbital, probe, order) layout and are written once per row/order.
+
 Adaptive integration changes the optical quadrature, not the moment
 resolution or probe error. It is separate from the fixed-grid neutrality
 prepass. A bounded or user-stopped adaptive run must retain a complete-domain

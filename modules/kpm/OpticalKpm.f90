@@ -228,9 +228,10 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
   complex(c_double_complex), intent(inout) :: left(n,batch,orders),right(n,batch,orders)
   real(c_double), intent(out) :: masses(width)
   integer, intent(out) :: status
-  complex(c_double_complex), allocatable :: work(:,:,:)
-  complex(c_double_complex) :: v
-  integer :: i,r,k,j,leg,a,d,t,spare,col
+  ! Separate real/imaginary planes expose unit-stride real SIMD arithmetic.
+  ! Four split-complex slots occupy the same space as four complex slots.
+  real(c_double), allocatable :: work(:,:,:,:)
+  integer :: i,r,j,leg,a,d,t,spare
   real(c_double) :: alpha
   interface
     subroutine kpm_profile_optical_cpu_block(probes) bind(C)
@@ -238,14 +239,16 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
       integer(c_int),value :: probes
     end subroutine
   end interface
+  ! Layout: (probe, real/imaginary component, orbital, slot).
   ! Slot 1 is the immutable filter source; slots 2..4 are Clenshaw states.
-  allocate(work(width,n,4),stat=status)
+  allocate(work(width,2,n,4),stat=status)
   if(status/=0)return
   call kpm_profile_optical_cpu_block(width)
 !$omp parallel do schedule(static) private(r)
   do i=1,n
     do r=1,width
-      work(r,i,1)=starts(i,r)
+      work(r,1,i,1)=real(starts(i,r),c_double)
+      work(r,2,i,1)=aimag(starts(i,r))
     end do
   end do
 !$omp end parallel do
@@ -258,24 +261,22 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
       do r=1,width
         masses(r)=0
         do i=1,n
-          masses(r)=masses(r)+real(work(r,i,2),c_double)**2+aimag(work(r,i,2))**2
+          masses(r)=masses(r)+work(r,1,i,2)**2+work(r,2,i,2)**2
         end do
       end do
 !$omp end parallel do
-!$omp parallel do schedule(static) private(r)
+!$omp parallel do schedule(static)
       do i=1,n
-        do r=1,width
-          work(r,i,1)=work(r,i,2)
-        end do
+        work(:,:,i,1)=work(:,:,i,2)
       end do
 !$omp end parallel do
       call polynomial(nf,final)
     end if
-!$omp parallel private(a,d,t,spare,j,i,k,r,v,col,alpha)
+!$omp parallel private(a,d,t,spare,j,i,r,alpha)
     a=2;d=3;t=4
 !$omp do schedule(static)
     do i=1,n
-      work(:,i,d)=0
+      work(:,:,i,d)=0
     end do
 !$omp end do
     do j=1,orders
@@ -283,27 +284,22 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
 !$omp do schedule(static)
       do i=1,n
         if(leg==1)then
-          left(i,1:width,j)=0
-          do k=pr(i),pr(i+1)-1
-            col=pc(k);v=pv(k)
-!$omp simd
-            do r=1,width
-              left(i,r,j)=left(i,r,j)+v*work(r,col,a)
-            end do
+          ! Reuse the next-state row as contiguous velocity scratch. It is
+          ! overwritten below, and neither CSR product reads the next slot.
+          work(:,:,i,t)=0
+          call add_row(pr(i),pr(i+1)-1,pc,pv,1.0_c_double,work(:,:,:,a),work(:,:,i,t))
+          do r=1,width
+            left(i,r,j)=cmplx(work(r,1,i,t),work(r,2,i,t),kind=c_double)
           end do
-          if(j==1)work(:,i,1)=left(i,1:width,j)
+          if(j==1)work(:,:,i,1)=work(:,:,i,t)
         else
-          right(i,1:width,j)=work(:,i,a)
+          do r=1,width
+            right(i,r,j)=cmplx(work(r,1,i,a),work(r,2,i,a),kind=c_double)
+          end do
         end if
         if(j==orders)cycle
-        work(:,i,t)=-work(:,i,d)
-        do k=hr(i),hr(i+1)-1
-          col=hc(k);v=alpha*hv(k)
-!$omp simd
-          do r=1,width
-            work(r,i,t)=work(r,i,t)+v*work(r,col,a)
-          end do
-        end do
+        work(:,:,i,t)=-work(:,:,i,d)
+        call add_row(hr(i),hr(i+1)-1,hc,hv,alpha,work(:,:,:,a),work(:,:,i,t))
       end do
 !$omp end do
       spare=d;d=a;a=t;t=spare
@@ -312,32 +308,49 @@ recursive subroutine kpm_block_vectors(n,hr,hc,hv,pr,pc,pv,orders,batch,width, &
   end do
   status=0
 contains
+  recursive subroutine add_row(first,last,columns,values,scale,source,destination)
+    integer(c_int), intent(in) :: first,last,columns(*)
+    complex(c_double_complex), intent(in) :: values(*)
+    real(c_double), intent(in) :: scale,source(width,2,n)
+    real(c_double), intent(inout) :: destination(width,2)
+    real(c_double) :: vr,vi,xr,xi
+    integer :: entry,col,r
+    ! Source and destination are disjoint state slots, even for col == i.
+    ! Explicit dummy arrays expose that non-aliasing contract to the compiler.
+    ! Keep indirect orbital lookup outside SIMD; all probe lanes are contiguous.
+    ! CSR entry order is unchanged; SIMD spans only independent probes.
+    do entry=first,last
+      col=columns(entry)
+      vr=scale*real(values(entry),c_double)
+      vi=scale*aimag(values(entry))
+!$omp simd private(xr,xi)
+      do r=1,width
+        xr=source(r,1,col)
+        xi=source(r,2,col)
+        destination(r,1)=destination(r,1)+(vr*xr-vi*xi)
+        destination(r,2)=destination(r,2)+(vr*xi+vi*xr)
+      end do
+    end do
+  end subroutine
   subroutine polynomial(count,coeff)
     integer, intent(in) :: count
     real(c_double), intent(in) :: coeff(*)
-    integer :: a,d,t,spare,j,i,k,r,col
-    complex(c_double_complex) :: v
+    integer :: a,d,t,spare,j,i
     real(c_double) :: alpha
-!$omp parallel private(a,d,t,spare,j,i,k,r,col,v,alpha)
+!$omp parallel private(a,d,t,spare,j,i,alpha)
     a=2;d=3;t=4
 !$omp do schedule(static)
     do i=1,n
-      work(:,i,a)=coeff(count)*work(:,i,1)
-      work(:,i,d)=0
+      work(:,:,i,a)=coeff(count)*work(:,:,i,1)
+      work(:,:,i,d)=0
     end do
 !$omp end do
     do j=count-1,1,-1
       alpha=merge(1.0_c_double,2.0_c_double,j==1)
 !$omp do schedule(static)
       do i=1,n
-        work(:,i,t)=coeff(j)*work(:,i,1)-work(:,i,d)
-        do k=hr(i),hr(i+1)-1
-          col=hc(k);v=alpha*hv(k)
-!$omp simd
-          do r=1,width
-            work(r,i,t)=work(r,i,t)+v*work(r,col,a)
-          end do
-        end do
+        work(:,:,i,t)=coeff(j)*work(:,:,i,1)-work(:,:,i,d)
+        call add_row(hr(i),hr(i+1)-1,hc,hv,alpha,work(:,:,:,a),work(:,:,i,t))
       end do
 !$omp end do
       spare=d;d=a;a=t;t=spare
@@ -345,7 +358,7 @@ contains
     if(a/=2)then
 !$omp do schedule(static)
       do i=1,n
-        work(:,i,2)=work(:,i,a)
+        work(:,:,i,2)=work(:,:,i,a)
       end do
 !$omp end do
     end if
