@@ -911,14 +911,14 @@ contains
     integer, intent(out) :: allocation_status
     integer :: lanes, max_blocks, blocks, capacity, width, first_probe, requested_width
     integer :: tile, block, step, current, previous, spare, slot, lane, probe, active, actual_workers, trial
-    integer :: layout_reason, guard_status, mode, chosen_mode, temporal_done
+    integer :: layout_reason, guard_status, mode, chosen_mode
     logical :: packed_mode, classified_mode, wide_mode
     integer :: mode_groups
     real(c_double) :: mode_time(15), mode_error(15)
     integer(c_int64_t) :: lane_bytes, reserved
     real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start
     real(c_double) :: stage_start,init_seconds,tune_seconds,reduce_seconds,collect_seconds
-    real(c_double) :: layout_error, temporal_reduce
+    real(c_double) :: layout_error
     real(c_double), allocatable, target :: work(:, :, :, :, :), probe_moments(:, :)
     real(c_double), allocatable, target :: inner(:, :, :, :), squared(:, :, :, :)
     integer(c_int64_t), allocatable :: probe_seeds(:)
@@ -981,15 +981,6 @@ contains
         integer(c_int),intent(in) :: first(*),last(*)
         integer(c_int64_t),value :: reserved
       end subroutine
-      function kpm_cpu_plan_recur(plan,orders,trace,input,previous,inner,squared,result,reduction) &
-          result(done) bind(C)
-        import c_ptr,c_int,c_double
-        type(c_ptr),value :: plan,input,previous,inner,squared,result
-        integer(c_int),value :: orders
-        real(c_double),value :: trace
-        real(c_double),intent(out) :: reduction
-        integer(c_int) :: done
-      end function
       subroutine kpm_cpu_plan_destroy(plan) bind(C)
         import c_ptr
         type(c_ptr),value :: plan
@@ -1124,7 +1115,7 @@ contains
 !$omp     packed_rows,packed_columns,packed_real,packed_imag,trial_start,layout_error,layout_reason,nnz, &
 !$omp     direct_plan,packed_plan,classified_plan,active_plan,max_blocks,chosen_mode, &
 !$omp     mode_time,mode_error,pool_threads,reserved, &
-!$omp     requested_width,probe_owners,temporal_done,temporal_reduce, &
+!$omp     requested_width,probe_owners, &
 !$omp     stage_start,init_seconds,tune_seconds,reduce_seconds) &
 !$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta, &
 !$omp     trial,guard_status,mode,packed_mode,classified_mode,wide_mode,mode_groups) &
@@ -1293,41 +1284,34 @@ contains
           num_moments,reserved,c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)), &
           c_loc(inner(1,1,1,1)),c_loc(squared(1,1,1,1)))
       tune_seconds = tune_seconds + kpm_wall_seconds() - stage_start
-      temporal_reduce = 0.0_c_double
-      temporal_done = kpm_cpu_plan_recur(active_plan,num_moments,trace_weight, &
-          c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)), &
-          c_loc(inner(1,1,1,1)),c_loc(squared(1,1,1,1)),c_loc(probe_moments(0,1)),temporal_reduce)
-      reduce_seconds = reduce_seconds + temporal_reduce
 !$omp end master
 !$omp barrier
-      if (temporal_done == 0) then
-        current = 1; previous = 2; slot = 1
-        alpha = 1.0_c_double; beta = 0.0_c_double
-        do step = 1, num_moments / 2
-          ! A synchronous pool batch joins this K only; waiting controllers help
-          ! ready row/probe tasks of other K jobs instead of holding a row team.
-          if (pool_threads > 0) call kpm_cpu_pool_rows(active_plan,num_tiles,tile_begin,tile_end,blocks, &
-              c_loc(work(1,1,1,current,1)),c_loc(work(1,1,1,previous,1)),alpha,beta, &
-              c_loc(inner(1,1,1,slot)),c_loc(squared(1,1,1,slot)))
+      current = 1; previous = 2; slot = 1
+      alpha = 1.0_c_double; beta = 0.0_c_double
+      do step = 1, num_moments / 2
+        ! A synchronous pool batch joins this K only; waiting controllers help
+        ! ready row/probe tasks of other K jobs instead of holding a row team.
+        if (pool_threads > 0) call kpm_cpu_pool_rows(active_plan,num_tiles,tile_begin,tile_end,blocks, &
+            c_loc(work(1,1,1,current,1)),c_loc(work(1,1,1,previous,1)),alpha,beta, &
+            c_loc(inner(1,1,1,slot)),c_loc(squared(1,1,1,slot)))
 !$omp do schedule(static)
-          do tile = 1, num_tiles
-            ! Resolve ISA/layout once; process probe pairs with shared H loads.
-            if (pool_threads == 0) call kpm_cpu_plan_rows( &
-                  active_plan,tile_begin(tile),tile_end(tile),blocks,lanes*num_tiles, &
-                c_loc(work(1,1,1,current,1)),c_loc(work(1,1,1,previous,1)),alpha,beta, &
-                c_loc(inner(1,tile,1,slot)),c_loc(squared(1,tile,1,slot)))
-          end do
+        do tile = 1, num_tiles
+          ! Resolve ISA/layout once; process probe pairs with shared H loads.
+          if (pool_threads == 0) call kpm_cpu_plan_rows( &
+                active_plan,tile_begin(tile),tile_end(tile),blocks,lanes*num_tiles, &
+              c_loc(work(1,1,1,current,1)),c_loc(work(1,1,1,previous,1)),alpha,beta, &
+              c_loc(inner(1,tile,1,slot)),c_loc(squared(1,tile,1,slot)))
+        end do
 !$omp end do
 !$omp master
-          stage_start = kpm_wall_seconds()
-          call reduce_soa(lanes,width,blocks,max_blocks,slot,step,inner,squared,probe_moments)
-          reduce_seconds = reduce_seconds + kpm_wall_seconds() - stage_start
+        stage_start = kpm_wall_seconds()
+        call reduce_soa(lanes,width,blocks,max_blocks,slot,step,inner,squared,probe_moments)
+        reduce_seconds = reduce_seconds + kpm_wall_seconds() - stage_start
 !$omp end master
-          spare = previous; previous = current; current = spare
-          slot = 3 - slot
-          alpha = 2.0_c_double; beta = -1.0_c_double
-        end do
-      end if
+        spare = previous; previous = current; current = spare
+        slot = 3 - slot
+        alpha = 2.0_c_double; beta = -1.0_c_double
+      end do
 !$omp end parallel
       stage_start = kpm_wall_seconds()
       call kpm_cpu_expand_probes(num_moments,requested_width,probe_owners,probe_moments)

@@ -21,15 +21,12 @@ void kpm_cpu_expand_probes(int orders,int width,const int* owners,double* moment
 void kpm_cpu_plan_width(void* plan,int width);
 void kpm_cpu_plan_optimize(void* plan,int tiles,const int* first,const int* last,int blocks,int allocated_blocks,
     int orders,std::int64_t reserved,const double* input,double* previous,double* inner,double* norm);
-int kpm_cpu_plan_recur(void* plan,int orders,double trace_weight,double* input,double* previous,
-    double* inner,double* norm,double* moments,double* reduction_seconds);
 void kpm_profile_cpu_factor(std::int64_t edges,std::int64_t groups,std::int64_t saved,int selected,
     double setup,double tuning);
 void kpm_profile_cpu_options(double seconds);
 void kpm_profile_cpu_plan_cache();
+void kpm_profile_cpu_factor_screen(std::int64_t edges,std::int64_t products,std::int64_t saved,int reason);
 void kpm_profile_cpu_tail(int width,int padded,int selected);
-void kpm_profile_cpu_temporal(int reason,std::int64_t pairs,std::int64_t leaf_tiles,double setup,
-    double tuning,double scratch_bytes);
 void kpm_cpu_plan_destroy(void* plan);
 void kpm_cpu_plan_rows(void* plan,int first,int last,int blocks,int partial_stride,
     const double* input,double* previous,double alpha,double beta,double* inner,double* norm);

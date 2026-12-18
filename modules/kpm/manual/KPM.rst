@@ -421,60 +421,53 @@ computed and reused RHS, with scan/compaction time included in probe init.
 Quad-probe calls are a subset of paired-probe calls (grouping of at least two blocks), and are also
 included in AVX-512 calls.
 
-The shared CPU pool also compares two optional arithmetic layouts for at least
-512 moments, using the selected ISA/group plan as its baseline. Narrow tails
-handle only the active 4/2/1 RHS segments, rather than advancing zero-padded
-lanes. A two-RHS tail packs real and imaginary components into one AVX2
-register; a one-RHS tail uses a two-component SSE/FMA register. Portable tails
-retain the same active-width semantics. All candidates preserve the original
-probe order and stochastic weights.
+For at least 512 moments, the shared CPU pool can select two further
+arithmetic optimizations after the existing ISA/layout comparison. Expensive
+optional preparation is screened first; no additional user keywords are needed.
 
-Coefficient grouping factors exactly equal values, including opposite signs,
-within each sparse row. For example, ``a*x + a*y`` becomes ``a*(x+y)``. Pure
-real, pure imaginary and general complex groups remain separate; no tolerance
-merges nearby coefficients. Only off-diagonal entries are grouped. Full row
-dot/norm partials and sampled output components must match the ungrouped plan
-within the scaled 1e-10 guard, and a candidate must show at least 3% numeric
-worker-time gain. The forward/reverse comparison includes grouped/un-grouped
-and narrow/padded combinations. Unused metadata is released. The classified
-pack owns its row offsets, allowing the ordinary pack to be released after
-selection. Selected matrix layouts and factor metadata share the optional
-256 MiB/headroom cap. The log reports inspected full-row entries, coefficient
-groups, eligible products saved per RHS-step and actually selected calls;
-eligible savings are not a measured total FLOP reduction for the run.
+Coefficient grouping first samples at most 128 evenly spaced rows, with a
+bounded entry count and 64 KiB row buffer. Only an estimated off-diagonal
+scalar-product reduction of at least 5% permits a full scan. That full scan
+must also meet the same threshold before allocating grouped metadata and
+sorting the rows a second time. This is a conservative performance screen,
+not an approximation of H: entries are grouped only when their coefficients
+are exactly equal up to sign. Nearby values are never merged. For example,
+``a*x + a*y`` can then become ``a*(x+y)``. Matrices with little repetition
+retain the classified/direct kernels without full-matrix sorting or pilots.
 
-A further optional plan pipelines two Chebyshev steps over an algebraic block
-dependency graph. A second-step block is submitted only after all first-step
-blocks supplying its neighbors have completed. Ready second-step work gets
-priority within the batch; otherwise workers take first-step work or tasks
-from other K points. No worker waits inside a numeric task, and no halo rows
-are recomputed. Coarse nodes aggregate contiguous original row tiles using
-the available worker/RHS counts; their leaf reductions retain the original
-per-RHS tile order. This changes neither the requested polynomial order nor
-the number of H-vector applications. The two-moment identities remain in use.
+A narrow tail is tested only when the last probe block stands alone outside
+paired/four-group sharing, and has 1, 2 or 4 active RHS. These cases reduce
+arithmetic without an extra CSR traversal. Splitting a paired/four-group block,
+or processing a fragmented 3/5/6/7-RHS remainder, can repeat H/index loads and
+is therefore left to the existing padded kernel. Tail pilots visit only the
+last block, preserving the previously selected whole-batch grouping. Narrow
+kernels use all components of an AVX2 register for two complex RHS, or an
+SSE/FMA register for one; portable active-width kernels remain available.
 
-The pipeline adds one complex recurrence vector; that vector, graph and pilot
-storage must fit the remaining CPU workspace budget. Allocation/graph-budget
-failure retains the ordinary recurrence. A forward/reverse two-step pilot
-checks all tile partials and sampled vector components, exercises nonzero
-previous-vector terms and both vector strides, and preserves q0. Selection
-requires at least 3% gain in both own numeric worker time and completion wall
-time. The latter includes scheduling/helping and is an additional conservative
-guard against dependency overhead. The pilot is not a sustained-speed guarantee.
-An odd number of recurrence steps ends with one ordinary step. The approach
-uses an internal graph scheduler, without adding a RACE dependency; see
-Alappat et al., *Level-based Blocking for Sparse Matrices*,
-`arXiv:2205.01598 <https://arxiv.org/abs/2205.01598>`_.
+Each eligible variant is measured in two opposite-order rounds against the
+current baseline. Both rounds must show at least 3% numeric worker-time gain.
+Projected savings over the remaining recurrence must also exceed twice the
+pilot cost plus a conservative estimate of serial preparation cost. Every
+visited tile's dot/norm partials and sampled output components must match the
+baseline within the scaled 1e-10 guard. Trials preserve q0 and consume no RNG
+states. Rejected metadata is released. The classified pack owns its row
+indices so the unused ordinary pack can be released before optional grouping.
 
-New CPU summaries distinguish useful/padded RHS slots, selected narrow tails,
-coefficient factoring and temporal plans, including setup/pilot time and
-speed/validation/memory rejections. Temporal scheduling nodes may contain
-several original numeric leaf tiles; compare the reported leaf counts when
-comparing work across scheduling variants. Row-team/probe fallback paths keep
-their previous recurrence when the shared-pool candidates are unavailable.
-For successive batches of the same prepared H and RHS width, selected options
-and the dependency graph are reused. A changed RHS width is retuned; a new H
-gets an independent plan. This does not reuse numerical moments across K.
+The automatic path retains the two-vector recurrence and two-moment identities.
+The experimental two-step dependency pipeline was removed: it did not reduce
+H-vector applications and added graph/pilot work, vector storage and scheduler
+bookkeeping. Row scheduling has no dependency callbacks in the hot claim path.
+Requested moments, probe streams, projector weights and output order remain
+unchanged. The optional layout/workspace caps still apply; admission includes
+bounded sorting scratch and pilot samples.
+
+CPU summaries distinguish sampled grouping opportunities from exact full-scan
+counts, report early rejections, setup/pilot time and inactive RHS slots actually
+bypassed. Eligible product savings are not a measured total FLOP reduction for
+the run. Selected plans are reused for subsequent batches of the same prepared
+H and RHS width; a different H receives an independent plan. No numerical
+moments are reused across K points. Non-pool/probe fallback paths retain their
+previous recurrence.
 
 ``cpu_parallel = probe`` keeps the original independent-probe path.
 Smaller jobs retain existing scheduling. Probe seeds, Hadamard cycles,

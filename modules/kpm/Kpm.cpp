@@ -2355,14 +2355,12 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
           const std::size_t rhs=static_cast<std::size_t>(num_probes)*std::min(batch_limit,requests.size());
           const std::size_t lanes=rhs>=16?8:4,padded=((rhs+lanes-1)/lanes)*lanes;
           const std::size_t tiles=std::min(n,std::max<std::size_t>(1,(n+2*nnz+16383)/16384));
-          const std::size_t graph=std::min<std::size_t>(16u*1024u*1024u,
-              8*tiles*tiles+4*n+12*tiles*((rhs+lanes-1)/lanes)+56*tiles+256);
           const std::size_t recurrence=std::min(cap,std::max(
-              padded*(48*n+8*static_cast<std::size_t>(_num_moments)+64*tiles+1064)+graph,
+              padded*(32*n+8*static_cast<std::size_t>(_num_moments)+32*tiles+552),
               48*n*std::min<std::size_t>(16,rhs)));
-          // Full Hermitian rows, factor metadata and bounded per-row sorting
-          // scratch; every optional layout still shares the pack cap.
-          const std::size_t packing=std::min(cap,152*nnz+32*n+1024);
+          // Ordinary/classified packs or factor metadata, with at most
+          // 64 KiB of row-sorting scratch after the cheap reuse screen.
+          const std::size_t packing=std::min(cap,88*nnz+32*n+64u*1024u+8);
           // Raw replay copy, compacted/symbolic operators, actual padded RHS
           // workspace and optional pack; small K jobs do not reserve 512 MiB.
           const std::size_t task_bytes=raw_bytes+(n+1)*20+n*40+nnz*52+

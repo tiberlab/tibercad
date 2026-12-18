@@ -59,9 +59,9 @@ std::int64_t cpu_probe_requested=0,cpu_probe_unique=0,cpu_probe_batches=0;
 double cpu_probe_scan=0;
 std::int64_t cpu_factor_edges=0,cpu_factor_groups=0,cpu_factor_saved=0,cpu_factor_inspected=0,cpu_factor_selected=0;
 std::int64_t cpu_tail_active=0,cpu_tail_padded=0,cpu_tail_selected=0,cpu_tail_bypassed=0;
-std::int64_t cpu_temporal_selected=0,cpu_temporal_speed=0,cpu_temporal_validation=0,cpu_temporal_memory=0;
-std::int64_t cpu_temporal_pairs=0,cpu_temporal_leaves=0,cpu_plan_cache_hits=0;
-double cpu_factor_setup=0,cpu_options_tuning=0,cpu_temporal_setup=0,cpu_temporal_tuning=0,cpu_temporal_scratch=0;
+std::int64_t cpu_factor_screened=0,cpu_factor_low_reuse=0,cpu_factor_screen_limit=0,cpu_plan_cache_hits=0;
+std::int64_t cpu_sample_edges=0,cpu_sample_products=0,cpu_sample_saved=0;
+double cpu_factor_setup=0,cpu_options_tuning=0;
 
 std::string multi_gpu_reason;
 std::vector<std::string> scalar_notes;
@@ -292,7 +292,7 @@ extern "C" void kpm_profile_cpu_probe_reuse(int requested,int unique,double seco
 extern "C" void kpm_profile_cpu_factor(std::int64_t edges,std::int64_t groups,std::int64_t saved,
     int selected,double setup,double tuning) {
   std::lock_guard<std::mutex> lock(profile_mutex);if(!active)return;
-  cpu_factor_edges+=edges;cpu_factor_groups+=groups;cpu_factor_saved+=saved;++cpu_factor_inspected;
+  cpu_factor_edges+=edges;cpu_factor_groups+=groups;cpu_factor_saved+=saved;cpu_factor_inspected+=edges>0;
   cpu_factor_selected+=selected!=0;cpu_factor_setup+=setup;cpu_options_tuning+=tuning;
 }
 extern "C" void kpm_profile_cpu_plan_cache() {
@@ -306,13 +306,10 @@ extern "C" void kpm_profile_cpu_tail(int width,int padded,int selected) {
   cpu_tail_active+=width;cpu_tail_padded+=padded;cpu_tail_selected+=selected!=0;
   if(selected)cpu_tail_bypassed+=padded-width;
 }
-extern "C" void kpm_profile_cpu_temporal(int reason,std::int64_t pairs,std::int64_t leaves,
-    double setup,double tuning,double scratch) {
+extern "C" void kpm_profile_cpu_factor_screen(std::int64_t edges,std::int64_t products,std::int64_t saved,int reason) {
   std::lock_guard<std::mutex> lock(profile_mutex);if(!active)return;
-  cpu_temporal_selected+=reason==1;cpu_temporal_speed+=reason==2;
-  cpu_temporal_validation+=reason==3;cpu_temporal_memory+=reason==4;
-  cpu_temporal_pairs+=pairs;cpu_temporal_leaves+=leaves;
-  cpu_temporal_setup+=setup;cpu_temporal_tuning+=tuning;cpu_temporal_scratch=std::max(cpu_temporal_scratch,scratch);
+  ++cpu_factor_screened;cpu_factor_low_reuse+=reason==0;cpu_factor_screen_limit+=reason==2;
+  cpu_sample_edges+=edges;cpu_sample_products+=products;cpu_sample_saved+=saved;
 }
 extern "C" void kpm_profile_cpu_layout(int reason,int flags) {
   std::lock_guard<std::mutex> lock(profile_mutex);
@@ -395,9 +392,9 @@ extern "C" void kpm_profile_reset() {
   cpu_coefficients.fill(0);cpu_probe_requested=cpu_probe_unique=cpu_probe_batches=0;cpu_probe_scan=0;
   cpu_factor_edges=cpu_factor_groups=cpu_factor_saved=cpu_factor_inspected=cpu_factor_selected=0;
   cpu_tail_active=cpu_tail_padded=cpu_tail_selected=cpu_tail_bypassed=0;
-  cpu_temporal_selected=cpu_temporal_speed=cpu_temporal_validation=cpu_temporal_memory=0;
-  cpu_temporal_pairs=cpu_temporal_leaves=cpu_plan_cache_hits=0;
-  cpu_factor_setup=cpu_options_tuning=cpu_temporal_setup=cpu_temporal_tuning=cpu_temporal_scratch=0;
+  cpu_factor_screened=cpu_factor_low_reuse=cpu_factor_screen_limit=cpu_plan_cache_hits=0;
+  cpu_sample_edges=cpu_sample_products=cpu_sample_saved=0;
+  cpu_factor_setup=cpu_options_tuning=0;
   times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;multi_gpu_notes.clear();k_queue_summaries.clear();omitted_multi_gpu_notes=0;active=true;
 }
 std::vector<std::string> kpm::timing_report() {
@@ -442,8 +439,13 @@ std::vector<std::string> kpm::timing_report() {
           <<"; reused RHS="<<cpu_probe_requested-cpu_probe_unique<<"; scan/compact_s="<<cpu_probe_scan;
       result.push_back(reuse.str());
     }
-    if(cpu_factor_inspected) {
-      std::ostringstream factor;factor<<"KPM CPU exact coefficient grouping: inspected="<<cpu_factor_inspected
+    if(cpu_factor_screened || cpu_tail_padded) {
+      std::ostringstream screen;screen<<"KPM CPU coefficient screen: H="<<cpu_factor_screened
+          <<"; skipped low reuse/limits="<<cpu_factor_low_reuse<<"/"<<cpu_factor_screen_limit
+          <<"; sampled entries="<<cpu_sample_edges
+          <<"; sampled products saved="<<cpu_sample_saved<<"/"<<cpu_sample_products;
+      result.push_back(screen.str());
+      std::ostringstream factor;factor<<"KPM CPU exact coefficient grouping: full scans="<<cpu_factor_inspected
           <<"; initial selections="<<cpu_factor_selected<<"; full-row entries="<<cpu_factor_edges
           <<"; coefficient groups="<<cpu_factor_groups
           <<"; eligible real products saved/RHS-step (sum of inspected H)="<<cpu_factor_saved
@@ -453,12 +455,6 @@ std::vector<std::string> kpm::timing_report() {
       std::ostringstream tail;tail<<"KPM CPU RHS tails: active="<<cpu_tail_active<<"; padded slots="<<cpu_tail_padded
           <<"; selected batches="<<cpu_tail_selected<<"; inactive slots bypassed="<<cpu_tail_bypassed;
       result.push_back(tail.str());
-      std::ostringstream temporal;temporal<<"KPM CPU temporal blocking: selected batches="<<cpu_temporal_selected
-          <<"; rejected plans speed/validation/memory="<<cpu_temporal_speed<<"/"<<cpu_temporal_validation<<"/"<<cpu_temporal_memory
-          <<"; two-step batches="<<cpu_temporal_pairs<<"; numeric leaf tiles="<<cpu_temporal_leaves
-          <<"; setup_s="<<cpu_temporal_setup<<"; pilot_s="<<cpu_temporal_tuning
-          <<"; peak extra vector MiB="<<cpu_temporal_scratch/1048576.0;
-      result.push_back(temporal.str());
     }
     result.push_back(times[CpuKQueueWall]?
         "KPM CPU plan score: own-batch numeric worker elapsed; excludes other-K helping and queue wait.":
