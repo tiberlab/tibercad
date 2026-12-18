@@ -210,7 +210,7 @@ functions. Optics has its own accuracy controls below.
      - ``cpu`` or ``gpu``. GPU requires a CUDA-enabled installation.
    * - ``cpu_parallel``
      - ``auto``
-     - Choose row/probe blocking automatically; overrides: ``probe``, ``block``.
+     - Choose K/row/probe scheduling automatically; overrides: ``probe``, ``block``.
    * - ``gpu_sparse_format``
      - ``auto``
      - Try atom-aligned ETB BSR when eligible, otherwise CSR.
@@ -245,6 +245,53 @@ when weak tails or isolated states matter.
 Colored probes round the requested count up to a complete cycle; that cost
 can exceed the requested count. Unfolding retains its independent projected
 random probes. LDOS uses orbital basis vectors, not stochastic local probes.
+
+With one MPI rank, ``cpu_parallel = auto`` uses a shared CPU task pool for
+DOS, spectral functions and unfolding. There are no fixed K compute groups.
+A K controller prepares its operator and submits bounded row-tile/probe-pair
+tasks. Each worker claims one task at a time; while waiting for its own K,
+a controller helps ready numeric tasks from other K jobs. All ready numeric
+work takes priority over starting a new K, with older resident K jobs served
+first to finish their work and release storage. When a batch's last tasks
+are already running, spare workers can advance another K. A controller never
+enters another K's Fortran frame, preserving thread-local prepared state.
+
+Tasks balance sparse entries, including implicit Hermitian neighbors, and
+retain SIMD probe groups (pairs when the selected kernel supports pairing).
+They do not split individual arithmetic operations into scheduler tasks.
+Row-tile counts are based on sparse work rather than a fixed thread count.
+Vector first-touch initialization and large unfolding-phase batches also
+use the shared pool.
+One descriptor represents a complete row/probe batch; task claims allocate
+no heap storage. Completion is joined per K and polynomial step, with no
+barrier across all K jobs. Reductions retain a fixed tile order, independent
+of task completion order; changed tiling can change roundoff.
+
+The pool uses up to T-1 OpenMP workers for a caller budget of T threads.
+The remaining thread builds Hamiltonians and handles provider/MPI/cache
+operations; it also helps numeric tasks while waiting for queue space or
+completion. OpenMP ``spread`` respects configured CPU places. Nested row
+teams are disabled within the pool, and the caller's thread budget is
+restored after the workers join. T=1 retains the existing single-K path;
+other thread counts require no divisibility or power-of-two assumptions.
+
+Admission bounds resident K jobs by the worker count and by the smaller of
+8 GiB and one quarter of host memory headroom. Reservations include CSR
+replay/symbolic storage, padded probe vectors, reduction buffers, phase and
+moment batches, and optional packing. Small operators reserve their estimated
+workspace rather than a fixed 512 MiB. A K exceeding this budget drains the
+pool and retains the full-team reference path. Both numeric and symbolic
+worker caches are released before returning each completed K reservation.
+
+MPI thread support must be at least ``FUNNELED``. With multiple MPI ranks,
+``cpu_parallel = block`` or ``probe``, the existing scheduling paths remain.
+Probe seeds, projector normalization and cache/output ordering are preserved.
+A later projector that changes a Lanczos interval replays all projectors of
+that K using enclosing Gershgorin bounds. The summary reports numeric task
+claims, peak concurrent K jobs, queue wall time, producer wait and reserved
+memory. Recurrence/packing times sum overlapping K tasks and can exceed wall
+time. Speed depends on available work, preparation and memory bandwidth;
+CPU utilization alone is not a measure of useful throughput.
 
 For large CPU scalar DOS/spectral/unfolding jobs (dimension >= 16384,
 at least four probe/projector RHS and 128 moments), ``cpu_parallel = auto`` and ``block``

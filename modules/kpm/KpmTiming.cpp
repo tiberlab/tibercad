@@ -47,7 +47,7 @@ extern "C" int kpm_optical_cuda_batch(int,int,int,int,int,const kpm::OpticalBatc
 extern "C" void kpm_optical_cuda_batch_release();
 #endif
 namespace {
-// Provider assembly and compute-only GPU workers can overlap.
+// Provider assembly and compute-only CPU/GPU workers can overlap.
 std::mutex profile_mutex;
 std::array<double,kpm::PhaseCount> times{};
 std::array<long long,kpm::CounterCount> counts{};
@@ -215,7 +215,7 @@ extern "C" void kpm_profile_scalar_note(const char* message) {
         ", retries="+value("retries="));
     return;
   }
-  if(text.find("failed")!=std::string::npos || text.find("rejected")!=std::string::npos ||
+  if(text.find("KPM CPU K queue:")==0 || text.find("failed")!=std::string::npos || text.find("rejected")!=std::string::npos ||
       text.find("replay all")!=std::string::npos || text.find("K retry:")!=std::string::npos) {
     if(scalar_notes.size()<64)scalar_notes.push_back(text);
   }
@@ -357,7 +357,7 @@ std::vector<std::string> kpm::timing_report() {
   }
   if(times[Assembly] || times[Prepare] || times[Bounds] || times[CpuExpansion])
     line("KPM host times (s): ",{{"assembly/export",times[Assembly]},{"preparation",times[Prepare]},
-        {"bounds",times[Bounds]},{"CPU recurrence",times[CpuExpansion]}});
+        {"bounds",times[Bounds]},{times[CpuKQueueWall]?"CPU recurrence (sum of K tasks)":"CPU recurrence",times[CpuExpansion]}});
   if(counts[CpuScalarSimdCalls]) {
     std::ostringstream s;s<<"KPM CPU scalar: "<<kpm_cpu_scalar_kernel()
         <<"; max lanes/tile="<<counts[CpuScalarLanes]<<"; max RHS/batch="<<counts[CpuScalarRhs]
@@ -370,7 +370,7 @@ std::vector<std::string> kpm::timing_report() {
         <<"; packed rejected speed/validation="<<cpu_pack_speed<<"/"<<cpu_pack_validation
         <<"; packing unavailable="<<cpu_pack_unavailable;
     result.push_back(plan.str());
-    line("KPM CPU scalar times (s, included in CPU recurrence): ",
+    line(times[CpuKQueueWall]?"KPM CPU scalar times (s, sum of K tasks): ":"KPM CPU scalar times (s, included in CPU recurrence): ",
         {{"packing",times[CpuScalarPack]},{"batch compute/init",times[CpuScalarWork]}});
   }
   if(counts[ProviderReinits] || counts[ProviderKUpdates]) {

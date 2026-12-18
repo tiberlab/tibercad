@@ -1,5 +1,6 @@
 /* This file is part of TiberCAD and is licensed under GPL-3.0-or-later. */
 #include "KpmScalarCpu.h"
+#include "KpmCpuKQueue.h"
 #include "KpmMemory.h"
 #include <algorithm>
 #include <cmath>
@@ -11,6 +12,12 @@
 #define KPM_CPU_AVX2 1
 #define KPM_AVX2_TARGET __attribute__((target("avx2,fma")))
 #endif
+// One TLS slot in the numeric-core DSO: the module's K controllers and
+// the core's C row bridge must observe the SAME scheduler context.
+extern "C" void* kpm_cpu_pool_context() {
+  static thread_local kpm::cpu_tasks::Context context;
+  return &context;
+}
 namespace {
 struct Matrix {
   const int *rows,*columns,*mr,*mc,*me,*pr,*pc;
@@ -315,4 +322,50 @@ extern "C" int kpm_cpu_plan_flags(void* plan) {
   if(!plan)return 0;
   const auto& p=*static_cast<const CpuPlan*>(plan);
   return (p.real?1:0)+(p.pair && p.use_pair?2:0)+(p.guard_fallback?4:0);
+}
+
+// Called by the K controller; helpers only touch disjoint row/probe outputs.
+extern "C" int kpm_cpu_pool_threads() {
+  auto* pool=kpm::cpu_tasks::context().pool;
+  return pool?pool->workers():0;
+}
+extern "C" void kpm_cpu_pool_rows(void* plan,int tiles,const int* first,const int* last,
+    int blocks,const double* input,double* previous,double alpha,double beta,double* inner,double* norm) {
+  const auto& p=*static_cast<const CpuPlan*>(plan);
+  struct Work {
+    const CpuPlan& p;int tiles;const int *first,*last;int blocks,grain;
+    const double* input;double* previous;double alpha,beta;double *inner,*norm;
+  } work{p,tiles,first,last,blocks,p.pair && p.use_pair?2:1,input,previous,alpha,beta,inner,norm};
+  const auto groups=(blocks+work.grain-1)/work.grain;
+  const auto count=static_cast<std::size_t>(tiles)*groups;
+  const auto run=[](void* data,std::size_t index) {
+    const auto& w=*static_cast<const Work*>(data);
+    const int tile=index%w.tiles,block=(index/w.tiles)*w.grain;
+    const auto vectors=static_cast<std::size_t>(block)*w.p.n*w.p.lanes*4;
+    const auto partial=(static_cast<std::size_t>(block)*w.tiles+tile)*w.p.lanes;
+    w.p.advance(w.first[tile]-1,w.last[tile],std::min(w.grain,w.blocks-block),w.p.lanes*w.tiles,
+        w.input+vectors,w.previous+vectors,w.alpha,w.beta,w.inner+partial,w.norm+partial);
+  };
+  auto* pool=kpm::cpu_tasks::context().pool;
+  if(pool)pool->rows(count,run,&work);
+  else for(std::size_t i=0;i<count;++i)run(&work,i);
+}
+
+// First-touch vector storage through the same pool as the recurrence.
+extern "C" void kpm_cpu_pool_zero(int n,int lanes,int tiles,const int* first,const int* last,
+    int blocks,double* vectors) {
+  struct Work {int n,lanes,tiles;const int *first,*last;double* vectors;};
+  Work work{n,lanes,tiles,first,last,vectors};
+  const auto run=[](void* data,std::size_t index) {
+    const auto& w=*static_cast<const Work*>(data);
+    const auto tile=index%w.tiles,block=index/w.tiles;
+    const auto plane=static_cast<std::size_t>(w.n)*w.lanes;
+    const auto begin=static_cast<std::size_t>(w.first[tile]-1)*w.lanes;
+    const auto end=static_cast<std::size_t>(w.last[tile])*w.lanes;
+    for(int p=0;p<4;++p)std::fill(w.vectors+(block*4+p)*plane+begin,w.vectors+(block*4+p)*plane+end,0.0);
+  };
+  const auto count=static_cast<std::size_t>(tiles)*blocks;
+  auto* pool=kpm::cpu_tasks::context().pool;
+  if(pool)pool->rows(count,run,&work);
+  else for(std::size_t i=0;i<count;++i)run(&work,i);
 }

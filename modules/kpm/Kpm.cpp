@@ -9,6 +9,7 @@
 #include "KpmOptions.h"
 #include "KpmParallelMoments.h"
 #include "KpmKQueue.h"
+#include "KpmCpuKQueue.h"
 
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/atomistic/BulkCrystal.h"
@@ -2093,7 +2094,7 @@ Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
 std::string
 Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
     double& moment_seconds, std::size_t processed, std::size_t total, const kpm::MomentFileRecord* validate,
-    const std::function<void()>& while_gpu, kpm::KQueue* k_queue, std::size_t task_id)
+    const std::function<void()>& while_gpu, kpm::KQueue* k_queue, std::size_t task_id, kpm::CpuKQueue* cpu_queue)
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
@@ -2341,6 +2342,113 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
             throw SolveFailedException("KPM K-queue bounds retry failed");
           });
           return {};
+        }
+
+        // CPU workers own independent raw CSR and prepared/symbolic Fortran
+        // state. No provider, communicator, cache or shared probe RNG is used
+        // on a compute worker.
+        if(cpu_queue)
+        {
+          const std::size_t raw_bytes=rows.capacity()*sizeof(int)+columns.capacity()*sizeof(int)+
+              values.capacity()*sizeof(libMesh::Complex);
+          const std::size_t n=dimension,nnz=nonzeros,cap=256u*1024u*1024u;
+          const std::size_t rhs=static_cast<std::size_t>(num_probes)*std::min(batch_limit,requests.size());
+          const std::size_t lanes=rhs>=16?8:4,padded=((rhs+lanes-1)/lanes)*lanes;
+          const std::size_t tiles=std::min(n,std::max<std::size_t>(1,(n+2*nnz+16383)/16384));
+          const std::size_t recurrence=std::min(cap,std::max(
+              padded*(32*n+8*static_cast<std::size_t>(_num_moments)+32*tiles+8),
+              48*n*std::min<std::size_t>(16,rhs)));
+          const std::size_t packing=std::min(cap,40*nnz+4*(n+1));
+          // Raw replay copy, compacted/symbolic operators, actual padded RHS
+          // workspace and optional pack; small K jobs do not reserve 512 MiB.
+          const std::size_t task_bytes=raw_bytes+(n+1)*20+n*40+nnz*52+
+              batch_limit*(phase_bytes+static_cast<std::size_t>(_num_moments)*sizeof(double))+
+              recurrence+packing;
+          if(cpu_queue->admit(dimension,_num_moments,task_bytes))
+          {
+            cpu_queue->reserve(task_bytes);
+            struct CpuCsr {
+              std::vector<int> rows,columns;
+              std::vector<libMesh::Complex> values;
+            };
+            columns.resize(nonzeros);values.resize(nonzeros);
+            auto raw=std::make_shared<CpuCsr>();
+            raw->rows=std::move(rows);raw->columns=std::move(columns);raw->values=std::move(values);
+            auto saved_requests=requests;
+            auto saved_group=groups?group:std::vector<int>{};
+            auto saved_color=std::move(color);
+            cpu_queue->submit(task_bytes,static_cast<double>(num_probes)*projections,
+                [this,raw,saved_requests,record,saved_group=std::move(saved_group),
+                 saved_color=std::move(saved_color),dimension,nonzeros,num_probes,groups,orbitals_per_atom,
+                 norm_squared,color_period,block_size,batch_limit,cells,bounds_seed,cpu_queue]
+            {
+              std::vector<std::int64_t> batch_seeds;
+              std::vector<double> batch_moments;
+              std::vector<libMesh::Complex> batch_phase;
+              std::array<char,256> error{};int dummy=0;libMesh::Complex unused{};
+              // Keep original CSR for a whole-K replay if a later projector
+              // exposes an eigenvalue outside the first batch's Lanczos scale.
+              for(int attempt=0;attempt<2;++attempt)
+              {
+                auto matrix=*raw;
+                struct OperatorScope {~OperatorScope(){kpm_release_operator();}} operator_scope;
+                double first_center=0,first_width=0;
+                bool replay=false;
+                for(std::size_t first=0;first<saved_requests.size();first+=batch_limit)
+                {
+                  const int count=std::min(batch_limit,saved_requests.size()-first);
+                  batch_seeds.resize(count);batch_moments.resize(static_cast<std::size_t>(_num_moments)*count);
+                  batch_phase.resize(groups?_unfold_positions.size()*count:0);
+                  for(int p=0;p<count;++p)batch_seeds[p]=saved_requests[first+p].seed;
+                  if(groups)
+                  {
+                    const auto atoms=_unfold_positions.size();const double amplitude=1/std::sqrt(cells);
+                    const auto make_phase=[&](std::size_t index,int)
+                    {
+                      const auto& request=saved_requests[first+index/atoms];
+                      const double sign=request.time_reversed?-0.1:0.1;
+                      batch_phase[index]=std::polar(amplitude,sign*(request.point*_unfold_positions[index%atoms]));
+                    };
+                    if(batch_phase.size()>=32768)
+                      cpu_queue->chunks((batch_phase.size()+1023)/1024,[&](std::size_t chunk)
+                      {
+                        const auto end=std::min(batch_phase.size(),(chunk+1)*1024);
+                        for(auto i=chunk*1024;i<end;++i)make_phase(i,0);
+                      });
+                    else for(std::size_t i=0;i<batch_phase.size();++i)make_phase(i,0);
+                  }
+                  double center=0,width=0;
+                  const int status=kpm_compute_moments(dimension,nonzeros,matrix.rows.data(),
+                      nonzeros?matrix.columns.data():&dummy,nonzeros?matrix.values.data():&unused,
+                      _num_moments,num_probes,count,batch_seeds.data(),bounds_seed,&center,&width,
+                      batch_moments.data(),0,static_cast<int>(_cpu_parallel),error.data(),error.size(),
+                      groups,groups?saved_group.data():&dummy,groups?batch_phase.data():&unused,
+                      orbitals_per_atom,norm_squared,attempt?0:_lanczos_steps,color_period,
+                      color_period>1?saved_color.data():&dummy,block_size,
+                      saved_requests.size()>batch_limit?(first==0?1:2):0,1,0.0,0.0);
+                  if(status)throw SolveFailedException(error.front()?error.data():kpm_error(status));
+                  if(!first){first_center=center;first_width=width;}
+                  else if(center!=first_center || width!=first_width)
+                  {
+                    if(attempt)throw SolveFailedException("KPM CPU K-queue scale changed after enclosing-bounds retry");
+                    replay=true;break;
+                  }
+                  for(int p=0;p<count;++p)
+                  {
+                    auto& request=saved_requests[first+p];auto& sample=request.sample;
+                    sample.center=center;sample.half_width=width;
+                    const auto begin=batch_moments.begin()+static_cast<std::size_t>(p)*_num_moments;
+                    sample.moments.assign(begin,begin+_num_moments);
+                    request.record=record;request.record.center=center;request.record.half_width=width;
+                  }
+                }
+                if(!replay)return;
+                kpm_profile_scalar_note("KPM CPU K queue: replay all K projectors on Gershgorin bounds");
+              }
+              throw SolveFailedException("KPM CPU K-queue bounds retry failed");
+            });
+            return {};
+          }
         }
 
         double compute_begin=0, compute_end=0;
@@ -3124,6 +3232,7 @@ Kpm::do_solve()
     // Record storage outlives every callback, including on exceptional exits.
     std::vector<std::vector<kpm::MomentFileRecord>> group_records(folded_jobs.size());
     std::unique_ptr<kpm::KQueue> k_queue;
+    std::unique_ptr<kpm::CpuKQueue> cpu_queue;
     const auto queue_start=KpmClock::now();
     const double assembly_before=kpm_profile_value(kpm::Assembly),moments_before=moment_seconds;
     if(_use_gpu && _gpu_devices!=1 && comm.size()==1 && thread_support>=MPI_THREAD_FUNNELED &&
@@ -3137,8 +3246,23 @@ Kpm::do_solve()
         k_queue.reset(new kpm::KQueue(visible,_gpu_devices,static_cast<double>(count)*_num_probes));
       }
     }
+    if(!_use_gpu && _cpu_parallel==CpuParallel::automatic && comm.size()==1 &&
+        main_thread && !folded_jobs.empty())
+    {
+      if(thread_support>=MPI_THREAD_FUNNELED)
+      {
+        cpu_queue.reset(new kpm::CpuKQueue());
+        if(!cpu_queue->eligible())cpu_queue.reset();
+      }
+      else Messages::info("KPM CPU K queue disabled: MPI provides THREAD_SINGLE.");
+    }
+    std::vector<std::size_t> group_order(folded_jobs.size());
+    std::iota(group_order.begin(),group_order.end(),0);
+    if(cpu_queue)
+      std::stable_sort(group_order.begin(),group_order.end(),[&](std::size_t a,std::size_t b)
+      {return folded_jobs[a].size()>folded_jobs[b].size();});
     std::size_t computed = 0;
-    for (std::size_t group_index=0;group_index<folded_jobs.size();++group_index)
+    for (const auto group_index:group_order)
     {
       const auto& group = folded_jobs[group_index];
       auto& records=group_records[group_index];records.resize(group.size());
@@ -3151,7 +3275,7 @@ Kpm::do_solve()
             job.sample, records[i], job.time_reversed});
       }
       std::function<void()> prefetch;
-      if (!k_queue && _pipeline_enabled && group_index+1<folded_jobs.size())
+      if (!k_queue && !cpu_queue && _pipeline_enabled && group_index+1<folded_jobs.size())
       {
         const auto next = jobs[folded_jobs[group_index+1].front()].folded;
         prefetch = [&,next]
@@ -3164,9 +3288,9 @@ Kpm::do_solve()
         };
       }
       compute_moments(jobs[group.front()].folded, requests, moment_seconds, computed, count,
-          nullptr,prefetch,k_queue.get(),group_index);
+          nullptr,prefetch,k_queue.get(),group_index,cpu_queue.get());
       computed += group.size();
-      if(!k_queue)
+      if(!k_queue && !cpu_queue)
       {
         if(save_requested)root_operation([&]
         {
@@ -3178,10 +3302,11 @@ Kpm::do_solve()
         for(const auto id:group)jobs[id].ready=true;
       }
     }
-    if(k_queue)
+    if(k_queue || cpu_queue)
     {
-      k_queue->finish();
-      // Elapsed stage wall time includes overlapping assembly and GPU work;
+      if(k_queue)k_queue->finish();
+      if(cpu_queue)cpu_queue->finish();
+      // Elapsed stage wall time includes overlapping assembly and compute;
       // count assembly once rather than adding the sum of worker times.
       moment_seconds=moments_before+std::max(0.0,elapsed_seconds(queue_start)-
           (kpm_profile_value(kpm::Assembly)-assembly_before));
@@ -3196,6 +3321,7 @@ Kpm::do_solve()
       });
       for(const auto& group:folded_jobs)for(auto id:group)jobs[id].ready=true;
       k_queue.reset();
+      cpu_queue.reset(); // join workers and restore the caller's OpenMP budget
     }
 
     pending &= ~selected;

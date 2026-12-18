@@ -1,8 +1,8 @@
 ! This file is part of TiberCAD and is licensed under GPL-3.0-or-later.
 
 ! One prepared operator is owned by a serial caller's explicit batch scope.
-! MPI processes own separate state. Preparation is serial; CUDA K workers use
-! independent exported snapshots and never enter this module.
+! MPI processes and CPU K workers own separate state. CPU queue workers use
+! thread-local prepared/symbolic caches; CUDA K workers use exported snapshots.
 ! CSR work arrays stay with that caller and are compacted/scaled only once.
 ! No H or recurrence vectors are retained for the whole k grid.
 module kpm_prepared_state
@@ -19,6 +19,14 @@ module kpm_prepared_state
   ! It contains no values, bounds, seeds or recurrence vectors.
   integer(c_int), allocatable :: pattern_rows(:), pattern_columns(:)
   integer(c_int), allocatable :: pattern_mr(:), pattern_mc(:), pattern_me(:)
+! Each CPU K controller keeps its prepared state on one OS thread.
+! Shared-pool row helpers touch only explicit C++ plans and vector slices.
+! Keep both numeric AND symbolic state private, including allocation metadata.
+!$omp threadprivate(cached_valid, cached_triangular, cached_n, cached_nnz, cached_end, &
+!$omp& cached_lanczos, cached_seed, cached_center, cached_width, cached_safe_center, &
+!$omp& cached_safe_width, cached_trial_center, cached_trial_width, cached_diagonal, &
+!$omp& cached_rows, cached_columns, cached_entries, pattern_rows, pattern_columns, &
+!$omp& pattern_mr, pattern_mc, pattern_me)
 contains
   subroutine kpm_release_operator() bind(C)
 #ifdef KPM_WITH_CUDA
@@ -36,6 +44,15 @@ contains
     call kpm_cuda_invalidate_operator()
 #endif
   end subroutine kpm_release_operator
+  subroutine kpm_release_thread_state() bind(C)
+    ! Explicitly free allocatable thread-local caches before a queue worker exits.
+    call kpm_release_operator()
+    if (allocated(pattern_rows)) deallocate(pattern_rows)
+    if (allocated(pattern_columns)) deallocate(pattern_columns)
+    if (allocated(pattern_mr)) deallocate(pattern_mr)
+    if (allocated(pattern_mc)) deallocate(pattern_mc)
+    if (allocated(pattern_me)) deallocate(pattern_me)
+  end subroutine kpm_release_thread_state
 end module kpm_prepared_state
 
 ! Validate the module kernel image on the GPU selected by the shared runtime.
@@ -63,7 +80,7 @@ function kpm_check_cuda(error, error_size) result(status) bind(C)
 end function kpm_check_cuda
 
 
-function kpm_compute_moments(n, nnz, row_ptr, column, values, &
+recursive function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     num_moments, num_probes, projections, seeds, bounds_seed, center, half_width, moments, &
     use_cuda, cpu_parallel, error, error_size, groups, group, phase, orbitals_per_atom, &
     trace_weight, lanczos_steps, color_period, color, block_size, prepared, gpu_devices, &
@@ -102,7 +119,8 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
       (-1.0_c_double, 0.0_c_double), (0.0_c_double, -1.0_c_double)]
   integer(c_int64_t) :: effective_cpu_workspace
   integer :: i, j, entry, alloc_status, read_begin, read_end, write_entry, total_probes
-  integer :: thread_limit, probe_workers, row_workers, block_width, tile_rows, num_tiles, work_tiles, workspace_lanes
+  integer :: pool_threads, thread_limit, probe_workers, row_workers, block_width
+  integer :: tile_rows, num_tiles, work_tiles, workspace_lanes
   integer(c_int), allocatable, target :: mirror_rows(:), mirror_columns(:), mirror_entries(:)
   integer, allocatable :: tile_begin(:), tile_end(:)
   logical :: has_lower, has_upper, triangular, reuse_gpu, soa_done
@@ -112,6 +130,10 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
   integer(c_int64_t), allocatable :: rng_states(:), cycle_seeds(:)
 #include "KpmTiming.fh"
   interface
+    function kpm_cpu_pool_threads() result(threads) bind(C)
+      import c_int
+      integer(c_int) :: threads
+    end function
     function kpm_cpu_workspace_budget() result(bytes) bind(C)
       import c_int64_t
       integer(c_int64_t) :: bytes
@@ -351,7 +373,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
 
 contains
 
-  subroutine export_operator()
+  recursive subroutine export_operator()
 #ifdef KPM_WITH_CUDA
     gpu_mirror_rows = c_null_ptr
     gpu_mirror_columns = c_null_ptr
@@ -373,7 +395,7 @@ contains
 #endif
   end subroutine
 
-  subroutine save_operator()
+  recursive subroutine save_operator()
     if (prepared == 0 .or. status /= 0) return
     cached_n = n
     cached_nnz = nnz
@@ -394,7 +416,7 @@ contains
     cached_valid = .true.
   end subroutine save_operator
 
-  subroutine run_expansion()
+  recursive subroutine run_expansion()
     if (use_cuda /= 0) then
 #ifdef KPM_WITH_CUDA
       kpm_mark = kpm_wall_seconds()
@@ -426,6 +448,7 @@ contains
     end if
 
     kpm_mark = kpm_wall_seconds()
+    pool_threads = kpm_cpu_pool_threads()
     thread_limit = 1
 !$ thread_limit = omp_get_max_threads()
     ! Reuse a bounded set of recurrence vectors even for many probes or threads.
@@ -434,6 +457,11 @@ contains
     probe_workers = min(thread_limit, total_probes, workspace_lanes)
     tile_rows = max(min_tile_rows, 1 + (n - 1) / max_tiles)
     num_tiles = 1 + (n - 1) / tile_rows
+    ! Pool tasks target sparse work, with no fixed thread-count/tile-count cap.
+    ! Keep enough work per claim to amortize scheduling; probe pairs are a
+    ! second independent task dimension. Balance uses the implicit neighbors.
+    if (pool_threads > 0) num_tiles = int(min(int(n,c_int64_t), max(1_c_int64_t, &
+        (int(n,c_int64_t) + 2_c_int64_t*(write_entry-1) + 16383_c_int64_t) / 16384_c_int64_t)))
     work_tiles = min(num_tiles, max(n, write_entry - 1) / min_entries_per_tile)
     row_workers = max(1, min(thread_limit, work_tiles))
 
@@ -448,10 +476,11 @@ contains
     cycle_seeds = seeds
     moments = 0.0_c_double
 
-    ! Keep explicit probe scheduling and small jobs on the reference path.
-    ! The SoA engine uses one row team across all resident probe tiles.
+    ! Explicit probe scheduling retains the reference path. Pool jobs also
+    ! use SoA for small matrices/probe counts/orders to expose ready row work.
     soa_done = .false.
-    if (cpu_parallel /= cpu_parallel_probe .and. n >= 16384 .and. total_probes >= 4 .and. num_moments >= 128) then
+    if (cpu_parallel /= cpu_parallel_probe .and. (n >= 16384 .or. pool_threads > 0) .and. &
+        (total_probes >= 4 .or. pool_threads > 0) .and. (num_moments >= 128 .or. pool_threads > 0)) then
       call compute_soa(alloc_status)
       soa_done = alloc_status == 0
     end if
@@ -486,7 +515,7 @@ contains
     call kpm_profile_add(kpm_t_cpuexpansion, kpm_wall_seconds() - kpm_mark)
   end subroutine run_expansion
 
-  subroutine prepare_batch(first_probe, width, probe_seeds)
+  recursive subroutine prepare_batch(first_probe, width, probe_seeds)
     integer, intent(in) :: first_probe, width
     integer(c_int64_t), intent(out) :: probe_seeds(width)
     integer :: lane, probe, projection, orbital
@@ -509,7 +538,7 @@ contains
     end do
   end subroutine prepare_batch
 
-  subroutine accumulate_batch(first_probe, width, probe_moments)
+  recursive subroutine accumulate_batch(first_probe, width, probe_moments)
     integer, intent(in) :: first_probe, width
     real(c_double), intent(in) :: probe_moments(0:num_moments - 1, width)
     integer :: lane, projection
@@ -520,7 +549,7 @@ contains
     end do
   end subroutine accumulate_batch
 
-  subroutine lanczos_bounds(shift, scale)
+  recursive subroutine lanczos_bounds(shift, scale)
     real(c_double), intent(out) :: shift, scale
     complex(c_double_complex), allocatable, target :: work(:, :)
     complex(c_double_complex), pointer, contiguous :: prev(:), curr(:), next(:), spare(:)
@@ -650,7 +679,7 @@ contains
   end subroutine lanczos_bounds
 
   ! Sturm bisection on the small real Lanczos tridiagonal.
-  real(c_double) function tridiagonal_edge(alpha, beta, rank) result(edge)
+  recursive real(c_double) function tridiagonal_edge(alpha, beta, rank) result(edge)
     real(c_double), intent(in) :: alpha(:), beta(:)
     integer, intent(in) :: rank
     real(c_double), parameter :: pivot_min = sqrt(tiny(1.0_c_double))
@@ -692,7 +721,7 @@ contains
     next_state = ieor(next_state, ishft(next_state, 17))
   end function next_random_state
 
-  subroutine compute_probes(allocation_status)
+  recursive subroutine compute_probes(allocation_status)
     integer, intent(out) :: allocation_status
     integer :: lane, first_probe, width
     complex(c_double_complex), allocatable :: work(:, :, :)
@@ -820,7 +849,7 @@ contains
     end if
   end subroutine advance_probe
 
-  subroutine compute_blocks(allocation_status)
+  recursive subroutine compute_blocks(allocation_status)
     integer, intent(out) :: allocation_status
     integer :: block_workers, max_lanes, num_blocks, probes_per_block, extra_probes
     integer :: first_block, last_block, batch_start, batch_end, block, first_probe, last_probe, lane
@@ -878,7 +907,7 @@ contains
   ! One row team advances every resident probe tile at the same polynomial
   ! order. Real/imaginary planes and fixed 4/8-lane kernels avoid complex
   ! shuffles and runtime-width loops in the sparse inner product.
-  subroutine compute_soa(allocation_status)
+  recursive subroutine compute_soa(allocation_status)
     integer, intent(out) :: allocation_status
     integer :: lanes, max_blocks, blocks, capacity, width, first_probe
     integer :: tile, block, step, current, previous, spare, slot, lane, probe, active, actual_workers, trial
@@ -903,6 +932,19 @@ contains
         type(c_ptr),value :: mr,mc,me,pr,pc,hr,hi
         type(c_ptr) :: plan
       end function
+      subroutine kpm_cpu_pool_zero(n,lanes,tiles,first,last,blocks,vectors) bind(C)
+        import c_ptr,c_int
+        integer(c_int),value :: n,lanes,tiles,blocks
+        integer(c_int),intent(in) :: first(*),last(*)
+        type(c_ptr),value :: vectors
+      end subroutine
+      subroutine kpm_cpu_pool_rows(plan,tiles,first,last,blocks,input,previous,alpha,beta,inner,squared) bind(C)
+        import c_ptr,c_int,c_double
+        type(c_ptr),value :: plan,input,previous,inner,squared
+        integer(c_int),value :: tiles,blocks
+        integer(c_int),intent(in) :: first(*),last(*)
+        real(c_double),value :: alpha,beta
+      end subroutine
       subroutine kpm_cpu_plan_destroy(plan) bind(C)
         import c_ptr
         type(c_ptr),value :: plan
@@ -1004,18 +1046,23 @@ contains
 !$omp     lanes,blocks,width,first_probe,num_tiles,tile_begin,tile_end,row_workers,n, &
 !$omp     num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi,row_ptr,column,values,diagonal,actual_workers, &
 !$omp     packed_rows,packed_columns,packed_real,packed_imag,trial_start,layout_error,layout_reason,nnz, &
-!$omp     direct_plan,packed_plan,active_plan,max_blocks,chosen_mode,mode_time,mode_error) &
+!$omp     direct_plan,packed_plan,active_plan,max_blocks,chosen_mode,mode_time,mode_error,pool_threads) &
 !$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta,trial,guard_status,mode) &
 !$omp     num_threads(row_workers) if(row_workers > 1)
 !$omp single
 !$    actual_workers = omp_get_num_threads()
+      if (pool_threads > 0) actual_workers = pool_threads
 !$omp end single
-      ! Match first touch to the recurrence's row-tile ownership for all probes.
+      ! First touch uses the same shared workers as numeric row tasks.
+      if (pool_threads > 0) call kpm_cpu_pool_zero(n,lanes,num_tiles,tile_begin,tile_end,blocks, &
+          c_loc(work(1,1,1,1,1)))
 !$omp do schedule(static)
       do tile = 1, num_tiles
-        do block = 1, blocks
-          work(:, tile_begin(tile):tile_end(tile), :, :, block) = 0.0_c_double
-        end do
+        if (pool_threads == 0) then
+          do block = 1, blocks
+            work(:, tile_begin(tile):tile_end(tile), :, :, block) = 0.0_c_double
+          end do
+        end if
       end do
 !$omp end do
 !$omp do schedule(static)
@@ -1048,9 +1095,13 @@ contains
           trial_start = kpm_wall_seconds()
 !$omp end master
 !$omp barrier
+          if (pool_threads > 0) call kpm_cpu_pool_rows(active_plan,num_tiles,tile_begin,tile_end,blocks, &
+              c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)),1.0_c_double,0.0_c_double, &
+              c_loc(inner(1,1,1,1)),c_loc(squared(1,1,1,1)))
 !$omp do schedule(static) reduction(max:layout_error)
           do tile = 1, num_tiles
-            call kpm_cpu_plan_rows(active_plan,tile_begin(tile),tile_end(tile),blocks,lanes*num_tiles, &
+            if (pool_threads == 0) call kpm_cpu_plan_rows( &
+                active_plan,tile_begin(tile),tile_end(tile),blocks,lanes*num_tiles, &
                 c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)),1.0_c_double,0.0_c_double, &
                 c_loc(inner(1,tile,1,1)),c_loc(squared(1,tile,1,1)))
             do block = 1, blocks
@@ -1109,10 +1160,16 @@ contains
       current = 1; previous = 2; slot = 1
       alpha = 1.0_c_double; beta = 0.0_c_double
       do step = 1, num_moments / 2
+        ! A synchronous pool batch joins this K only; waiting controllers help
+        ! ready row/probe tasks of other K jobs instead of holding a row team.
+        if (pool_threads > 0) call kpm_cpu_pool_rows(active_plan,num_tiles,tile_begin,tile_end,blocks, &
+            c_loc(work(1,1,1,current,1)),c_loc(work(1,1,1,previous,1)),alpha,beta, &
+            c_loc(inner(1,1,1,slot)),c_loc(squared(1,1,1,slot)))
 !$omp do schedule(static)
         do tile = 1, num_tiles
           ! Resolve ISA/layout once; process probe pairs with shared H loads.
-          call kpm_cpu_plan_rows(active_plan,tile_begin(tile),tile_end(tile),blocks,lanes*num_tiles, &
+          if (pool_threads == 0) call kpm_cpu_plan_rows( &
+                active_plan,tile_begin(tile),tile_end(tile),blocks,lanes*num_tiles, &
               c_loc(work(1,1,1,current,1)),c_loc(work(1,1,1,previous,1)),alpha,beta, &
               c_loc(inner(1,tile,1,slot)),c_loc(squared(1,tile,1,slot)))
         end do
@@ -1225,7 +1282,7 @@ contains
     end if
   end subroutine initialize_soa
 
-  subroutine pack_cpu_rows(reserved, packed_rows, packed_columns, packed_real, packed_imag)
+  recursive subroutine pack_cpu_rows(reserved, packed_rows, packed_columns, packed_real, packed_imag)
     integer(c_int64_t), intent(in) :: reserved
     integer(c_int), allocatable, target, intent(out) :: packed_rows(:), packed_columns(:)
     real(c_double), allocatable, target, intent(out) :: packed_real(:), packed_imag(:)
@@ -1284,7 +1341,7 @@ contains
 
   ! Balance entries (including implicit Hermitian neighbors), not just rows.
   ! Tiles remain contiguous for locality and have deterministic boundaries.
-  subroutine balance_row_tiles(allocation_status)
+  recursive subroutine balance_row_tiles(allocation_status)
     integer, intent(out) :: allocation_status
     integer :: tile, row, last_allowed
     integer(c_int64_t) :: total, consumed, weight, target
@@ -1313,7 +1370,7 @@ contains
   end subroutine balance_row_tiles
 
   ! Index the implicit Hermitian rows without copying complex values.
-  subroutine index_mirror(allocation_status)
+  recursive subroutine index_mirror(allocation_status)
     integer, intent(out) :: allocation_status
     integer :: row, col, idx, slot, offdiagonal, cache_status
 
