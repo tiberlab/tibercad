@@ -11,6 +11,7 @@
 #include <immintrin.h>
 #define KPM_CPU_AVX2 1
 #define KPM_AVX2_TARGET __attribute__((target("avx2,fma")))
+#define KPM_AVX512_TARGET __attribute__((target("avx512f,avx2,fma")))
 #endif
 // One TLS slot in the numeric-core DSO: the module's K controllers and
 // the core's C row bridge must observe the SAME scheduler context.
@@ -28,6 +29,18 @@ bool avx2_available() {
   static const bool available=[] {
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  }();
+  return available;
+#else
+  return false;
+#endif
+}
+bool avx512_available() {
+#ifdef KPM_CPU_AVX2
+  static const bool available=[] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") &&
+        __builtin_cpu_supports("fma");
   }();
   return available;
 #else
@@ -207,13 +220,90 @@ KPM_AVX2_TARGET void paired_rows(const Matrix& h,int n,int first,int last,const 
   }
 }
 #endif
+#ifdef KPM_CPU_AVX2
+// A register holds all eight SIMD lanes. Single/pair variants share the same
+// arithmetic; paired probes reuse H/index loads and keep dot/norm accumulators
+// in registers rather than loading/storing them after every sparse row.
+// Four-lane batches use masked memory accesses, including the final H row.
+template<int L,int B,bool Packed,bool Mirror,bool Real>
+KPM_AVX512_TARGET void wide_rows(const Matrix& h,int n,int first,int last,const double* input,
+    double* previous,double alpha,double beta,double* inner,double* norm,
+    std::size_t vector_stride,std::size_t partial_stride) {
+  constexpr __mmask8 mask=L==8?0xff:0x0f;
+  const auto plane=static_cast<std::size_t>(n)*L;
+  __m512d dots[B],norms[B];
+  for(int b=0;b<B;++b){dots[b]=_mm512_setzero_pd();norms[b]=_mm512_setzero_pd();}
+  const auto a=_mm512_set1_pd(alpha),beta_v=_mm512_set1_pd(beta);
+  for(int row=first;row<last;++row) {
+    const auto offset=static_cast<std::size_t>(row)*L;
+    __m512d re[B],im[B];
+    const auto diagonal=_mm512_set1_pd(h.diagonal[row]);
+    for(int b=0;b<B;++b) {
+      const auto pos=b*vector_stride+offset;
+      re[b]=_mm512_mul_pd(diagonal,_mm512_maskz_loadu_pd(mask,input+pos));
+      im[b]=_mm512_mul_pd(diagonal,_mm512_maskz_loadu_pd(mask,input+plane+pos));
+    }
+    const int passes=Packed?1:(Mirror?2:1);
+    for(int pass=0;pass<passes;++pass) {
+      const int* rows=Packed?h.pr:(pass?h.mr:h.rows);
+      const int* cols=Packed?h.pc:(pass?h.mc:h.columns);
+      for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
+        const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
+        const auto hr=_mm512_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
+        const auto hi=Real?_mm512_setzero_pd():
+            _mm512_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
+        const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
+        for(int b=0;b<B;++b) {
+          const auto pos=b*vector_stride+neighbor;
+          const auto xr=_mm512_maskz_loadu_pd(mask,input+pos);
+          const auto xi=_mm512_maskz_loadu_pd(mask,input+plane+pos);
+          re[b]=_mm512_fmadd_pd(hr,xr,re[b]);im[b]=_mm512_fmadd_pd(hr,xi,im[b]);
+          if(!Real) {
+            re[b]=_mm512_fnmadd_pd(hi,xi,re[b]);im[b]=_mm512_fmadd_pd(hi,xr,im[b]);
+          }
+        }
+      }
+    }
+    for(int b=0;b<B;++b) {
+      const auto pos=b*vector_stride+offset;
+      const auto yr=_mm512_fmadd_pd(a,re[b],_mm512_mul_pd(beta_v,_mm512_maskz_loadu_pd(mask,previous+pos)));
+      const auto yi=_mm512_fmadd_pd(a,im[b],_mm512_mul_pd(beta_v,_mm512_maskz_loadu_pd(mask,previous+plane+pos)));
+      _mm512_mask_storeu_pd(previous+pos,mask,yr);_mm512_mask_storeu_pd(previous+plane+pos,mask,yi);
+      dots[b]=_mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask,input+pos),yr,dots[b]);
+      dots[b]=_mm512_fmadd_pd(_mm512_maskz_loadu_pd(mask,input+plane+pos),yi,dots[b]);
+      norms[b]=_mm512_fmadd_pd(yr,yr,norms[b]);norms[b]=_mm512_fmadd_pd(yi,yi,norms[b]);
+    }
+  }
+  for(int b=0;b<B;++b) {
+    _mm512_mask_storeu_pd(inner+b*partial_stride,mask,dots[b]);
+    _mm512_mask_storeu_pd(norm+b*partial_stride,mask,norms[b]);
+  }
+}
+template<int L,bool Packed,bool Mirror,bool Real>
+KPM_AVX512_TARGET void wide_single(const Matrix& h,int n,int first,int last,const double* input,
+    double* previous,double alpha,double beta,double* inner,double* norm) {
+  wide_rows<L,1,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm,0,0);
+}
+template<int L,bool Packed,bool Mirror,bool Real>
+KPM_AVX512_TARGET void wide_pair(const Matrix& h,int n,int first,int last,const double* input,
+    double* previous,double alpha,double beta,double* inner,double* norm,
+    std::size_t vector_stride,std::size_t partial_stride) {
+  wide_rows<L,2,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm,
+      vector_stride,partial_stride);
+}
+#endif
 using RowKernel=void(*)(const Matrix&,int,int,int,const double*,double*,double,double,double*,double*);
 using PairKernel=void(*)(const Matrix&,int,int,int,const double*,double*,double,double,double*,double*,
     std::size_t,std::size_t);
 struct CpuPlan {
-  Matrix h;int n,lanes;bool real=false,guard_fallback=false,use_pair=true;
-  RowKernel single=nullptr,reference=nullptr;
-  PairKernel pair=nullptr;
+  Matrix h;int n,lanes;bool real=false,guard_fallback=false,use_pair=true,wide=false;
+  RowKernel single=nullptr,reference=nullptr,base_single=nullptr,wide_single=nullptr;
+  PairKernel pair=nullptr,base_pair=nullptr,wide_pair=nullptr;
+  void reference_fallback() {
+    single=base_single=reference;pair=base_pair=nullptr;
+    wide_single=nullptr;wide_pair=nullptr;wide=false;
+    real=false;guard_fallback=true;
+  }
   void advance(int first,int last,int blocks,int partial_stride,const double* input,double* previous,
       double alpha,double beta,double* inner,double* norm) const {
     const auto stride=static_cast<std::size_t>(n)*lanes*4;
@@ -231,7 +321,12 @@ void bind_plan(CpuPlan& p) {
   if(avx2_available()){
     p.single=&avx2_rows<L,Packed,Mirror,Real>;
     p.reference=&avx2_rows<L,Packed,Mirror,false>;
-    p.pair=&paired_rows<L,Packed,Mirror,Real>;return;
+    p.pair=&paired_rows<L,Packed,Mirror,Real>;
+    if(avx512_available()) {
+      p.wide_single=&wide_single<L,Packed,Mirror,Real>;
+      p.wide_pair=&wide_pair<L,Packed,Mirror,Real>;
+    }
+    return;
   }
 #endif
   p.single=&portable_rows<L,Packed,Mirror,Real>;
@@ -261,7 +356,9 @@ extern "C" std::int64_t kpm_cpu_pack_budget(std::int64_t reserved) {
     return static_cast<std::int64_t>(std::min(256.0*1024*1024,spare*0.125));
   }catch(...){return 0;} // Optional packing must retain its low-memory fallback.
 }
-extern "C" const char* kpm_cpu_scalar_kernel(){return avx2_available()?"AVX2/FMA":"portable SIMD";}
+extern "C" const char* kpm_cpu_scalar_kernel(){
+  return avx512_available()?"AVX2/FMA + AVX-512 candidates":(avx2_available()?"AVX2/FMA":"portable SIMD");
+}
 extern "C" void kpm_cpu_scalar_rows(int n,int lanes,int first,int last,const int* row,const int* col,
     const void* values,const double* diagonal,const void* mr,const void* mc,const void* me,
     const void* pr,const void* pc,const void* hr,const void* hi,const double* input,double* previous,
@@ -287,6 +384,7 @@ extern "C" void* kpm_cpu_plan_create(int n,int lanes,const int* row,const int* c
       if((p->h.pr?p->h.im[e]:p->h.values[2*e+1])!=0){p->real=false;break;}
     if(lanes==8){if(p->real)choose_plan<8,true>(*p);else choose_plan<8,false>(*p);}
     else {if(p->real)choose_plan<4,true>(*p);else choose_plan<4,false>(*p);}
+    p->base_single=p->single;p->base_pair=p->pair;
     return p.release();
   }catch(...){return nullptr;}
 }
@@ -310,10 +408,19 @@ extern "C" int kpm_cpu_plan_validate(void* plan,int blocks,const double* input,d
           !std::isfinite(ref_dot[i]) || !std::isfinite(ref_norm[i]) ||
           std::abs(dot[i]-ref_dot[i])>1e-10*std::max(1.0,std::abs(ref_dot[i])) ||
           std::abs(norm[i]-ref_norm[i])>1e-10*std::max(1.0,std::abs(ref_norm[i]))) {
-        p.single=p.reference;p.pair=nullptr;p.real=false;p.guard_fallback=true;return 0;
+        p.reference_fallback();return 0;
       }
     return 1;
-  }catch(...){p.single=p.reference;p.pair=nullptr;p.real=false;p.guard_fallback=true;return 0;}
+  }catch(...){p.reference_fallback();return 0;}
+}
+extern "C" int kpm_cpu_plan_wide_available(void* plan) {
+  return plan && static_cast<const CpuPlan*>(plan)->wide_single!=nullptr;
+}
+extern "C" void kpm_cpu_plan_isa(void* plan,int wide) {
+  auto& p=*static_cast<CpuPlan*>(plan);
+  p.wide=wide && p.wide_single;
+  p.single=p.wide?p.wide_single:p.base_single;
+  p.pair=p.wide?p.wide_pair:p.base_pair;
 }
 extern "C" void kpm_cpu_plan_pair(void* plan,int enabled) {
   static_cast<CpuPlan*>(plan)->use_pair=enabled!=0;
@@ -321,13 +428,16 @@ extern "C" void kpm_cpu_plan_pair(void* plan,int enabled) {
 extern "C" int kpm_cpu_plan_flags(void* plan) {
   if(!plan)return 0;
   const auto& p=*static_cast<const CpuPlan*>(plan);
-  return (p.real?1:0)+(p.pair && p.use_pair?2:0)+(p.guard_fallback?4:0);
+  return (p.real?1:0)+(p.pair && p.use_pair?2:0)+(p.guard_fallback?4:0)+(p.wide?8:0);
 }
 
 // Called by the K controller; helpers only touch disjoint row/probe outputs.
 extern "C" int kpm_cpu_pool_threads() {
   auto* pool=kpm::cpu_tasks::context().pool;
   return pool?pool->workers():0;
+}
+extern "C" double kpm_cpu_pool_last_work() {
+  return kpm::cpu_tasks::context().last_work;
 }
 extern "C" void kpm_cpu_pool_rows(void* plan,int tiles,const int* first,const int* last,
     int blocks,const double* input,double* previous,double alpha,double beta,double* inner,double* norm) {
@@ -347,7 +457,7 @@ extern "C" void kpm_cpu_pool_rows(void* plan,int tiles,const int* first,const in
         w.input+vectors,w.previous+vectors,w.alpha,w.beta,w.inner+partial,w.norm+partial);
   };
   auto* pool=kpm::cpu_tasks::context().pool;
-  if(pool)pool->rows(count,run,&work);
+  if(pool)kpm::cpu_tasks::context().last_work=pool->rows(count,run,&work);
   else for(std::size_t i=0;i<count;++i)run(&work,i);
 }
 

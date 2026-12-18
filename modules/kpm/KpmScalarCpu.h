@@ -17,6 +17,9 @@ void kpm_cpu_plan_destroy(void* plan);
 void kpm_cpu_plan_rows(void* plan,int first,int last,int blocks,int partial_stride,
     const double* input,double* previous,double alpha,double beta,double* inner,double* norm);
 int kpm_cpu_plan_validate(void* plan,int blocks,const double* input,double* previous);
+int kpm_cpu_plan_wide_available(void* plan);
+void kpm_cpu_plan_isa(void* plan,int wide);
+double kpm_cpu_pool_last_work();
 void kpm_cpu_plan_pair(void* plan,int enabled);
 int kpm_cpu_plan_flags(void* plan);
 void kpm_profile_cpu_layout(int reason,int flags);

@@ -912,7 +912,7 @@ contains
     integer :: lanes, max_blocks, blocks, capacity, width, first_probe
     integer :: tile, block, step, current, previous, spare, slot, lane, probe, active, actual_workers, trial
     integer :: layout_reason, guard_status, mode, chosen_mode
-    real(c_double) :: mode_time(4), mode_error(4)
+    real(c_double) :: mode_time(8), mode_error(8)
     integer(c_int64_t) :: lane_bytes, reserved
     real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start
     real(c_double) :: stage_start,init_seconds,tune_seconds,reduce_seconds,collect_seconds
@@ -961,6 +961,20 @@ contains
         type(c_ptr),value :: plan,input,previous
         integer(c_int),value :: blocks
         integer(c_int) :: ok
+      end function
+      function kpm_cpu_plan_wide_available(plan) result(available) bind(C)
+        import c_ptr,c_int
+        type(c_ptr),value :: plan
+        integer(c_int) :: available
+      end function
+      subroutine kpm_cpu_plan_isa(plan,wide) bind(C)
+        import c_ptr,c_int
+        type(c_ptr),value :: plan
+        integer(c_int),value :: wide
+      end subroutine
+      function kpm_cpu_pool_last_work() result(seconds) bind(C)
+        import c_double
+        real(c_double) :: seconds
       end function
       subroutine kpm_cpu_plan_pair(plan,enabled) bind(C)
         import c_ptr,c_int
@@ -1095,13 +1109,24 @@ contains
       end if
       ! Joint operator-plan comparison, with no row-team resizing.
       if (first_probe == 1 .and. num_moments >= 512) then
-        do trial = 1, 8
+        ! Modes 1..4: base ISA, 5..8: AVX-512. Each quartet compares
+        ! direct/packed and single/paired kernels. Unsupported modes are skipped.
+        do trial = 1, 16
           mode = trial
-          if (trial > 4) mode = 9 - trial
-          if (mode > 2 .and. .not. c_associated(packed_plan)) cycle
+          if (trial > 8) mode = 17 - trial
+          if (mod(mode-1,4) >= 2 .and. .not. c_associated(packed_plan)) cycle
+          if (mod(mode,2) == 0 .and. blocks < 2) cycle
+          if (mode > 4) then
+            if (mod(mode-1,4) >= 2) then
+              if (kpm_cpu_plan_wide_available(packed_plan) == 0) cycle
+            else
+              if (kpm_cpu_plan_wide_available(direct_plan) == 0) cycle
+            end if
+          end if
 !$omp master
           active_plan = direct_plan
-          if (mode > 2) active_plan = packed_plan
+          if (mod(mode-1,4) >= 2) active_plan = packed_plan
+          call kpm_cpu_plan_isa(active_plan,merge(1,0,mode>4))
           call kpm_cpu_plan_pair(active_plan,merge(1,0,mod(mode,2)==0))
           layout_error = 0.0_c_double
           trial_start = kpm_wall_seconds()
@@ -1137,25 +1162,34 @@ contains
           end do
 !$omp end do
 !$omp master
-          mode_time(mode) = min(mode_time(mode),kpm_wall_seconds()-trial_start)
+          if (pool_threads > 0) then
+            ! Own-batch numeric worker time excludes helping/waiting for other K.
+            mode_time(mode) = min(mode_time(mode),kpm_cpu_pool_last_work())
+          else
+            mode_time(mode) = min(mode_time(mode),kpm_wall_seconds()-trial_start)
+          end if
           mode_error(mode) = max(mode_error(mode),layout_error)
 !$omp end master
 !$omp barrier
         end do
 !$omp master
         chosen_mode = 1
-        do mode = 2, 4
+        do mode = 2, 8
           if (mode_error(mode) <= 1.0e-10_c_double .and. &
               mode_time(mode) < 0.97_c_double*mode_time(chosen_mode)) chosen_mode = mode
         end do
         active_plan = direct_plan
-        if (chosen_mode > 2) active_plan = packed_plan
+        if (mod(chosen_mode-1,4) >= 2) active_plan = packed_plan
+        call kpm_cpu_plan_isa(active_plan,merge(1,0,chosen_mode>4))
         call kpm_cpu_plan_pair(active_plan,merge(1,0,mod(chosen_mode,2)==0))
+        ! Independently recheck the selected ISA/pair against the complex
+        ! reference before recurrence. q0 is unchanged; previous is disposable.
+        guard_status = kpm_cpu_plan_validate(active_plan,blocks,c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)))
         if (c_associated(packed_plan)) then
           layout_reason = 1
-          if (chosen_mode <= 2) then
+          if (mod(chosen_mode-1,4) < 2) then
             layout_reason = 2
-            if (min(mode_error(3),mode_error(4)) > 1.0e-10_c_double) layout_reason = 3
+            if (min(mode_error(3),mode_error(4),mode_error(7),mode_error(8)) > 1.0e-10_c_double) layout_reason = 3
             call kpm_cpu_plan_destroy(packed_plan); packed_plan = c_null_ptr
             deallocate(packed_rows,packed_columns,packed_real,packed_imag)
           end if

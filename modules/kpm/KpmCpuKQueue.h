@@ -23,7 +23,7 @@ extern "C" void* kpm_cpu_pool_context();
 namespace kpm {
 class CpuKQueue;
 namespace cpu_tasks {
-struct Context { CpuKQueue* pool=nullptr; std::uint64_t owner=0; };
+struct Context { CpuKQueue* pool=nullptr; std::uint64_t owner=0;double last_work=0; };
 // Storage lives in the numeric core, shared with the separately linked module.
 inline Context& context() {return *static_cast<Context*>(kpm_cpu_pool_context());}
 }
@@ -36,7 +36,7 @@ class CpuKQueue {
   using RowFunction=void(*)(void*,std::size_t);
   struct Batch {
     std::uint64_t owner;std::size_t count,next=0,done=0,grain=1;int kind=0;
-    RowFunction run;void* data;
+    RowFunction run;void* data;double kernel_seconds=0;
   };
   struct Row {Batch* batch=nullptr;std::size_t first=0,last=0;};
  public:
@@ -121,8 +121,8 @@ class CpuKQueue {
   }
   // Synchronous lifetime: data and row outputs remain live until ALL claimed
   // tasks complete. One descriptor per batch, no heap allocation per row task.
-  void rows(std::size_t count,RowFunction run,void* data,int kind=0) {
-    if(!count)return;
+  double rows(std::size_t count,RowFunction run,void* data,int kind=0) {
+    if(!count)return 0;
     const double began=kpm_wall_seconds();
     // Four waves per available CPU amortize mutex traffic while leaving
     // short claims for load balance. Numeric tile boundaries never change.
@@ -147,6 +147,7 @@ class CpuKQueue {
     }
     _batches.erase(std::find(_batches.begin(),_batches.end(),&batch));
     _batch_elapsed[kind]+=kpm_wall_seconds()-began;
+    return batch.kernel_seconds;
   }
   template<class Function> void chunks(std::size_t count,const Function& function) {
     struct Work {const Function* function;};
@@ -229,6 +230,7 @@ class CpuKQueue {
     const double ended=kpm_wall_seconds();
     lock.lock();_mutex_wait+=kpm_wall_seconds()-ended;
     _kernel[row.batch->kind]+=ended-began;
+    row.batch->kernel_seconds+=ended-began;
     if(cpu_tasks::context().pool!=this)_producer_help+=ended-began;
     row.batch->done+=row.last-row.first;
     if(row.batch->done==row.batch->count)_changed.notify_all();
