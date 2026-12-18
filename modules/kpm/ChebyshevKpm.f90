@@ -69,7 +69,7 @@ function kpm_compute_moments(n, nnz, row_ptr, column, values, &
     trace_weight, lanczos_steps, color_period, color, block_size, prepared, gpu_devices, &
     fixed_center, fixed_width) result(status) bind(C)
   use, intrinsic :: iso_c_binding, only: c_char, c_int, c_int64_t, c_double, c_double_complex, c_sizeof
-  use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_null_ptr
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_null_ptr, c_associated
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use kpm_prepared_state
 !$ use omp_lib, only: omp_get_max_threads, omp_get_num_threads
@@ -882,36 +882,56 @@ contains
     integer, intent(out) :: allocation_status
     integer :: lanes, max_blocks, blocks, capacity, width, first_probe
     integer :: tile, block, step, current, previous, spare, slot, lane, probe, active, actual_workers, trial
-    integer :: team_options(3), candidate, round, repeat, requested_workers, layout_reason
-    real(c_double) :: team_scores(3), pilot_start, pilot_elapsed, tuning_start, tuning_seconds
+    integer :: layout_reason, guard_status, mode, chosen_mode
+    real(c_double) :: mode_time(4), mode_error(4)
     integer(c_int64_t) :: lane_bytes, reserved
-    real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start, direct_time, packed_time
+    real(c_double) :: alpha, beta, packed_seconds, compute_start, pack_start, trial_start
     real(c_double) :: layout_error
-    real(c_double), allocatable :: work(:, :, :, :, :), probe_moments(:, :)
-    real(c_double), allocatable :: inner(:, :, :, :), squared(:, :, :, :)
+    real(c_double), allocatable, target :: work(:, :, :, :, :), probe_moments(:, :)
+    real(c_double), allocatable, target :: inner(:, :, :, :), squared(:, :, :, :)
     integer(c_int64_t), allocatable :: probe_seeds(:)
     integer(c_int), allocatable, target :: packed_rows(:), packed_columns(:)
     real(c_double), allocatable, target :: packed_real(:), packed_imag(:)
-    type(c_ptr) :: mr, mc, me, pr, pc, hr, hi
+    type(c_ptr) :: mr, mc, me, pr, pc, hr, hi, direct_plan, packed_plan, active_plan
     interface
-      subroutine kpm_cpu_scalar_rows(n, lanes, first, last, rows, columns, vals, diag, &
-          mr, mc, me, pr, pc, hr, hi, input, previous, alpha, beta, inner, squared) bind(C)
-        import c_int, c_double, c_double_complex, c_ptr
-        integer(c_int), value :: n, lanes, first, last
-        integer(c_int), intent(in) :: rows(*), columns(*)
-        complex(c_double_complex), intent(in) :: vals(*)
-        ! Exact extents keep input/previous and tile reductions disjoint
-        ! under Fortran argument-association rules as well as in memory.
-        real(c_double), intent(in) :: diag(n), input(2*lanes*n)
-        real(c_double), intent(inout) :: previous(2*lanes*n)
-        real(c_double), intent(out) :: inner(lanes), squared(lanes)
-        type(c_ptr), value :: mr, mc, me, pr, pc, hr, hi
-        real(c_double), value :: alpha, beta
+      function kpm_cpu_plan_create(n,lanes,rows,cols,vals,diag,mr,mc,me,pr,pc,hr,hi) result(plan) bind(C)
+        import c_int,c_double,c_double_complex,c_ptr
+        integer(c_int),value :: n,lanes
+        integer(c_int),intent(in) :: rows(*),cols(*)
+        complex(c_double_complex),intent(in) :: vals(*)
+        real(c_double),intent(in) :: diag(n)
+        type(c_ptr),value :: mr,mc,me,pr,pc,hr,hi
+        type(c_ptr) :: plan
+      end function
+      subroutine kpm_cpu_plan_destroy(plan) bind(C)
+        import c_ptr
+        type(c_ptr),value :: plan
       end subroutine
-      subroutine kpm_profile_cpu_plan(requested, selected, reason, reference, chosen, tuning) bind(C)
-        import c_int, c_double
-        integer(c_int), value :: requested, selected, reason
-        real(c_double), value :: reference, chosen, tuning
+      subroutine kpm_cpu_plan_rows(plan,first,last,blocks,stride,input,previous,alpha,beta,inner,squared) bind(C)
+        import c_ptr,c_int,c_double
+        type(c_ptr),value :: plan,input,previous,inner,squared
+        integer(c_int),value :: first,last,blocks,stride
+        real(c_double),value :: alpha,beta
+      end subroutine
+      function kpm_cpu_plan_validate(plan,blocks,input,previous) result(ok) bind(C)
+        import c_ptr,c_int
+        type(c_ptr),value :: plan,input,previous
+        integer(c_int),value :: blocks
+        integer(c_int) :: ok
+      end function
+      subroutine kpm_cpu_plan_pair(plan,enabled) bind(C)
+        import c_ptr,c_int
+        type(c_ptr),value :: plan
+        integer(c_int),value :: enabled
+      end subroutine
+      function kpm_cpu_plan_flags(plan) result(flags) bind(C)
+        import c_ptr,c_int
+        type(c_ptr),value :: plan
+        integer(c_int) :: flags
+      end function
+      subroutine kpm_profile_cpu_layout(reason,flags) bind(C)
+        import c_int
+        integer(c_int),value :: reason,flags
       end subroutine
       subroutine kpm_profile_cpu_scalar(lanes, rhs, threads, packed, packing, recurrence) bind(C)
         import c_int, c_double
@@ -956,9 +976,22 @@ contains
       hr = c_loc(packed_real(1)); hi = c_loc(packed_imag(1))
     end if
 
-    actual_workers = 1
-    requested_workers = row_workers; tuning_seconds = 0.0_c_double; layout_reason = 0
-    team_scores = 0.0_c_double
+    direct_plan = kpm_cpu_plan_create(n,lanes,row_ptr,column,values,diagonal, &
+        mr,mc,me,c_null_ptr,c_null_ptr,c_null_ptr,c_null_ptr)
+    if (.not. c_associated(direct_plan)) then
+      allocation_status = 2
+      return
+    end if
+    packed_plan = c_null_ptr
+    if (allocated(packed_rows)) then
+      packed_plan = kpm_cpu_plan_create(n,lanes,row_ptr,column,values,diagonal,mr,mc,me,pr,pc,hr,hi)
+      if (.not. c_associated(packed_plan)) then
+        deallocate(packed_rows,packed_columns,packed_real,packed_imag)
+        pr = c_null_ptr; pc = c_null_ptr; hr = c_null_ptr; hi = c_null_ptr
+      end if
+    end if
+    active_plan = direct_plan
+    actual_workers = 1; layout_reason = 0
     compute_start = kpm_wall_seconds()
     first_probe = 1
     do
@@ -966,18 +999,19 @@ contains
       blocks = 1 + (width - 1) / lanes
       call prepare_batch(first_probe, width, probe_seeds(1:width))
       probe_moments(0, 1:width) = trace_weight
-      direct_time = huge(1.0_c_double); packed_time = direct_time; layout_error = 0.0_c_double
+      mode_time = huge(1.0_c_double); mode_error = 0.0_c_double; layout_error = 0.0_c_double
 !$omp parallel default(none) shared(work,probe_moments,probe_seeds,inner,squared, &
 !$omp     lanes,blocks,width,first_probe,num_tiles,tile_begin,tile_end,row_workers,n, &
 !$omp     num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi,row_ptr,column,values,diagonal,actual_workers, &
-!$omp     packed_rows,packed_columns,packed_real,packed_imag,direct_time,packed_time,trial_start,layout_error,layout_reason,nnz) &
-!$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta,trial) &
+!$omp     packed_rows,packed_columns,packed_real,packed_imag,trial_start,layout_error,layout_reason,nnz, &
+!$omp     direct_plan,packed_plan,active_plan,max_blocks,chosen_mode,mode_time,mode_error) &
+!$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta,trial,guard_status,mode) &
 !$omp     num_threads(row_workers) if(row_workers > 1)
 !$omp single
 !$    actual_workers = omp_get_num_threads()
 !$omp end single
-      ! Match first touch to the recurrence's two-dimensional static schedule.
-!$omp do collapse(2) schedule(static)
+      ! Match first touch to the recurrence's row-tile ownership for all probes.
+!$omp do schedule(static)
       do tile = 1, num_tiles
         do block = 1, blocks
           work(:, tile_begin(tile):tile_end(tile), :, :, block) = 0.0_c_double
@@ -992,26 +1026,35 @@ contains
             work(:, :, :, :, block))
       end do
 !$omp end do
-      ! Time both layouts on the initialized production input, without
-      ! changing seeds or q0. Trials overwrite only the disposable previous
-      ! buffer; beta=0 makes the real first recurrence independent of it.
-      if (first_probe == 1 .and. allocated(packed_rows)) then
-        do trial = 1, 4
+      if (first_probe == 1) then
 !$omp master
-          pr = c_null_ptr
-          if (mod(trial,2) == 0) pr = c_loc(packed_rows(1))
+        guard_status = kpm_cpu_plan_validate(direct_plan,blocks,c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)))
+        if (c_associated(packed_plan)) &
+            guard_status = kpm_cpu_plan_validate(packed_plan,blocks,c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)))
+!$omp end master
+!$omp barrier
+      end if
+      ! Joint operator-plan comparison, with no row-team resizing.
+      if (first_probe == 1 .and. num_moments >= 512) then
+        do trial = 1, 8
+          mode = trial
+          if (trial > 4) mode = 9 - trial
+          if (mode > 2 .and. .not. c_associated(packed_plan)) cycle
+!$omp master
+          active_plan = direct_plan
+          if (mode > 2) active_plan = packed_plan
+          call kpm_cpu_plan_pair(active_plan,merge(1,0,mod(mode,2)==0))
+          layout_error = 0.0_c_double
           trial_start = kpm_wall_seconds()
 !$omp end master
 !$omp barrier
-!$omp do collapse(2) schedule(static) reduction(max:layout_error)
+!$omp do schedule(static) reduction(max:layout_error)
           do tile = 1, num_tiles
+            call kpm_cpu_plan_rows(active_plan,tile_begin(tile),tile_end(tile),blocks,lanes*num_tiles, &
+                c_loc(work(1,1,1,1,1)),c_loc(work(1,1,1,2,1)),1.0_c_double,0.0_c_double, &
+                c_loc(inner(1,tile,1,1)),c_loc(squared(1,tile,1,1)))
             do block = 1, blocks
-              call kpm_cpu_scalar_rows(n, lanes, tile_begin(tile), tile_end(tile), row_ptr, column, values, diagonal, &
-                  mr, mc, me, pr, pc, hr, hi, work(1,1,1,1,block), work(1,1,1,2,block), &
-                  1.0_c_double, 0.0_c_double, inner(1,tile,block,1), squared(1,tile,block,1))
-              ! Slot 2 is disposable before recurrence: use it to check the
-              ! packed trial against the direct trial, without extra vectors.
-              if (mod(trial,2) /= 0) then
+              if (mode == 1) then
                 inner(:,tile,block,2) = inner(:,tile,block,1)
                 squared(:,tile,block,2) = squared(:,tile,block,1)
               else
@@ -1031,103 +1074,47 @@ contains
           end do
 !$omp end do
 !$omp master
-          if (mod(trial,2) == 0) then
-            packed_time = min(packed_time,kpm_wall_seconds() - trial_start)
-          else
-            direct_time = min(direct_time,kpm_wall_seconds() - trial_start)
-          end if
+          mode_time(mode) = min(mode_time(mode),kpm_wall_seconds()-trial_start)
+          mode_error(mode) = max(mode_error(mode),layout_error)
 !$omp end master
 !$omp barrier
         end do
 !$omp master
-        layout_reason = 1
-        if (packed_time >= 0.97_c_double * direct_time) layout_reason = 2
-        if (layout_error > 1.0e-10_c_double) layout_reason = 3
-        if (layout_reason /= 1) then
-          pr = c_null_ptr; pc = c_null_ptr; hr = c_null_ptr; hi = c_null_ptr
-          deallocate(packed_rows,packed_columns,packed_real,packed_imag)
+        chosen_mode = 1
+        do mode = 2, 4
+          if (mode_error(mode) <= 1.0e-10_c_double .and. &
+              mode_time(mode) < 0.97_c_double*mode_time(chosen_mode)) chosen_mode = mode
+        end do
+        active_plan = direct_plan
+        if (chosen_mode > 2) active_plan = packed_plan
+        call kpm_cpu_plan_pair(active_plan,merge(1,0,mod(chosen_mode,2)==0))
+        if (c_associated(packed_plan)) then
+          layout_reason = 1
+          if (chosen_mode <= 2) then
+            layout_reason = 2
+            if (min(mode_error(3),mode_error(4)) > 1.0e-10_c_double) layout_reason = 3
+            call kpm_cpu_plan_destroy(packed_plan); packed_plan = c_null_ptr
+            deallocate(packed_rows,packed_columns,packed_real,packed_imag)
+          end if
         end if
+!$omp end master
+!$omp barrier
+      else if (first_probe == 1) then
+!$omp master
+        call kpm_cpu_plan_pair(active_plan,0)
 !$omp end master
 !$omp barrier
       end if
 
-!$omp end parallel
-      ! Tune actual row teams, not nested teams inside the initialization
-      ! region. Repeat q0 -> H*q0 only; production replaces both moments and
-      ! the disposable previous buffer. Both seed streams and q0 stay intact.
-      if (first_probe == 1 .and. cpu_parallel == cpu_parallel_auto .and. &
-          requested_workers > 1 .and. num_moments >= 512) then
-        tuning_start = kpm_wall_seconds()
-        team_options = [requested_workers, max(1,requested_workers/2), max(1,requested_workers/4)]
-        team_scores = huge(1.0_c_double)
-        do round = 1, 2
-          do trial = 1, 3
-            candidate = trial
-            if (round == 2) candidate = 4 - trial
-            if (candidate > 1) then
-              if (any(team_options(1:candidate-1) == team_options(candidate))) cycle
-            end if
-!$omp parallel default(none) shared(work,probe_moments,inner,squared,lanes,blocks,width,num_tiles, &
-!$omp     tile_begin,tile_end,n,row_ptr,column,values,diagonal,mr,mc,me,pr,pc,hr,hi,nnz,max_blocks, &
-!$omp     team_options,candidate,pilot_start,trace_weight) &
-!$omp     private(repeat,tile,block,slot,lane,probe) num_threads(team_options(candidate))
-!$omp master
-            pilot_start = kpm_wall_seconds()
-!$omp end master
-!$omp barrier
-            do repeat = 1, 4
-              slot = 1 + mod(repeat-1,2)
-!$omp do collapse(2) schedule(static)
-              do tile = 1, num_tiles
-                do block = 1, blocks
-                  call kpm_cpu_scalar_rows(n, lanes, tile_begin(tile), tile_end(tile), row_ptr, column, values, diagonal, &
-                      mr, mc, me, pr, pc, hr, hi, work(1,1,1,1,block), work(1,1,1,2,block), &
-                      1.0_c_double, 0.0_c_double, inner(1,tile,block,slot), squared(1,tile,block,slot))
-                end do
-              end do
-!$omp end do
-!$omp master
-              call reduce_soa(lanes,width,blocks,max_blocks,slot,1,inner,squared,probe_moments)
-!$omp end master
-            end do
-!$omp end parallel
-            pilot_elapsed = (kpm_wall_seconds()-pilot_start)/4
-            team_scores(candidate) = min(team_scores(candidate),pilot_elapsed)
-          end do
-        end do
-        row_workers = requested_workers
-        pilot_elapsed = team_scores(1)
-        do candidate = 2, 3
-          if (team_scores(candidate) < 0.95_c_double*pilot_elapsed) then
-            row_workers = team_options(candidate); pilot_elapsed = team_scores(candidate)
-          end if
-        end do
-        tuning_seconds = kpm_wall_seconds()-tuning_start
-        call kpm_profile_cpu_plan(requested_workers,row_workers,layout_reason,team_scores(1), &
-            pilot_elapsed,tuning_seconds)
-      else if (first_probe == 1) then
-        call kpm_profile_cpu_plan(requested_workers,row_workers,layout_reason,0.0_c_double,0.0_c_double,0.0_c_double)
-      end if
-!$omp parallel default(none) shared(work,probe_moments,inner,squared,lanes,blocks,width,num_tiles, &
-!$omp     tile_begin,tile_end,row_workers,n,num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi, &
-!$omp     row_ptr,column,values,diagonal,nnz,actual_workers,max_blocks) &
-!$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,alpha,beta) &
-!$omp     num_threads(row_workers) if(row_workers > 1)
-!$omp single
-!$    actual_workers = omp_get_num_threads()
-!$omp end single
       current = 1; previous = 2; slot = 1
       alpha = 1.0_c_double; beta = 0.0_c_double
       do step = 1, num_moments / 2
-!$omp do collapse(2) schedule(static)
+!$omp do schedule(static)
         do tile = 1, num_tiles
-          do block = 1, blocks
-            ! H reads only current; the old previous vector is used only at
-            ! its own row, so overwriting it needs no scatter or extra vector.
-            call kpm_cpu_scalar_rows(n, lanes, tile_begin(tile), tile_end(tile), row_ptr, column, values, diagonal, &
-                mr, mc, me, pr, pc, hr, hi, work(1,1,1,current,block), work(1,1,1,previous,block), &
-                alpha, beta, inner(1,tile,block,slot), squared(1,tile,block,slot))
-          end do
+          ! Resolve ISA/layout once; process probe pairs with shared H loads.
+          call kpm_cpu_plan_rows(active_plan,tile_begin(tile),tile_end(tile),blocks,lanes*num_tiles, &
+              c_loc(work(1,1,1,current,1)),c_loc(work(1,1,1,previous,1)),alpha,beta, &
+              c_loc(inner(1,tile,1,slot)),c_loc(squared(1,tile,1,slot)))
         end do
 !$omp end do
 !$omp master
@@ -1144,6 +1131,11 @@ contains
     end do
     call kpm_profile_cpu_scalar(lanes, min(capacity,total_probes), actual_workers, &
         merge(1,0,allocated(packed_rows)), packed_seconds, kpm_wall_seconds() - compute_start)
+    guard_status = kpm_cpu_plan_flags(active_plan)
+    if (max_blocks < 2) guard_status = iand(guard_status,not(2))
+    call kpm_profile_cpu_layout(layout_reason,guard_status)
+    call kpm_cpu_plan_destroy(packed_plan)
+    call kpm_cpu_plan_destroy(direct_plan)
   end subroutine compute_soa
 
 

@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <memory>
+#include <vector>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define KPM_CPU_AVX2 1
@@ -42,7 +44,7 @@ inline void visit_row(const Matrix& h,int row,const Add& add) {
     }
   }
 }
-template<int L,bool Packed,bool Mirror>
+template<int L,bool Packed,bool Mirror,bool Real=false>
 void portable_rows(const Matrix& h,int n,int first,int last,const double* input,double* previous,
     double alpha,double beta,double* inner,double* norm) {
   const auto plane=static_cast<std::size_t>(n)*L;
@@ -59,7 +61,8 @@ void portable_rows(const Matrix& h,int n,int first,int last,const double* input,
 #pragma omp simd
       for(int lane=0;lane<L;++lane) {
         const double xr=input[neighbor+lane],xi=input[plane+neighbor+lane];
-        re[lane]+=hr*xr-hi*xi;im[lane]+=hr*xi+hi*xr;
+        if(Real){re[lane]+=hr*xr;im[lane]+=hr*xi;}
+        else {re[lane]+=hr*xr-hi*xi;im[lane]+=hr*xi+hi*xr;}
       }
     });
 #pragma omp simd
@@ -75,7 +78,7 @@ void portable_rows(const Matrix& h,int n,int first,int last,const double* input,
 #ifdef KPM_CPU_AVX2
 // Keep each complex vector as separate contiguous real/imaginary planes.
 // No global -march flag: an older CPU never enters this function.
-template<int L,bool Packed,bool Mirror>
+template<int L,bool Packed,bool Mirror,bool Real=false>
 KPM_AVX2_TARGET void avx2_rows(const Matrix& h,int n,int first,int last,const double* input,
     double* previous,double alpha,double beta,double* inner,double* norm) {
   constexpr int parts=L/4;
@@ -100,13 +103,14 @@ KPM_AVX2_TARGET void avx2_rows(const Matrix& h,int n,int first,int last,const do
       for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
         const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
         const auto hr=_mm256_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
-        const auto hi=_mm256_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
+        const auto hi=Real?_mm256_setzero_pd():
+            _mm256_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
         const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
         for(int p=0;p<parts;++p) {
           const auto xr=_mm256_loadu_pd(input+neighbor+4*p);
           const auto xi=_mm256_loadu_pd(input+plane+neighbor+4*p);
-          re[p]=_mm256_fnmadd_pd(hi,xi,_mm256_fmadd_pd(hr,xr,re[p]));
-          im[p]=_mm256_fmadd_pd(hi,xr,_mm256_fmadd_pd(hr,xi,im[p]));
+          re[p]=_mm256_fmadd_pd(hr,xr,re[p]);im[p]=_mm256_fmadd_pd(hr,xi,im[p]);
+          if(!Real){re[p]=_mm256_fnmadd_pd(hi,xi,re[p]);im[p]=_mm256_fmadd_pd(hi,xr,im[p]);}
         }
       }
     }
@@ -123,13 +127,13 @@ KPM_AVX2_TARGET void avx2_rows(const Matrix& h,int n,int first,int last,const do
   for(int p=0;p<parts;++p){_mm256_storeu_pd(inner+4*p,dots[p]);_mm256_storeu_pd(norm+4*p,norms[p]);}
 }
 #endif
-template<int L,bool Packed,bool Mirror>
+template<int L,bool Packed,bool Mirror,bool Real=false>
 void rows(const Matrix& h,int n,int first,int last,const double* input,double* previous,
     double alpha,double beta,double* inner,double* norm) {
 #ifdef KPM_CPU_AVX2
-  if(avx2_available()){avx2_rows<L,Packed,Mirror>(h,n,first,last,input,previous,alpha,beta,inner,norm);return;}
+  if(avx2_available()){avx2_rows<L,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm);return;}
 #endif
-  portable_rows<L,Packed,Mirror>(h,n,first,last,input,previous,alpha,beta,inner,norm);
+  portable_rows<L,Packed,Mirror,Real>(h,n,first,last,input,previous,alpha,beta,inner,norm);
 }
 template<int L>
 void dispatch(const Matrix& h,int n,int first,int last,const double* input,double* previous,
@@ -138,6 +142,101 @@ void dispatch(const Matrix& h,int n,int first,int last,const double* input,doubl
   else if(h.mr)rows<L,false,true>(h,n,first,last,input,previous,alpha,beta,inner,norm);
   else rows<L,false,false>(h,n,first,last,input,previous,alpha,beta,inner,norm);
 }
+#ifdef KPM_CPU_AVX2
+// Two independent probe tiles share each CSR index and H coefficient load.
+// Keep dot/norm partials in L1 between rows so the edge loop does not need
+// live reduction registers in addition to the two complex accumulator sets.
+template<int L,bool Packed,bool Mirror,bool Real>
+KPM_AVX2_TARGET void paired_rows(const Matrix& h,int n,int first,int last,const double* input,
+    double* previous,double alpha,double beta,double* inner,double* norm,
+    std::size_t vector_stride,std::size_t partial_stride) {
+  constexpr int parts=L/4;
+  const auto plane=static_cast<std::size_t>(n)*L;
+  for(int b=0;b<2;++b)for(int lane=0;lane<L;++lane){
+    inner[b*partial_stride+lane]=0;norm[b*partial_stride+lane]=0;
+  }
+  const auto a=_mm256_set1_pd(alpha),beta_v=_mm256_set1_pd(beta);
+  for(int row=first;row<last;++row) {
+    const auto offset=static_cast<std::size_t>(row)*L;
+    __m256d re[2][parts],im[2][parts];
+    const auto diagonal=_mm256_set1_pd(h.diagonal[row]);
+    for(int b=0;b<2;++b)for(int p=0;p<parts;++p){
+      const auto pos=b*vector_stride+offset+4*p;
+      re[b][p]=_mm256_mul_pd(diagonal,_mm256_loadu_pd(input+pos));
+      im[b][p]=_mm256_mul_pd(diagonal,_mm256_loadu_pd(input+plane+pos));
+    }
+    const int passes=Packed?1:(Mirror?2:1);
+    for(int pass=0;pass<passes;++pass) {
+      const int* rows=Packed?h.pr:(pass?h.mr:h.rows);
+      const int* cols=Packed?h.pc:(pass?h.mc:h.columns);
+      for(int e=rows[row]-1;e<rows[row+1]-1;++e) {
+        const auto entry=static_cast<std::size_t>(Packed?e:(pass?h.me[e]-1:e));
+        const auto hr=_mm256_set1_pd(Packed?h.re[entry]:h.values[2*entry]);
+        const auto hi=Real?_mm256_setzero_pd():
+            _mm256_set1_pd(Packed?h.im[entry]:(pass?-h.values[2*entry+1]:h.values[2*entry+1]));
+        const auto neighbor=static_cast<std::size_t>(cols[e]-1)*L;
+        for(int b=0;b<2;++b)for(int p=0;p<parts;++p) {
+          const auto pos=b*vector_stride+neighbor+4*p;
+          const auto xr=_mm256_loadu_pd(input+pos),xi=_mm256_loadu_pd(input+plane+pos);
+          re[b][p]=_mm256_fmadd_pd(hr,xr,re[b][p]);im[b][p]=_mm256_fmadd_pd(hr,xi,im[b][p]);
+          if(!Real){
+            re[b][p]=_mm256_fnmadd_pd(hi,xi,re[b][p]);
+            im[b][p]=_mm256_fmadd_pd(hi,xr,im[b][p]);
+          }
+        }
+      }
+    }
+    for(int b=0;b<2;++b)for(int p=0;p<parts;++p) {
+      const auto pos=b*vector_stride+offset+4*p,part=b*partial_stride+4*p;
+      const auto yr=_mm256_fmadd_pd(a,re[b][p],_mm256_mul_pd(beta_v,_mm256_loadu_pd(previous+pos)));
+      const auto yi=_mm256_fmadd_pd(a,im[b][p],_mm256_mul_pd(beta_v,_mm256_loadu_pd(previous+plane+pos)));
+      _mm256_storeu_pd(previous+pos,yr);_mm256_storeu_pd(previous+plane+pos,yi);
+      auto dot=_mm256_loadu_pd(inner+part),square=_mm256_loadu_pd(norm+part);
+      dot=_mm256_fmadd_pd(_mm256_loadu_pd(input+pos),yr,dot);
+      dot=_mm256_fmadd_pd(_mm256_loadu_pd(input+plane+pos),yi,dot);
+      square=_mm256_fmadd_pd(yr,yr,square);square=_mm256_fmadd_pd(yi,yi,square);
+      _mm256_storeu_pd(inner+part,dot);_mm256_storeu_pd(norm+part,square);
+    }
+  }
+}
+#endif
+using RowKernel=void(*)(const Matrix&,int,int,int,const double*,double*,double,double,double*,double*);
+using PairKernel=void(*)(const Matrix&,int,int,int,const double*,double*,double,double,double*,double*,
+    std::size_t,std::size_t);
+struct CpuPlan {
+  Matrix h;int n,lanes;bool real=false,guard_fallback=false,use_pair=true;
+  RowKernel single=nullptr,reference=nullptr;
+  PairKernel pair=nullptr;
+  void advance(int first,int last,int blocks,int partial_stride,const double* input,double* previous,
+      double alpha,double beta,double* inner,double* norm) const {
+    const auto stride=static_cast<std::size_t>(n)*lanes*4;
+    int b=0;
+    if(pair && use_pair)for(;b+1<blocks;b+=2)pair(h,n,first,last,input+b*stride,previous+b*stride,alpha,beta,
+        inner+static_cast<std::size_t>(b)*partial_stride,norm+static_cast<std::size_t>(b)*partial_stride,
+        stride,partial_stride);
+    for(;b<blocks;++b)single(h,n,first,last,input+b*stride,previous+b*stride,alpha,beta,
+        inner+static_cast<std::size_t>(b)*partial_stride,norm+static_cast<std::size_t>(b)*partial_stride);
+  }
+};
+template<int L,bool Packed,bool Mirror,bool Real>
+void bind_plan(CpuPlan& p) {
+#ifdef KPM_CPU_AVX2
+  if(avx2_available()){
+    p.single=&avx2_rows<L,Packed,Mirror,Real>;
+    p.reference=&avx2_rows<L,Packed,Mirror,false>;
+    p.pair=&paired_rows<L,Packed,Mirror,Real>;return;
+  }
+#endif
+  p.single=&portable_rows<L,Packed,Mirror,Real>;
+  p.reference=&portable_rows<L,Packed,Mirror,false>;
+}
+template<int L,bool Real>
+void choose_plan(CpuPlan& p){
+  if(p.h.pr)bind_plan<L,true,false,Real>(p);
+  else if(p.h.mr)bind_plan<L,false,true,Real>(p);
+  else bind_plan<L,false,false,Real>(p);
+}
+
 }
 extern "C" std::int64_t kpm_cpu_workspace_budget() {
   constexpr std::int64_t maximum=256LL*1024*1024;
@@ -165,4 +264,55 @@ extern "C" void kpm_cpu_scalar_rows(int n,int lanes,int first,int last,const int
       static_cast<const double*>(hr),static_cast<const double*>(hi)};
   if(lanes==8)dispatch<8>(h,n,first-1,last,input,previous,alpha,beta,inner,norm);
   else dispatch<4>(h,n,first-1,last,input,previous,alpha,beta,inner,norm);
+}
+
+extern "C" void* kpm_cpu_plan_create(int n,int lanes,const int* row,const int* col,const void* values,
+    const double* diagonal,const void* mr,const void* mc,const void* me,
+    const void* pr,const void* pc,const void* hr,const void* hi) {
+  try {
+    std::unique_ptr<CpuPlan> p(new CpuPlan);
+    p->h={row,col,static_cast<const int*>(mr),static_cast<const int*>(mc),static_cast<const int*>(me),
+        static_cast<const int*>(pr),static_cast<const int*>(pc),static_cast<const double*>(values),diagonal,
+        static_cast<const double*>(hr),static_cast<const double*>(hi)};
+    p->n=n;p->lanes=lanes;p->real=true;
+    const auto entries=static_cast<std::size_t>((p->h.pr?p->h.pr[n]:row[n])-1);
+    for(std::size_t e=0;e<entries;++e)
+      if((p->h.pr?p->h.im[e]:p->h.values[2*e+1])!=0){p->real=false;break;}
+    if(lanes==8){if(p->real)choose_plan<8,true>(*p);else choose_plan<8,false>(*p);}
+    else {if(p->real)choose_plan<4,true>(*p);else choose_plan<4,false>(*p);}
+    return p.release();
+  }catch(...){return nullptr;}
+}
+extern "C" void kpm_cpu_plan_destroy(void* plan){delete static_cast<CpuPlan*>(plan);}
+extern "C" void kpm_cpu_plan_rows(void* plan,int first,int last,int blocks,int partial_stride,
+    const double* input,double* previous,double alpha,double beta,double* inner,double* norm) {
+  static_cast<const CpuPlan*>(plan)->advance(first-1,last,blocks,partial_stride,input,previous,alpha,beta,inner,norm);
+}
+extern "C" int kpm_cpu_plan_validate(void* plan,int blocks,const double* input,double* previous) {
+  auto& p=*static_cast<CpuPlan*>(plan);
+  try {
+    const auto count=static_cast<std::size_t>(blocks)*p.lanes;
+    std::vector<double> dot(count),norm(count),ref_dot(count),ref_norm(count);
+    const int end=std::min(p.n,4); // Bounded check, not a throughput pilot.
+    p.advance(0,end,blocks,p.lanes,input,previous,1,0,dot.data(),norm.data());
+    const auto stride=static_cast<std::size_t>(p.n)*p.lanes*4;
+    for(int b=0;b<blocks;++b)p.reference(p.h,p.n,0,end,input+b*stride,previous+b*stride,1,0,
+        ref_dot.data()+b*p.lanes,ref_norm.data()+b*p.lanes);
+    for(std::size_t i=0;i<count;++i)
+      if(!std::isfinite(dot[i]) || !std::isfinite(norm[i]) ||
+          !std::isfinite(ref_dot[i]) || !std::isfinite(ref_norm[i]) ||
+          std::abs(dot[i]-ref_dot[i])>1e-10*std::max(1.0,std::abs(ref_dot[i])) ||
+          std::abs(norm[i]-ref_norm[i])>1e-10*std::max(1.0,std::abs(ref_norm[i]))) {
+        p.single=p.reference;p.pair=nullptr;p.real=false;p.guard_fallback=true;return 0;
+      }
+    return 1;
+  }catch(...){p.single=p.reference;p.pair=nullptr;p.real=false;p.guard_fallback=true;return 0;}
+}
+extern "C" void kpm_cpu_plan_pair(void* plan,int enabled) {
+  static_cast<CpuPlan*>(plan)->use_pair=enabled!=0;
+}
+extern "C" int kpm_cpu_plan_flags(void* plan) {
+  if(!plan)return 0;
+  const auto& p=*static_cast<const CpuPlan*>(plan);
+  return (p.real?1:0)+(p.pair && p.use_pair?2:0)+(p.guard_fallback?4:0);
 }

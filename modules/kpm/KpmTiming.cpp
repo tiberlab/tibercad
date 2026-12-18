@@ -52,9 +52,8 @@ std::mutex profile_mutex;
 std::array<double,kpm::PhaseCount> times{};
 std::array<long long,kpm::CounterCount> counts{};
 bool active=false;
-int cpu_requested=0,cpu_selected_min=0,cpu_selected_max=0;
 long long cpu_pack_unavailable=0,cpu_pack_speed=0,cpu_pack_validation=0;
-double cpu_pilot_reference=0,cpu_pilot_selected=0,cpu_pilot_wall=0;
+long long cpu_real_calls=0,cpu_pair_calls=0,cpu_kernel_fallbacks=0;
 std::string multi_gpu_reason;
 std::vector<std::string> scalar_notes;
 std::size_t omitted_scalar_notes=0;
@@ -268,14 +267,11 @@ extern "C" int kpm_k_safe_scale(void* snapshot) {
 #endif
 }
 
-extern "C" void kpm_profile_cpu_plan(int requested,int selected,int reason,double reference,double chosen,double tuning) {
+extern "C" void kpm_profile_cpu_layout(int reason,int flags) {
   std::lock_guard<std::mutex> lock(profile_mutex);
   if(!active)return;
-  cpu_requested=std::max(cpu_requested,requested);
-  if(!cpu_selected_min || selected<cpu_selected_min)cpu_selected_min=selected;
-  cpu_selected_max=std::max(cpu_selected_max,selected);
   cpu_pack_unavailable+=reason==0;cpu_pack_speed+=reason==2;cpu_pack_validation+=reason==3;
-  cpu_pilot_reference+=reference;cpu_pilot_selected+=chosen;cpu_pilot_wall+=tuning;
+  cpu_real_calls+=(flags&1)!=0;cpu_pair_calls+=(flags&2)!=0;cpu_kernel_fallbacks+=(flags&4)!=0;
 }
 extern "C" void kpm_profile_cpu_scalar(int lanes,int rhs,int threads,int packed,double packing,double recurrence) {
   kpm_profile_count(kpm::CpuScalarSimdCalls,1);
@@ -340,9 +336,8 @@ extern "C" void kpm_profile_finish() {
 extern "C" void kpm_profile_reset() {
   kpm_profile_finish();
   std::lock_guard<std::mutex> lock(profile_mutex);
-  cpu_requested=cpu_selected_min=cpu_selected_max=0;
   cpu_pack_unavailable=cpu_pack_speed=cpu_pack_validation=0;
-  cpu_pilot_reference=cpu_pilot_selected=cpu_pilot_wall=0;
+  cpu_real_calls=cpu_pair_calls=cpu_kernel_fallbacks=0;
   times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;multi_gpu_notes.clear();k_queue_summaries.clear();omitted_multi_gpu_notes=0;active=true;
 }
 std::vector<std::string> kpm::timing_report() {
@@ -370,11 +365,10 @@ std::vector<std::string> kpm::timing_report() {
         <<counts[CpuScalarPacked]<<"/"<<counts[CpuScalarSimdCalls]-counts[CpuScalarPacked]
         <<"; model="<<cpu_model();
     result.push_back(s.str());
-    std::ostringstream plan;plan<<"KPM CPU row-team selection: requested="<<cpu_requested
-        <<"; selected="<<cpu_selected_min<<".."<<cpu_selected_max
-        <<"; pilot reference/selected sum_ms="<<1000*cpu_pilot_reference<<"/"<<1000*cpu_pilot_selected
-        <<"; tuning_s="<<cpu_pilot_wall<<"; packed rejected speed/validation="
-        <<cpu_pack_speed<<"/"<<cpu_pack_validation<<"; packing unavailable="<<cpu_pack_unavailable;
+    std::ostringstream plan;plan<<"KPM CPU execution: real-H calls="<<cpu_real_calls
+        <<"; paired-probe calls="<<cpu_pair_calls<<"; guarded kernel fallbacks="<<cpu_kernel_fallbacks
+        <<"; packed rejected speed/validation="<<cpu_pack_speed<<"/"<<cpu_pack_validation
+        <<"; packing unavailable="<<cpu_pack_unavailable;
     result.push_back(plan.str());
     line("KPM CPU scalar times (s, included in CPU recurrence): ",
         {{"packing",times[CpuScalarPack]},{"batch compute/init",times[CpuScalarWork]}});

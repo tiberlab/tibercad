@@ -10,7 +10,16 @@ void kpm_cpu_scalar_rows(int n,int lanes,int first,int last,const int* rows,cons
     const void* values,const double* diagonal,const void* mr,const void* mc,const void* me,
     const void* packed_rows,const void* packed_columns,const void* packed_real,const void* packed_imag,
     const double* input,double* previous,double alpha,double beta,double* inner,double* norm);
-void kpm_profile_cpu_plan(int requested,int selected,int reason,double reference,double chosen,double tuning);
+void* kpm_cpu_plan_create(int n,int lanes,const int* rows,const int* columns,const void* values,
+    const double* diagonal,const void* mr,const void* mc,const void* me,
+    const void* packed_rows,const void* packed_columns,const void* packed_real,const void* packed_imag);
+void kpm_cpu_plan_destroy(void* plan);
+void kpm_cpu_plan_rows(void* plan,int first,int last,int blocks,int partial_stride,
+    const double* input,double* previous,double alpha,double beta,double* inner,double* norm);
+int kpm_cpu_plan_validate(void* plan,int blocks,const double* input,double* previous);
+void kpm_cpu_plan_pair(void* plan,int enabled);
+int kpm_cpu_plan_flags(void* plan);
+void kpm_profile_cpu_layout(int reason,int flags);
 void kpm_profile_cpu_scalar(int lanes,int rhs,int threads,int packed,double packing,double recurrence);
 }
 #endif

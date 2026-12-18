@@ -262,30 +262,37 @@ available host memory headroom; it includes padded vectors, moments,
 seeds and double-buffered row reductions. A bounded optional CSR pack
 splits real/imaginary matrix values and materializes conjugate mirror rows,
 avoiding indirect mirror-value gathers in every recurrence. For at least
-512 moments, four alternating first-step trials compare packed and direct
-layouts on the initialized input. Packing is retained only with at least
-3% measured gain and finite tile inner products/norms matching the direct
-layout within a scaled tolerance of 1e-10. Trials consume no RNG states
-and do not modify q0.
-Its storage
+512 moments, up to eight first-step passes jointly compare direct/packed
+and single/paired kernels in opposite-order rounds within the same team.
+The direct single-group kernel is the baseline; another plan must have at
+least 3% measured gain and finite tile inner products/norms matching that
+baseline within a scaled tolerance of 1e-10. Trials consume no RNG states
+and do not modify q0. Its storage
 is limited to 256 MiB and one eighth of remaining host memory headroom,
 after reserving the recurrence workspace. Unavailable memory retains
 direct CSR/mirror kernels; recurrence allocation failure retains the
 previous block/probe implementation.
 
-For ``auto`` with at least 512 moments, the first resident batch also
-measures the requested row team, half that size and one quarter. Two
-opposite-order rounds include sparse work, row barriers and moment
-reductions. A smaller team needs at least 5% measured improvement before
-selection. These pilots retain q0 and seeds, and overwrite only disposable
-previous-vector/partial/moment buffers before real recurrence begins.
-The measured configuration is kept for the remaining batches of that call.
+The requested row team remains persistent through initialization and
+recurrence. There is no separate row-team throughput pilot. Row tiles
+own every resident probe group, so one call advances the tile's entire
+probe batch. ISA and sparse layout dispatch are resolved once per operator.
+When selected, the paired AVX2 kernel advances two probe groups in the same CSR traversal,
+reusing column indices and H coefficients. Other supported CPUs retain
+the portable kernels with the same batch interface.
+
+An exactly real prepared Hamiltonian uses real-H kernels for both real
+and imaginary probe planes. This classification scans the actual values
+once; no imaginary-value tolerance, material name or processor model is
+used. A bounded four-row check compares the resolved kernels' dot/norm
+partials with the original complex single-group implementation on q0.
+It overwrites only the disposable previous buffer. Failed checks retain
+the reference kernel. The requested probe streams and q0 remain intact.
+
 Moment reductions accumulate all lanes together through contiguous partial
 sums, shortening the serial master section while retaining tile order per
-probe.
-``block`` retains the requested row-team policy for explicit comparison.
-The CPU summary distinguishes packing unavailable, slower packing and
-numerical rejection, and reports selected team ranges and pilot timings.
+probe. The CPU summary reports real-H and paired-probe calls, guarded
+kernel fallbacks and the reasons for rejecting optional CSR packing.
 
 ``cpu_parallel = probe`` keeps the original independent-probe path.
 Smaller jobs retain existing scheduling. Probe seeds, Hadamard cycles,
