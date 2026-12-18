@@ -1277,6 +1277,7 @@ namespace
         kpm_profile_add(kpm::ScalarLayoutHost,elapsed*0.001);
       }
     } preparation{kpm_wall_seconds(),preparation_ms};
+    (void)preparation; // Lifetime guard: records elapsed time on every exit.
     const auto q=w.stream.get();
     std::size_t free_bytes,total_bytes;check_cuda(cudaMemGetInfo(&free_bytes,&total_bytes),"inspect alternate layout memory");
     const auto reclaim=w.alternate_values.capacity()*sizeof(cuDoubleComplex)+
@@ -2226,7 +2227,7 @@ struct DynamicQueue {
   }
   bool take(int worker,const std::vector<int>& active,std::vector<DynamicGpuProfile>& profiles,int total,DynamicTile& tile)
   {
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<std::mutex> lock(mutex);(void)lock;
     if(cancelled || remaining==0)return false;
     const double now=kpm_wall_seconds();
     const auto& own=profiles[active[worker]];
@@ -2298,7 +2299,7 @@ int dynamic_gpu_moments(int n,int nnz,const int* rows,const int* columns,const v
   {
     std::vector<std::future<int>> jobs;std::vector<int> owners;
     jobs.reserve(visible);owners.reserve(visible);
-    struct Drain {std::vector<std::future<int>>& jobs;~Drain(){for(auto& f:jobs)if(f.valid())f.wait();}} drain{jobs};
+    struct Drain {std::vector<std::future<int>>& jobs;~Drain(){for(auto& f:jobs)if(f.valid())f.wait();}} drain{jobs};(void)drain; // Lifetime guard: wait even during exception unwinding.
     for(int device=0;device<visible;++device) {
       auto& p=profiles[device];
       if(p.ready && p.n==n && p.nnz==nnz && p.orders==orders && p.block==block && p.mirror==(mr!=nullptr) && p.separate==(projections>1))continue;
@@ -2406,7 +2407,7 @@ int dynamic_gpu_moments(int n,int nnz,const int* rows,const int* columns,const v
     std::vector<DynamicResult> results;
     std::vector<DynamicStats> stats(active.size());
     std::vector<std::future<int>> jobs;jobs.reserve(active.size());
-    struct Drain {std::vector<std::future<int>>& jobs;~Drain(){for(auto& f:jobs)if(f.valid())f.wait();}} drain{jobs};
+    struct Drain {std::vector<std::future<int>>& jobs;~Drain(){for(auto& f:jobs)if(f.valid())f.wait();}} drain{jobs};(void)drain; // Lifetime guard: wait even during exception unwinding.
     for(int worker=0;worker<static_cast<int>(active.size());++worker)
       jobs.push_back(pool.get(active[worker]).submit([&,worker] {
         const int device=active[worker];
@@ -2426,7 +2427,7 @@ int dynamic_gpu_moments(int n,int nnz,const int* rows,const int* columns,const v
             const auto measured=get_workspace().last_times;
             const double wall=kpm_wall_seconds()-start;
             const int work=task.projections*task.probes;
-            std::lock_guard<std::mutex> lock(queue.mutex);
+            std::lock_guard<std::mutex> lock(queue.mutex);(void)lock;
             auto& profile=profiles[device];
             profile.observe(work,wall,measured);
             queue.busy_until[worker]=0;
@@ -2438,7 +2439,7 @@ int dynamic_gpu_moments(int n,int nnz,const int* rows,const int* columns,const v
             results.push_back(std::move(result));
           }
         } catch(...) {
-          {std::lock_guard<std::mutex> lock(queue.mutex);
+          {std::lock_guard<std::mutex> lock(queue.mutex);(void)lock;
             queue.cancelled=true;profiles[device].usable=false;}
           release_workspace();throw;
         }

@@ -90,7 +90,7 @@ class CpuKQueue {
       {
 #pragma omp single
         {
-          std::lock_guard<std::mutex> lock(_mutex);
+          std::lock_guard<std::mutex> lock(_mutex);(void)lock;
           _width=omp_get_num_threads();_ready=true;_changed.notify_all();
         }
         loop();
@@ -129,7 +129,7 @@ class CpuKQueue {
   }
   void submit(std::size_t bytes,double /*work*/,std::function<void()> run) {
     {
-      std::lock_guard<std::mutex> lock(_mutex);
+      std::lock_guard<std::mutex> lock(_mutex);(void)lock;
       if(_fatal)std::rethrow_exception(_fatal);
       Task task;task.bytes=bytes;task.order=_sequence++;task.run=std::move(run);
       _pending.push_back(std::move(task));
@@ -256,7 +256,7 @@ class CpuKQueue {
   }
   void stop() noexcept {
     {
-      std::lock_guard<std::mutex> lock(_mutex);
+      std::lock_guard<std::mutex> lock(_mutex);(void)lock;
       _stop=true;_pending.clear();
     }
     _changed.notify_all();
@@ -297,7 +297,7 @@ class CpuKQueue {
       kpm_release_thread_state();
       const auto bytes=task.bytes;task=Task{};
       {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::mutex> lock(_mutex);(void)lock;
         const auto job=std::find_if(_jobs.begin(),_jobs.end(),
             [&](const Job& job){return job.order==context.owner;});
         _demand-=job->slots;_jobs.erase(job);

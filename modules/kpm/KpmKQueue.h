@@ -90,7 +90,7 @@ class KQueue {
     }
   }
   ~KQueue() {
-    {std::lock_guard<std::mutex> lock(_mutex);_stop=true;}
+    {std::lock_guard<std::mutex> lock(_mutex);(void)lock;_stop=true;}
     _changed.notify_all();if(_dispatcher.joinable())_dispatcher.join();
     // All captures (including caller-owned output references) stay alive until
     // callbacks stop, also when producer assembly/cache preparation throws.
@@ -113,6 +113,7 @@ class KQueue {
       std::vector<std::unique_ptr<Slot>>& slots;
       ~Drain(){for(auto& slot:slots)if(slot->future.valid())slot->future.wait();}
     } drain{_slots};
+    (void)drain; // Lifetime guard: finish submitted work on every exit.
     for(auto& owner:_slots) {
       Slot* slot=owner.get();
       slot->future=slot->worker->submit([slot,snapshot,orders] {
@@ -156,7 +157,7 @@ class KQueue {
   }
   void submit(std::size_t id,std::size_t bytes,double work,double nominal,
       std::function<KTaskTimes(bool)> run) {
-    std::lock_guard<std::mutex> lock(_mutex);
+    std::lock_guard<std::mutex> lock(_mutex);(void)lock;
     if(_fatal)std::rethrow_exception(_fatal);
     _pending.push_back({id,bytes,work,std::move(run)});
     _resident+=bytes;++_inflight;_peak=std::max(_peak,_resident);

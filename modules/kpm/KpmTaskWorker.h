@@ -38,7 +38,7 @@ class TaskWorker {
   TaskWorker(const TaskWorker&)=delete;
   TaskWorker& operator=(const TaskWorker&)=delete;
   ~TaskWorker() {
-    {std::lock_guard<std::mutex> lock(_mutex);_stop=true;}
+    {std::lock_guard<std::mutex> lock(_mutex);(void)lock;_stop=true;}
     _ready.notify_one();
     if(_thread.joinable())_thread.join();
   }
@@ -49,7 +49,7 @@ class TaskWorker {
     });
     auto result=task.get_future();
     {
-      std::lock_guard<std::mutex> lock(_mutex);
+      std::lock_guard<std::mutex> lock(_mutex);(void)lock;
       if(_stop || !_jobs.empty())throw std::logic_error("KPM compute worker queue is full");
       _jobs.emplace_back(std::move(task));
     }

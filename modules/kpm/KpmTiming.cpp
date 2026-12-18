@@ -205,27 +205,27 @@ extern "C" double kpm_wall_seconds() {
   return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
 }
 extern "C" void kpm_profile_add(int phase,double seconds) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(active && phase>=0 && phase<kpm::PhaseCount)times[phase]+=std::max(0.0,seconds);
 }
 extern "C" double kpm_profile_value(int phase) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   return phase>=0 && phase<kpm::PhaseCount?times[phase]:0;
 }
 extern "C" void kpm_profile_count(int counter,long long value) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(active && counter>=0 && counter<kpm::CounterCount)counts[counter]+=value;
 }
 extern "C" void kpm_profile_max(int counter,long long value) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(active && counter>=0 && counter<kpm::CounterCount)counts[counter]=std::max(counts[counter],value);
 }
 extern "C" void kpm_profile_multi_fallback(const char* reason) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(active){++counts[kpm::MultiGpuFallbacks];multi_gpu_reason=reason?reason:"device worker failed";}
 }
 extern "C" void kpm_profile_scalar_note(const char* message) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(!active)return;
   const std::string text=message?message:"";
   // Keep actionable warnings; normal tuning/task diagnostics are internal.
@@ -296,41 +296,41 @@ extern "C" int kpm_k_safe_scale(void* snapshot) {
 
 extern "C" void kpm_profile_cpu_coefficients(std::int64_t real,std::int64_t imag,
     std::int64_t general,std::int64_t zero) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(!active)return;
   cpu_coefficients[0]+=real;cpu_coefficients[1]+=imag;
   cpu_coefficients[2]+=general;cpu_coefficients[3]+=zero;
 }
 extern "C" void kpm_profile_cpu_probe_reuse(int requested,int unique,double seconds) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(!active)return;
   cpu_probe_requested+=requested;cpu_probe_unique+=unique;++cpu_probe_batches;
   cpu_probe_scan+=seconds;
 }
 extern "C" void kpm_profile_cpu_factor(std::int64_t edges,std::int64_t groups,std::int64_t saved,
     int selected,double setup,double tuning) {
-  std::lock_guard<std::mutex> lock(profile_mutex);if(!active)return;
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;if(!active)return;
   cpu_factor_edges+=edges;cpu_factor_groups+=groups;cpu_factor_saved+=saved;cpu_factor_inspected+=edges>0;
   cpu_factor_selected+=selected!=0;cpu_factor_setup+=setup;cpu_options_tuning+=tuning;
 }
 extern "C" void kpm_profile_cpu_plan_cache() {
-  std::lock_guard<std::mutex> lock(profile_mutex);if(active)++cpu_plan_cache_hits;
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;if(active)++cpu_plan_cache_hits;
 }
 extern "C" void kpm_profile_cpu_options(double seconds) {
-  std::lock_guard<std::mutex> lock(profile_mutex);if(active)cpu_options_tuning+=seconds;
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;if(active)cpu_options_tuning+=seconds;
 }
 extern "C" void kpm_profile_cpu_tail(int width,int padded,int selected) {
-  std::lock_guard<std::mutex> lock(profile_mutex);if(!active)return;
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;if(!active)return;
   cpu_tail_active+=width;cpu_tail_padded+=padded;cpu_tail_selected+=selected!=0;
   if(selected)cpu_tail_bypassed+=padded-width;
 }
 extern "C" void kpm_profile_cpu_factor_screen(std::int64_t edges,std::int64_t products,std::int64_t saved,int reason) {
-  std::lock_guard<std::mutex> lock(profile_mutex);if(!active)return;
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;if(!active)return;
   ++cpu_factor_screened;cpu_factor_low_reuse+=reason==0;cpu_factor_screen_limit+=reason==2;
   cpu_sample_edges+=edges;cpu_sample_products+=products;cpu_sample_saved+=saved;
 }
 extern "C" void kpm_profile_cpu_layout(int reason,int flags) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(!active)return;
   cpu_pack_unavailable+=reason==0;cpu_pack_speed+=reason==2;cpu_pack_validation+=reason==3;
   cpu_real_calls+=(flags&1)!=0;cpu_pair_calls+=(flags&2)!=0;cpu_kernel_fallbacks+=(flags&4)!=0;
@@ -376,7 +376,7 @@ extern "C" void kpm_profile_operator_reuse() {
   kpm_profile_count(kpm::OperatorReuses,1);
 }
 extern "C" void kpm_profile_scalar(int dimension,int nonzeros,int probes,int orders) {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   if(!active)return;
   if(counts[kpm::ScalarCalls]++==0) {
     counts[kpm::MinDimension]=counts[kpm::MaxDimension]=dimension;
@@ -404,7 +404,7 @@ extern "C" void kpm_profile_finish() {
 }
 extern "C" void kpm_profile_reset() {
   kpm_profile_finish();
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   cpu_pack_unavailable=cpu_pack_speed=cpu_pack_validation=0;
   cpu_real_calls=cpu_pair_calls=cpu_kernel_fallbacks=cpu_wide_calls=cpu_quad_calls=cpu_classified_calls=0;
   cpu_coefficients.fill(0);cpu_probe_requested=cpu_probe_unique=cpu_probe_batches=0;cpu_probe_scan=0;
@@ -416,7 +416,7 @@ extern "C" void kpm_profile_reset() {
   times.fill(0);counts.fill(0);multi_gpu_reason.clear();scalar_notes.clear();omitted_scalar_notes=0;multi_gpu_notes.clear();k_queue_summaries.clear();omitted_multi_gpu_notes=0;active=true;
 }
 std::vector<std::string> kpm::timing_report() {
-  std::lock_guard<std::mutex> lock(profile_mutex);
+  std::lock_guard<std::mutex> lock(profile_mutex);(void)lock;
   std::vector<std::string> result;
   const auto line=[&](const char* title,const std::vector<std::pair<const char*,double>>& entries) {
     std::ostringstream s;s<<title<<std::fixed<<std::setprecision(6);
