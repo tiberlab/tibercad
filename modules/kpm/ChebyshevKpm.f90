@@ -1123,7 +1123,7 @@ contains
 !$omp     num_moments,trace_weight,mr,mc,me,pr,pc,hr,hi,row_ptr,column,values,diagonal,actual_workers, &
 !$omp     packed_rows,packed_columns,packed_real,packed_imag,trial_start,layout_error,layout_reason,nnz, &
 !$omp     direct_plan,packed_plan,classified_plan,active_plan,max_blocks,chosen_mode, &
-!$omp     mode_time,mode_error,pool_threads, &
+!$omp     mode_time,mode_error,pool_threads,reserved, &
 !$omp     requested_width,probe_owners,temporal_done,temporal_reduce, &
 !$omp     stage_start,init_seconds,tune_seconds,reduce_seconds) &
 !$omp     private(tile,block,step,current,previous,spare,slot,lane,probe,active,alpha,beta, &
