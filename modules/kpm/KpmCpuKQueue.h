@@ -37,6 +37,10 @@ class CpuKQueue {
   struct Batch {
     std::uint64_t owner;std::size_t count,next=0,done=0,grain=1;int kind=0;
     RowFunction run;void* data;double kernel_seconds=0;
+    bool (*ready)(void*)=nullptr;
+    std::size_t (*claim)(void*)=nullptr;
+    void (*complete)(void*,std::size_t)=nullptr;
+    bool has_ready() const {return next<count && (!ready || ready(data));}
   };
   struct Row {Batch* batch=nullptr;std::size_t first=0,last=0;};
  public:
@@ -121,14 +125,17 @@ class CpuKQueue {
   }
   // Synchronous lifetime: data and row outputs remain live until ALL claimed
   // tasks complete. One descriptor per batch, no heap allocation per row task.
-  double rows(std::size_t count,RowFunction run,void* data,int kind=0) {
+  double rows(std::size_t count,RowFunction run,void* data,int kind=0,
+      bool (*ready)(void*)=nullptr,std::size_t (*claim)(void*)=nullptr,
+      void (*complete)(void*,std::size_t)=nullptr) {
     if(!count)return 0;
     const double began=kpm_wall_seconds();
     // Four waves per available CPU amortize mutex traffic while leaving
     // short claims for load balance. Numeric tile boundaries never change.
     const std::size_t waves=4*static_cast<std::size_t>(_width+1);
     const auto grain=1+(count-1)/waves;
-    Batch batch{cpu_tasks::context().owner,count,0,0,grain,kind,run,data};
+    Batch batch{cpu_tasks::context().owner,count,0,0,claim?1:grain,kind,run,data};
+    batch.ready=ready;batch.claim=claim;batch.complete=complete;
     std::unique_lock<std::mutex> lock(_mutex);
     _mutex_wait+=kpm_wall_seconds()-began;
     // Keep this demand estimate between polynomial steps: a short controller
@@ -180,7 +187,7 @@ class CpuKQueue {
     std::ostringstream worker;worker<<"KPM CPU K queue: worker elapsed sums (s): H rows="<<_kernel[0]
         <<"; first-touch="<<_kernel[1]<<"; phases="<<_kernel[2]
         <<"; mutex acquisition="<<_mutex_wait<<"; condition sleep/wakeup="<<_sleep
-        <<"; claim selection="<<_selection;
+        <<"; claim selection="<<_selection<<"; dependency release="<<_dependency;
     kpm_profile_scalar_note(worker.str().c_str());
     std::ostringstream batch;batch<<"KPM CPU K queue: batch elapsed sums (include helping/wait, s): H rows="
         <<_batch_elapsed[0]<<"; first-touch="<<_batch_elapsed[1]<<"; phases="<<_batch_elapsed[2]
@@ -197,7 +204,7 @@ class CpuKQueue {
   // All scheduling state is protected by _mutex. Older resident K jobs get
   // first choice of helpers, so ready work completes before another K opens.
   bool rows_ready() const {
-    for(const auto* b:_batches)if(b->next<b->count)return true;
+    for(const auto* b:_batches)if(b->has_ready())return true;
     return false;
   }
   // One extra K can cover controller/reduction gaps; jobs exposing little
@@ -214,11 +221,17 @@ class CpuKQueue {
   Row take_row() {
     const double began=kpm_wall_seconds();
     Batch* chosen=nullptr;
-    for(auto* b:_batches)if(b->next<b->count && (!chosen || b->owner<chosen->owner))chosen=b;
+    for(auto* b:_batches)if(b->has_ready() && (!chosen || b->owner<chosen->owner))chosen=b;
     Row row;
     if(chosen) {
-      row={chosen,chosen->next,chosen->next+std::min(chosen->grain,chosen->count-chosen->next)};
-      chosen->next=row.last;_row_tasks+=row.last-row.first;++_claims[chosen->kind];
+      if(chosen->claim) {
+        const auto index=chosen->claim(chosen->data);
+        row={chosen,index,index+1};++chosen->next;
+      } else {
+        row={chosen,chosen->next,chosen->next+std::min(chosen->grain,chosen->count-chosen->next)};
+        chosen->next=row.last;
+      }
+      _row_tasks+=row.last-row.first;++_claims[chosen->kind];
     }
     _selection+=kpm_wall_seconds()-began;return row;
   }
@@ -232,8 +245,13 @@ class CpuKQueue {
     _kernel[row.batch->kind]+=ended-began;
     row.batch->kernel_seconds+=ended-began;
     if(cpu_tasks::context().pool!=this)_producer_help+=ended-began;
+    if(row.batch->complete) {
+      const auto began=kpm_wall_seconds();
+      for(auto i=row.first;i<row.last;++i)row.batch->complete(row.batch->data,i);
+      _dependency+=kpm_wall_seconds()-began;
+    }
     row.batch->done+=row.last-row.first;
-    if(row.batch->done==row.batch->count)_changed.notify_all();
+    if(row.batch->complete || row.batch->done==row.batch->count)_changed.notify_all();
   }
   void stop() noexcept {
     {
@@ -296,7 +314,7 @@ class CpuKQueue {
   bool _eligible=false,_started=false,_stop=false,_ready=false,_finished=false;
   std::size_t _budget=0,_resident=0,_inflight=0,_running=0,_peak_active=0,_peak_bytes=0,_completed=0;
   std::uint64_t _sequence=0,_row_tasks=0;
-  double _began=0,_producer_wait=0,_producer_help=0,_mutex_wait=0,_sleep=0,_selection=0;
+  double _began=0,_producer_wait=0,_producer_help=0,_mutex_wait=0,_sleep=0,_selection=0,_dependency=0;
   double _k_min=0,_k_max=0,_k_sum=0;
   std::size_t _demand=0;
   std::array<double,3> _kernel{},_batch_elapsed{};

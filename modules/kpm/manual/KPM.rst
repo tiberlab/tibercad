@@ -421,6 +421,61 @@ computed and reused RHS, with scan/compaction time included in probe init.
 Quad-probe calls are a subset of paired-probe calls (grouping of at least two blocks), and are also
 included in AVX-512 calls.
 
+The shared CPU pool also compares two optional arithmetic layouts for at least
+512 moments, using the selected ISA/group plan as its baseline. Narrow tails
+handle only the active 4/2/1 RHS segments, rather than advancing zero-padded
+lanes. A two-RHS tail packs real and imaginary components into one AVX2
+register; a one-RHS tail uses a two-component SSE/FMA register. Portable tails
+retain the same active-width semantics. All candidates preserve the original
+probe order and stochastic weights.
+
+Coefficient grouping factors exactly equal values, including opposite signs,
+within each sparse row. For example, ``a*x + a*y`` becomes ``a*(x+y)``. Pure
+real, pure imaginary and general complex groups remain separate; no tolerance
+merges nearby coefficients. Only off-diagonal entries are grouped. Full row
+dot/norm partials and sampled output components must match the ungrouped plan
+within the scaled 1e-10 guard, and a candidate must show at least 3% numeric
+worker-time gain. The forward/reverse comparison includes grouped/un-grouped
+and narrow/padded combinations. Unused metadata is released. The classified
+pack owns its row offsets, allowing the ordinary pack to be released after
+selection. Selected matrix layouts and factor metadata share the optional
+256 MiB/headroom cap. The log reports inspected full-row entries, coefficient
+groups, eligible products saved per RHS-step and actually selected calls;
+eligible savings are not a measured total FLOP reduction for the run.
+
+A further optional plan pipelines two Chebyshev steps over an algebraic block
+dependency graph. A second-step block is submitted only after all first-step
+blocks supplying its neighbors have completed. Ready second-step work gets
+priority within the batch; otherwise workers take first-step work or tasks
+from other K points. No worker waits inside a numeric task, and no halo rows
+are recomputed. Coarse nodes aggregate contiguous original row tiles using
+the available worker/RHS counts; their leaf reductions retain the original
+per-RHS tile order. This changes neither the requested polynomial order nor
+the number of H-vector applications. The two-moment identities remain in use.
+
+The pipeline adds one complex recurrence vector; that vector, graph and pilot
+storage must fit the remaining CPU workspace budget. Allocation/graph-budget
+failure retains the ordinary recurrence. A forward/reverse two-step pilot
+checks all tile partials and sampled vector components, exercises nonzero
+previous-vector terms and both vector strides, and preserves q0. Selection
+requires at least 3% gain in both own numeric worker time and completion wall
+time. The latter includes scheduling/helping and is an additional conservative
+guard against dependency overhead. The pilot is not a sustained-speed guarantee.
+An odd number of recurrence steps ends with one ordinary step. The approach
+uses an internal graph scheduler, without adding a RACE dependency; see
+Alappat et al., *Level-based Blocking for Sparse Matrices*,
+`arXiv:2205.01598 <https://arxiv.org/abs/2205.01598>`_.
+
+New CPU summaries distinguish useful/padded RHS slots, selected narrow tails,
+coefficient factoring and temporal plans, including setup/pilot time and
+speed/validation/memory rejections. Temporal scheduling nodes may contain
+several original numeric leaf tiles; compare the reported leaf counts when
+comparing work across scheduling variants. Row-team/probe fallback paths keep
+their previous recurrence when the shared-pool candidates are unavailable.
+For successive batches of the same prepared H and RHS width, selected options
+and the dependency graph are reused. A changed RHS width is retuned; a new H
+gets an independent plan. This does not reuse numerical moments across K.
+
 ``cpu_parallel = probe`` keeps the original independent-probe path.
 Smaller jobs retain existing scheduling. Probe seeds, Hadamard cycles,
 unfolding phases and trace normalization are unchanged. The two-moments

@@ -80,7 +80,7 @@ $(cxx_header_stamp): $(cxx_headers) module.conf Makefile $(topdir)/Make.common $
 
 # Portable scalar kernels plus runtime-dispatched AVX2/FMA, without a
 # machine-specific global -march setting.
-.$(ARCH)/KpmScalarCpu$(obj-suffix): KpmScalarCpu.cpp KpmScalarCpu.h KpmMemory.h KpmCpuKQueue.h KpmTiming.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
+.$(ARCH)/KpmScalarCpu$(obj-suffix): KpmScalarCpu.cpp KpmScalarCpu.h KpmScalarCpuPlans.h KpmMemory.h KpmCpuKQueue.h KpmTiming.h Makefile $(topdir)/Make.common $(topdir)/Make.defs | .$(ARCH)
 	$(CXX) $(CXXFLAGS) -O3 -fopenmp $(core_cppflags) -c $< -o $@
 
 $(core): $(core_objects)
