@@ -641,6 +641,47 @@ general :ref:`Parallel` settings and execution environment.
 ``Solver { backend = gpu }`` requests a CUDA-enabled installation.
 Automatic scheduling, batching and memory choices are normally sufficient.
 
+Running across nodes
+^^^^^^^^^^^^^^^^^^^^
+
+An MPI-enabled installation can use multiple processes on one or several
+nodes. MPI (Message Passing Interface) carries numerical jobs and results
+between processes, called ranks. Launch and bind those ranks through the
+cluster scheduler as described in :ref:`Parallel`; no additional KPM keyword
+is required.
+
+For DOS and spectral functions, enough independent supercell wave vectors
+enable a dynamic queue: a free worker rank receives the next K. Requests
+sharing a folded K stay together, preserving Hamiltonian reuse. With fewer K
+jobs, the existing projector/probe distribution is used instead.
+
+Two-energy, FastCheb and TBPM optical response distribute independent
+wave-vector, polarization and occupation-weight records. Cache hits are
+handled on rank zero; missing records are scheduled on free workers.
+Adaptive integration waits for a complete sample response before choosing
+its next refinement. The automatic optical chemical-potential prepass and
+atom-resolved LDOS moments remain on provider rank zero.
+
+For CPU jobs, allocate CPU resources for every rank and set its OpenMP
+thread allowance accordingly. During independent tasks a main thread handles
+MPI/provider work and a separate numeric worker uses the remaining thread
+allowance. Reconstruction can use the full allowance after tasks finish.
+For GPU jobs, bind each compute rank to a distinct visible GPU. Duplicate
+ranks selecting the same physical GPU participate in provider assembly
+without launching duplicate numeric workers.
+
+The independent-task queue needs MPI thread support at least
+``MPI_THREAD_FUNNELED``: only the main thread calls MPI. If this support
+or multiple distinct workers are unavailable, the module reports its fallback.
+
+Every active worker must hold a complete Hamiltonian and its recurrence
+workspace. This parallelism does not combine node memories into a distributed
+matrix. Hamiltonian assembly remains collective, while output/cache writing
+is owned by rank zero. Small jobs, large transfers or few independent records
+can limit the benefit of adding nodes. The task summary reports completed
+jobs per rank, transferred bytes and numeric elapsed time summed over workers;
+detailed kernel counters describe rank zero.
+
 Numerical options reference
 ---------------------------
 

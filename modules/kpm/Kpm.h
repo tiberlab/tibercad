@@ -25,6 +25,7 @@
 #include "KpmOptics.h"
 #include "KpmObservables.h"
 #include "KpmTaskWorker.h"
+#include "KpmMpiTasks.h"
 #include "tibercad/module/SimulationInterface.h"
 
 #include "libmesh/point.h"
@@ -154,7 +155,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
         const kpm::MomentFileRecord* validate = nullptr,
         const std::function<void()>& while_gpu = std::function<void()>(),
         kpm::KQueue* k_queue = nullptr, std::size_t task_id = 0,
-        kpm::CpuKQueue* cpu_queue = nullptr);
+        kpm::CpuKQueue* cpu_queue = nullptr, kpm::MpiTasks* mpi_tasks = nullptr);
 
     std::size_t compiled_object_size() const;
     void init_optics();

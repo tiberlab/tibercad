@@ -2111,7 +2111,7 @@ Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
 std::string
 Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
     double& moment_seconds, std::size_t processed, std::size_t total, const kpm::MomentFileRecord* validate,
-    const std::function<void()>& while_gpu, kpm::KQueue* k_queue, std::size_t task_id, kpm::CpuKQueue* cpu_queue)
+    const std::function<void()>& while_gpu, kpm::KQueue* k_queue, std::size_t task_id, kpm::CpuKQueue* cpu_queue, kpm::MpiTasks* mpi_tasks)
 {
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
@@ -2120,7 +2120,7 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
   const int dimension = assemble_csr(folded, rows, columns, values);
 
   std::string rejection, failure;
-  const bool distributed = comm.size() > 1 && _moment_ranks.size() > 1;
+  const bool distributed = !mpi_tasks && comm.size() > 1 && _moment_ranks.size() > 1;
   kpm::MpiMomentState mpi_state;
   libMesh::Parallel::Communicator moment_comm;
   const auto* numeric_comm=&comm;
@@ -2136,7 +2136,7 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
   }
   bool pipeline_announced = false;
   int pipeline_started = 0;
-  if (root)
+  const auto root_compute = [&]
   {
     try
     {
@@ -2274,6 +2274,39 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
         const int no_group = 0;
         std::array<char, 256> error{};
         preparation.stop();
+
+        if(mpi_tasks) {
+          kpm::MpiPacket task;
+          task.integers={dimension,_num_moments,num_probes,projections,groups,orbitals_per_atom,
+              int(_use_gpu),int(_cpu_parallel),_lanczos_steps,color_period,block_size,int(batch_limit),nonzeros};
+          task.integers.insert(task.integers.end(),rows.begin(),rows.end());
+          task.integers.insert(task.integers.end(),columns.begin(),columns.begin()+nonzeros);
+          if(groups)task.integers.insert(task.integers.end(),group.begin(),group.end());
+          if(color_period>1)task.integers.insert(task.integers.end(),color.begin(),color.end());
+          task.seeds.push_back(bounds_seed);
+          task.reals={norm_squared,cells};
+          if(groups)for(const auto& position:_unfold_positions)
+            for(int axis=0;axis<3;++axis)task.reals.push_back(position(axis));
+          for(const auto& request:requests) {
+            task.integers.push_back(request.time_reversed?1:0);
+            task.seeds.push_back(request.seed);
+            for(int axis=0;axis<3;++axis)task.reals.push_back(request.point(axis));
+          }
+          task.values.assign(values.begin(),values.begin()+nonzeros);
+          mpi_tasks->submit(std::move(task),[saved=requests,record,M=_num_moments](kpm::MpiPacket&& result) {
+            if(result.reals.size()!=2+std::size_t(M)*saved.size())
+              throw std::runtime_error("Invalid scalar MPI result size");
+            for(std::size_t p=0;p<saved.size();++p) {
+              auto& sample=saved[p].sample;
+              sample.center=result.reals[0];sample.half_width=result.reals[1];
+              sample.moments.assign(result.reals.begin()+2+p*M,result.reals.begin()+2+(p+1)*M);
+              saved[p].record=record;saved[p].record.center=sample.center;
+              saved[p].record.half_width=sample.half_width;
+            }
+            if(saved.front().completed)saved.front().completed->store(true,std::memory_order_release);
+          });
+          return {};
+        }
 
         if(k_queue && dimension<16384)
           k_queue->serial_barrier(static_cast<double>(_num_probes)*projections);
@@ -2613,7 +2646,9 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
       failure = error.what();
     }
     catch (...) { failure = "Unknown KPM moment preparation/compute failure."; }
-  }
+  };
+  if(mpi_tasks)mpi_tasks->root_operation(root_compute);
+  else if(root)root_compute();
   if (distributed)
   {
     if (root)
@@ -2774,8 +2809,8 @@ Kpm::do_solve()
   }
   if (root && comm.size()>1 && (_compute_dos || _plot_spectral_function))
     Messages::info("KPM MPI moments: "+std::to_string(_moment_ranks.size())+
-        " worker rank(s), reference-k projectors and independent probe cycles; one replicated H per worker. "
-        "LDOS/optical moments remain on provider rank 0; timing details describe rank 0.");
+        " worker rank(s); independent K tasks when enough K jobs are available, otherwise projector/probe splitting. "
+        "Each task owns a complete H; numeric detail counters describe rank 0.");
   if (optical_stage)
     solve_optics();
 
@@ -3221,6 +3256,7 @@ Kpm::do_solve()
     std::vector<std::size_t> pending_cache_groups;
     std::unique_ptr<kpm::KQueue> k_queue;
     std::unique_ptr<kpm::CpuKQueue> cpu_queue;
+    std::unique_ptr<kpm::MpiTasks> mpi_queue;
     const auto queue_start=KpmClock::now();
     const double assembly_before=kpm_profile_value(kpm::Assembly),moments_before=moment_seconds;
     if(_use_gpu && _gpu_devices!=1 && comm.size()==1 && thread_support>=MPI_THREAD_FUNNELED &&
@@ -3244,9 +3280,15 @@ Kpm::do_solve()
       }
       else Messages::info("KPM CPU K queue disabled: MPI provides THREAD_SINGLE.");
     }
+    if(folded_jobs.size()>=_moment_ranks.size() && kpm::MpiTasks::eligible(comm,_moment_ranks))
+    {
+      _gpu_worker.reset();kpm_profile_finish();
+      mpi_queue=std::make_unique<kpm::MpiTasks>(comm,_moment_ranks,_use_gpu,_gpu_ordinal,kpm::run_scalar_mpi_task);
+      if(root)Messages::info("KPM MPI: dynamic independent-K tasks; one prepared K per worker rank.");
+    }
     std::vector<std::size_t> group_order(folded_jobs.size());
     std::iota(group_order.begin(),group_order.end(),0);
-    if(cpu_queue)
+    if(cpu_queue || mpi_queue)
       std::stable_sort(group_order.begin(),group_order.end(),[&](std::size_t a,std::size_t b)
       {return folded_jobs[a].size()>folded_jobs[b].size();});
     const auto persist_completed_groups=[&] {
@@ -3288,12 +3330,12 @@ Kpm::do_solve()
           _prefetched = std::move(prepared);
         };
       }
-      if(save_requested && (k_queue || cpu_queue))pending_cache_groups.push_back(group_index);
+      if(save_requested && (k_queue || cpu_queue || mpi_queue))pending_cache_groups.push_back(group_index);
       compute_moments(jobs[group.front()].folded, requests, moment_seconds, computed, count,
-          nullptr,prefetch,k_queue.get(),group_index,cpu_queue.get());
+          nullptr,prefetch,k_queue.get(),group_index,cpu_queue.get(),mpi_queue.get());
       computed += group.size();
-      if(save_requested && (k_queue || cpu_queue))root_operation(persist_completed_groups);
-      if(!k_queue && !cpu_queue)
+      if(save_requested && (k_queue || cpu_queue || mpi_queue))root_operation(persist_completed_groups);
+      if(!k_queue && !cpu_queue && !mpi_queue)
       {
         if(save_requested)root_operation([&]
         {
@@ -3305,8 +3347,9 @@ Kpm::do_solve()
         for(const auto id:group)jobs[id].ready=true;
       }
     }
-    if(k_queue || cpu_queue)
+    if(k_queue || cpu_queue || mpi_queue)
     {
+      if(mpi_queue)mpi_queue->root_operation([&]{mpi_queue->finish();Messages::info(mpi_queue->summary());});
       if(k_queue)k_queue->finish();
       if(cpu_queue)cpu_queue->finish();
       // Elapsed stage wall time includes overlapping assembly and compute;
@@ -3318,6 +3361,7 @@ Kpm::do_solve()
         persist_completed_groups();
       });
       for(const auto& group:folded_jobs)for(auto id:group)jobs[id].ready=true;
+      mpi_queue.reset();
       k_queue.reset();
       cpu_queue.reset(); // join workers and restore the caller's OpenMP budget
     }

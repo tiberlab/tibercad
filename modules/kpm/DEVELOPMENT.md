@@ -109,6 +109,7 @@ quadrature and report incomplete convergence.
 | --- | --- |
 | [KpmCpuKQueue.h](KpmCpuKQueue.h) | Shared CPU worker pool, grouped claims and demand-based overlap between wave-vector jobs. Prioritizes ready work from older jobs. |
 | [KpmKQueue.h](KpmKQueue.h) | Bounded whole-wave-vector GPU work queue, snapshots and compute workers. |
+| [KpmMpiTasks.h](KpmMpiTasks.h) | Main-thread MPI command service, bounded point-to-point packets, dynamic rank admission, worker ownership and scalar K task execution. Used by Kpm.cpp and KpmOptics.cpp. |
 | [KpmTaskWorker.h](KpmTaskWorker.h) | Compute-only worker abstraction; does not make provider or MPI calls. |
 | [KpmSnapshot.h](KpmSnapshot.h) | Opaque prepared-Hamiltonian snapshot ownership and C interface. |
 | [KpmMemory.h](KpmMemory.h) | Host/process/job memory allowance helpers used for admission and workspaces. |
@@ -116,6 +117,51 @@ quadrature and report incomplete convergence.
 | [KpmTiming.cpp](KpmTiming.cpp) | Shared numeric-core counters, snapshot wrappers and reporting. Linked once into the numeric core. |
 | [KpmCudaTiming.h](KpmCudaTiming.h) | CUDA event timing helpers feeding the common counters. |
 | [KpmLogging.h](KpmLogging.h) | Root-process progress output separate from persistent application messages. |
+
+### Distributed K and optical record tasks
+
+KpmMpiTasks.h duplicates the provider communicator for its command service.
+All ranks enter root_operation together; root can issue Submit, Poll and
+Drain commands while non-root main threads service them. Each selected rank
+owns one persistent TaskWorker. Only its main thread communicates; the
+numeric worker cannot access the provider or cache. Worker exceptions and
+producer/callback failures propagate through collective guards before the
+service ends. Destruction joins local work and performs no queue collectives.
+
+Packets use typed integer, seed, real and complex vectors. Length/allocation
+guards precede transfers; point-to-point chunks bound staging memory and MPI
+counts. Full Hamiltonians travel only to the assigned rank, not every rank.
+One admitted task per rank bounds outstanding matrix storage. Startup checks
+worker initialization collectively; device identities select distinct GPU
+workers, including across nodes.
+
+The scalar controller chooses this queue when there are enough independent K
+groups; otherwise KpmParallelMoments.h retains its projector/probe algorithm.
+The standalone scalar worker reproduces seeds, coloring, relaxed-position
+phases and complete-K bounds replay before publishing a result. Its root
+callback fills existing samples/records, enabling the usual cache writer and
+reconstruction paths. Large projector groups are submitted first to reduce
+the final scheduling tail.
+
+MpiOpticalWorker in KpmOptics.cpp retains rank-local transform/history plans.
+Root computes occupations and sends the exact filter coefficients, scaling
+and record seed. Results are unweighted moments or photon vectors; root
+applies quadrature/polarization factors once and owns the shared cache.
+Scratch mappings use unlinked unique files in the worker's local temporary
+directory; shared output storage is not needed for numerical scratch.
+Automatic workspace accounts for selected worker ranks on the same host.
+
+Fixed optical grids overlap independent K/channel/weight jobs. Adaptive
+integration drains before reconstructing/resetting each sample and preserves
+the existing refinement/bounds-restart boundary. Cached adaptive photon
+records can request only their auxiliary guide from the queue. Automatic
+Fermi prepasses and LDOS moments are not distributed by this service.
+
+OpenMP numeric workers reserve the caller's main thread from their thread
+allowance. Draining restores full producer teams for reconstruction. The
+single-rank CPU/GPU queues remain available, and MPI_THREAD_SINGLE cannot
+enable this threaded MPI service. Cross-node matrix domain decomposition is
+outside this task model; each selected worker still needs a complete H.
 
 Provider calls and MPI communication belong to the controlling thread.
 Workers receive prepared numeric data. Fortran prepared state and C++ numeric

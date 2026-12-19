@@ -499,6 +499,142 @@ int fast_photon_record(kpm::FastCheb& transform,OpticalHistory& history,const st
   }
   return 0;
 }
+// Rank-local, compute-only optical state. Keep transform plans/history alive
+// across K records; all provider, cache and occupation decisions stay on root.
+kpm::MpiPacket optical_mpi_packet(const OpticalMatrix& h,const OpticalMatrix& p,
+    const kpm::OpticalOptions& o,const kpm::OccupationFilters& filter,
+    std::int64_t seed,std::int64_t tag,double center,double half,bool gpu,bool guide) {
+  kpm::MpiPacket task;
+  task.integers={h.n,o.moments,o.probes,o.method=="fastcheb"?1:(o.method=="tbpm"?2:0),
+      int(gpu),int(o.block_auto),o.block_size,int(filter.initial.size()),int(filter.final.size()),
+      int(h.values.size()),int(p.values.size()),o.initial_bins,o.final_bins,o.photon_points,int(guide),int(o.workspace_auto)};
+  for(const auto* values:{&h.rows,&h.columns,&p.rows,&p.columns})
+    task.integers.insert(task.integers.end(),values->begin(),values->end());
+  task.seeds={seed,tag};
+  task.reals={center,half,o.workspace_mb,o.tbpm_broadening,o.tbpm_time_step,
+      o.valence[0],o.valence[1],o.conduction[0],o.conduction[1],o.photon[0],o.photon[1]};
+  task.reals.insert(task.reals.end(),filter.initial.begin(),filter.initial.end());
+  task.reals.insert(task.reals.end(),filter.final.begin(),filter.final.end());
+  task.values=h.values;task.values.insert(task.values.end(),p.values.begin(),p.values.end());
+  return task;
+}
+class MpiOpticalWorker {
+  OpticalHistory history_,guide_history_;
+  std::unique_ptr<kpm::FastCheb> fast_,guide_;
+  std::unique_ptr<kpm::Tbpm> tbpm_;
+  std::vector<int> shape_;
+  std::vector<double> energies_;
+  double budget_=0;
+ public:
+  std::size_t host_workers=1;
+  void clear() {
+    fast_.reset();guide_.reset();tbpm_.reset();
+    history_=OpticalHistory();guide_history_=OpticalHistory();shape_.clear();energies_.clear();
+  }
+  kpm::MpiPacket run(kpm::MpiPacket& task) {
+    kpm::PhaseTimer numeric(kpm::OpticalWall);
+    const auto& i=task.integers;const auto& r=task.reals;
+    if(i.size()<16 || r.size()<11 || task.seeds.size()!=2)
+      throw std::runtime_error("Incomplete MPI optical task");
+    const int n=i[0],ni=i[7],nf=i[8],nh=i[9],np=i[10],method=i[3];
+    if(n<1 || i[1]<2 || i[2]<1 || ni<1 || nf<1 || nh<0 || np<0 ||
+        i.size()!=16+2*(std::size_t(n)+1)+std::size_t(nh)+np ||
+        r.size()!=11+std::size_t(ni)+nf || task.values.size()!=std::size_t(nh)+np)
+      throw std::runtime_error("Invalid MPI optical task shape");
+    OpticalMatrix h,p;h.n=p.n=n;
+    std::size_t cursor=16;
+    const auto take=[&](std::size_t size) {
+      std::vector<int> values(i.begin()+cursor,i.begin()+cursor+size);cursor+=size;return values;
+    };
+    h.rows=take(std::size_t(n)+1);h.columns=take(nh);
+    p.rows=take(std::size_t(n)+1);p.columns=take(np);
+    h.values.assign(task.values.begin(),task.values.begin()+nh);
+    p.values.assign(task.values.begin()+nh,task.values.end());
+    kpm::OpticalOptions o;o.moments=i[1];o.probes=i[2];o.block_auto=i[5];o.block_size=i[6];
+    o.initial_bins=i[11];o.final_bins=i[12];o.photon_points=i[13];o.workspace_mb=r[2];
+    if(i[15]) {
+      if(!(budget_>0)) {
+        budget_=kpm::optical_workspace_mb(8.0*o.moments*o.moments)/std::max<std::size_t>(1,host_workers);
+        if(i[4])budget_=std::min(budget_,0.5*kpm_optical_gpu_memory_mb());
+      }
+      o.workspace_mb=std::min(o.workspace_mb,budget_);
+      if(!(o.workspace_mb>0))throw std::runtime_error("Insufficient MPI worker optical memory");
+    }
+    o.tbpm_broadening=r[3];o.tbpm_time_step=r[4];o.valence={r[5],r[6]};
+    o.conduction={r[7],r[8]};o.photon={r[9],r[10]};
+    o.method=method==1?"fastcheb":(method==2?"tbpm":"two_energy");
+    kpm::OccupationFilters filter;
+    filter.initial.assign(r.begin()+11,r.begin()+11+ni);
+    filter.final.assign(r.begin()+11+ni,r.end());
+    const bool gpu=i[4]!=0;
+    const std::vector<int> shape{n,o.moments,o.probes,method,i[4],i[5],i[6],i[11],i[12],i[13]};
+    const std::vector<double> energies(r.begin(),r.begin()+11);
+    if(shape!=shape_ || energies!=energies_) {
+      clear();shape_=shape;energies_=energies;
+    }
+    const auto directory=std::filesystem::temp_directory_path().string();
+    const double center=r[0],half=r[1],history_budget=0.20*o.workspace_mb*1048576.0;
+    const auto batch_for=[&](const kpm::OpticalOptions& options) {
+      const int limit=std::numeric_limits<int>::max()/2/n;
+      if(limit<1)throw std::runtime_error("MPI optical batch exceeds native index range");
+      return std::max(1,int(std::min({double(options.probes),double(limit),
+          std::floor(0.20*options.workspace_mb*1048576.0/(16.0*n*(2.0*options.moments+8)))})));
+    };
+    kpm::MpiPacket result;
+    result.reals.resize(method?std::size_t(o.photon_points)+1:std::size_t(o.moments)*o.moments);
+    std::array<char,512> error{};int status=0;
+    if(method==1) {
+      const int batch=batch_for(o);
+      if(!fast_) {auto options=o;options.workspace_mb*=0.60;
+        fast_=std::make_unique<kpm::FastCheb>(options,center,half,n*batch,gpu);}
+      status=fast_photon_record(*fast_,history_,directory,h,p,o,filter,task.seeds[0],batch,gpu,
+          history_budget,task.seeds[1],result.reals,error);
+    }else if(method==2) {
+      if(!tbpm_)tbpm_=std::make_unique<kpm::Tbpm>(o,center,half);
+      kpm::OpticalBatchRecord record;
+      record.hr=h.rows.data();record.hc=h.columns.data();record.hv=h.values.data();
+      record.pr=p.rows.data();record.pc=p.columns.data();record.pv=p.values.data();
+      record.initial=filter.initial.data();record.ni=ni;record.final=filter.final.data();record.nf=nf;
+      record.seed=task.seeds[0];record.operator_tag=task.seeds[1];
+      status=tbpm_->record(n,record,o,gpu,result.reals.data(),error.data(),error.size());
+    }else {
+      int tile=o.block_auto?std::min(o.moments,256):std::min(o.block_size,o.moments);
+      if(o.block_auto) {
+        const double per_column=sizeof(Complex)*double(n)*(gpu?3:1);
+        const int fit=int(std::min(double(o.moments),std::floor(o.workspace_mb*262144.0/per_column)));
+        tile=std::max(1,std::min({o.moments,gpu?1024:256,fit}));
+      }
+      const double vectors=o.workspace_mb*1048576.0/sizeof(Complex);
+      while(tile>1 && (gpu?7.0+3.0*tile:6.0+tile)*n>vectors)--tile;
+      if((gpu?7.0+3.0*tile:6.0+tile)*n>vectors)
+        throw std::runtime_error("MPI optical workspace cannot hold a recurrence tile");
+      const double available=std::max(0.0,(vectors-(gpu?7.0+3.0*tile:6.0+tile)*n)*sizeof(Complex));
+      double mass=0;
+      status=history_.run(directory,"mpi-optics",n,o.moments,available,[&](void* data){
+        return kpm_optical_moments(n,h.rows.data(),h.columns.data(),h.values.data(),
+            p.rows.data(),p.columns.data(),p.values.data(),o.moments,o.probes,task.seeds[0],tile,gpu,
+            ni,filter.initial.data(),nf,filter.final.data(),data,result.reals.data(),
+            error.data(),error.size(),o.workspace_mb,task.seeds[1],o.block_auto?1:0,0,1.0,&mass);
+      });
+    }
+    if(status)throw std::runtime_error(error[0]?error.data():"MPI optical recurrence failed");
+    if(i[14] && method==1) {
+      auto options=o;options.moments=std::min(64,o.moments);
+      options.initial_bins=std::min(64,o.initial_bins);options.final_bins=std::min(64,o.final_bins);
+      options.photon_points=17;options.workspace_mb*=0.1;
+      const int batch=batch_for(options);
+      if(!guide_) {auto fft=options;fft.workspace_mb*=0.60;
+        guide_=std::make_unique<kpm::FastCheb>(fft,center,half,n*batch,gpu);}
+      std::vector<double> auxiliary;
+      status=fast_photon_record(*guide_,guide_history_,directory,h,p,options,filter,task.seeds[0],
+          batch,gpu,0.2*options.workspace_mb*1048576.0,task.seeds[1],auxiliary,error);
+      if(status)throw std::runtime_error(error[0]?error.data():"MPI adaptive optical guide failed");
+      result.reals.insert(result.reals.end(),auxiliary.begin(),auxiliary.end());
+    }
+    return result;
+  }
+};
+
 using Weight=kpm::OpticalWeight;
 using Tables=std::array<std::vector<double>,3>;
 constexpr int bare_index=int(Weight::bare),forward_index=int(Weight::forward),reverse_index=int(Weight::reverse);
@@ -877,7 +1013,13 @@ void Kpm::solve_optics()
   const bool need_net=_plot_optical_absorption || _plot_optical_gain;
   const auto directory=get_output_directory();
   const auto started=std::chrono::steady_clock::now();
+  const bool mpi_possible=kpm::MpiTasks::eligible(comm,_moment_ranks);
+  if(root && comm.size()>1 && !mpi_possible)
+    Messages::info("KPM optical MPI task queue unavailable: needs multiple distinct workers and MPI_THREAD_FUNNELED; using provider root.");
+  std::shared_ptr<MpiOpticalWorker> mpi_state;
+  std::unique_ptr<kpm::MpiTasks> mpi_queue;
   const auto on_root=[&](const auto& operation){
+    if(mpi_queue){mpi_queue->root_operation(operation);return;}
     std::string failure;
     if(root)try{operation();}catch(const std::exception& e){failure=e.what();}
     comm.broadcast(failure);
@@ -1005,7 +1147,7 @@ void Kpm::solve_optics()
     for(int kind=0;kind<3;++kind)if(need[kind] && (kind!=reverse_index || !reconstruct_net || _plot_spontaneous_emission))
       densities[kind].assign(photon_solver?std::size_t(o.photon_points)+1:std::size_t(o.initial_bins)*o.final_bins,0);
   });
-  // Assembly is collective. All numerical work below is on the provider root.
+  // Assembly stays collective; independent numeric records may run on MPI workers.
   bool common=false;
   double common_center=0,common_half=0;
   double required_lower=0,required_upper=0;
@@ -1219,7 +1361,7 @@ void Kpm::solve_optics()
             if(guide_batch>std::numeric_limits<int>::max()/2/dimension)
               throw std::runtime_error("IAI auxiliary probe batch dimension exceeds 32 bits.");
             auto guide_fft=guide_options;guide_fft.workspace_mb*=0.75;
-            guide_gpu=_use_gpu && fastcheb && dimension<=64 && o.save_cache=="none" && o.load_cache_from.empty();
+            guide_gpu=!mpi_possible && _use_gpu && fastcheb && dimension<=64 && o.save_cache=="none" && o.load_cache_from.empty();
             guide_transform=std::make_unique<kpm::FastCheb>(guide_fft,center,half,dimension*guide_batch,guide_gpu);
             if(guide_gpu)fast_transform->gpu_data(true,true)->auxiliary=guide_transform->gpu_data(true,true);
             if(!fastcheb) {
@@ -1365,7 +1507,7 @@ void Kpm::solve_optics()
         ~DeviceSums(){if(active)kpm_optical_gpu_end();}
       } device_sums;
       const auto prepare_sums=[&]{on_root([&]{
-        if(!_use_gpu && !photon_solver && !writer && sources.empty() && CpuTwoEnergyGrid::eligible(o,dimension)) {
+        if(!mpi_possible && !_use_gpu && !photon_solver && !writer && sources.empty() && CpuTwoEnergyGrid::eligible(o,dimension)) {
           try{cpu_grid=std::make_unique<CpuTwoEnergyGrid>(o,dimension,center,half);}
           catch(const std::bad_alloc&) {
             Messages::info("KPM optics: exact CPU grid workspace unavailable; using moment tables.");
@@ -1375,14 +1517,14 @@ void Kpm::solve_optics()
           sums[kind].assign(cpu_grid?cpu_grid->size():config.orders,0);
         if(cpu_grid)Messages::info("KPM optics: exact CPU two-energy contraction on energy bins; no moment table, same finite-M quadrature.");
         const double all_probe_bytes=16.0*dimension*(double(o.moments)*(2.0*o.probes+1)+8.0*o.probes);
-        cpu_sum=!_use_gpu && !photon_solver && !cpu_grid && !writer && sources.empty() &&
+        cpu_sum=!mpi_possible && !_use_gpu && !photon_solver && !cpu_grid && !writer && sources.empty() &&
             all_probe_bytes<=o.workspace_mb*1048576.0;
         if(cpu_sum)Messages::info("KPM optics: accumulate CPU moments directly in weighted totals.");
         // Keep cache records byte-compatible. Device reduction is optional
         // and only used for fresh, weighted, resident two-energy runs.
         const double fused_bytes=16.0*dimension*o.probes*(2.0*o.moments+1+(dimension>64?4:0))+
             8.0*(double(config.orders)+o.probes);
-        if(!adaptive && _use_gpu && !photon_solver && !writer && sources.empty() &&
+        if(!mpi_possible && !adaptive && _use_gpu && !photon_solver && !writer && sources.empty() &&
             fused_bytes<=0.5*o.workspace_mb*1048576.0) {
           int mask=0;for(int kind=0;kind<3;++kind)if(need[kind])mask|=1<<kind;
           device_sums.active=kpm_optical_gpu_begin(config.orders,mask,o.workspace_mb)!=0;
@@ -1391,6 +1533,15 @@ void Kpm::solve_optics()
         }
       });};
       prepare_sums();
+      if(mpi_possible) {
+        mpi_state=std::make_shared<MpiOpticalWorker>();
+        mpi_queue=std::make_unique<kpm::MpiTasks>(comm,_moment_ranks,_use_gpu,_gpu_ordinal,
+            [state=mpi_state](kpm::MpiPacket& task){return state->run(task);},
+            [state=mpi_state]{state->clear();});
+        mpi_state->host_workers=mpi_queue->local_workers();
+        if(root)Messages::info("KPM optics MPI: dynamic independent records across worker ranks; root owns output/cache.");
+      }
+
       // A cached two-energy record needs its individual unweighted table.
       // Mode 3 batches recurrences, then contracts each record's history.
       const bool cache_tables=!photon_solver && (writer || !sources.empty());
@@ -1430,6 +1581,15 @@ void Kpm::solve_optics()
         if(!adaptive || (!fastcheb && !cpu_grid) ||
             (filter.initial.size()==1 && filter.initial[0]==0) ||
             (filter.final.size()==1 && filter.final[0]==0))return;
+
+        if(mpi_queue) {
+          auto task=optical_mpi_packet(h,p,guide_options,filter,seed,tag,center,half,_use_gpu,false);
+          mpi_queue->submit(std::move(task),[&,kind,factor](kpm::MpiPacket&& result) {
+            if(result.reals.size()!=18)throw std::runtime_error("Invalid MPI adaptive guide size");
+            kpm_optical_add(18,factor,result.reals.data(),guide_sums[kind].data());
+          });
+          return;
+        }
         std::vector<double> values;std::array<char,512> error{};
         kpm::PhaseTimer optical_time(kpm::OpticalWall);
         const int status=fast_photon_record(*guide_transform,guide_history,directory,h,p,guide_options,
@@ -1448,6 +1608,7 @@ void Kpm::solve_optics()
         return static_cast<std::int64_t>(random.value()&UINT64_C(0x7fffffffffffffff))|INT64_C(1);
       };
       const auto flush_records=[&]{
+        if(mpi_queue)mpi_queue->finish();
         if(pending.empty())return;
         kpm::PhaseTimer optical_time(kpm::OpticalWall);
         std::vector<kpm::OpticalBatchRecord> records(pending.size());
@@ -1584,7 +1745,7 @@ void Kpm::solve_optics()
         pending.clear();pending_bytes=0;
       };
       const auto configure_batches=[&](int maximum_row){
-        if(tbpm)return; // TBPM batches probes inside its O(N*R) time-propagation core.
+        if(mpi_queue || tbpm)return; // MPI tasks and TBPM batch internally; TBPM batches probes inside its O(N*R) time-propagation core.
         if(!_use_gpu || (dimension<=64 && (fastcheb || cache_tables || device_sums.active))) {
           batch_capacity=_use_gpu?
               kpm_optical_gpu_batch_capacity(dimension,o.moments,o.probes,o.workspace_mb,fastcheb?1:0,maximum_row):
@@ -1673,6 +1834,26 @@ void Kpm::solve_optics()
                 const auto tag=static_cast<std::int64_t>(device_key.value());
                 const bool zero=(filter->initial.size()==1 && filter->initial.front()==0) ||
                     (filter->final.size()==1 && filter->final.front()==0);
+                if(mpi_queue && !zero) {
+                  double norm_squared=0;for(const auto& value:p.values)norm_squared+=std::norm(value);
+                  auto task=optical_mpi_packet(h,p,o,*filter,seed,tag,c,a,_use_gpu,adaptive && fastcheb);
+                  mpi_queue->submit(std::move(task),[&,key,record,kind,factor,norm_squared](kpm::MpiPacket&& result) {
+                    const auto main=std::size_t(config.orders);
+                    if(result.reals.size()!=main+(adaptive && fastcheb?18:0))
+                      throw std::runtime_error("Invalid MPI optical result size");
+                    if(adaptive && fastcheb)
+                      kpm_optical_add(18,factor,result.reals.data()+main,guide_sums[kind].data());
+                    result.reals.resize(main);
+                    save_optical_record(key,record,result.reals);
+                    kpm_optical_add(config.orders,factor,result.reals.data(),sums[kind].data());
+                    if(kind==reverse_index && _plot_spontaneous_emission && norm_squared>0) {
+                      has_emission_operator=true;
+                      relative_emission_mass=std::max(relative_emission_mass,std::abs(result.reals[0])/norm_squared);
+                    }
+                  });
+                  ++computed;continue;
+                }
+
                 const auto matrix_bytes=[](const OpticalMatrix& matrix){
                   return (matrix.rows.size()+matrix.columns.size())*sizeof(int)+matrix.values.size()*sizeof(Complex);
                 };
@@ -1690,8 +1871,9 @@ void Kpm::solve_optics()
                     continue;
                   }
                 }
-                // Keep accumulation order when a record takes a different path.
-                flush_records();
+                // Local batches preserve their accumulation boundary. An analytic
+                // zero in the MPI path need not stall unrelated numeric records.
+                if(!mpi_queue)flush_records();
                 if(device_sums.active)kpm_optical_gpu_select(kind,factor);
                 moments.resize((cpu_sum || cpu_grid)?1:config.orders);
                 if((filter->initial.size()==1 && filter->initial.front()==0) ||
@@ -2282,6 +2464,9 @@ void Kpm::solve_optics()
       if(absorption.is_open())absorption.close();
       if(gain.is_open())gain.close();
       if(emission.is_open())emission.close();
+    }
+    if(mpi_queue) {
+      mpi_queue->finish();Messages::info(mpi_queue->summary());
     }
     if(writer)try {
       kpm::timed_cache([&] { writer->checkpoint(true); });
