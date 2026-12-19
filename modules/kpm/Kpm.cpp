@@ -861,7 +861,7 @@ Kpm::do_init()
       "lanczos_steps", "probe_mode"});
   const auto dos = kpm::grouped_options(options, "DOS", {
       "energy_window", "num_energy_points", "tetrahedron", "tetrahedron_window",
-      "tetrahedron_gap_energy", "tetrahedron_quantiles"});
+      "tetrahedron_quantiles"});
   const auto cache = kpm::grouped_options(options, "cache", {"save_cache", "load_cache_from"});
   kpm::option_block(options, "LDOS");
   kpm::option_block(options, "optics");
@@ -869,7 +869,7 @@ Kpm::do_init()
   const auto* path_options = kpm::option_block(options, "Dispersion");
   if (!path_options) path_options = kpm::option_block(sampling, "Dispersion");
   const auto dispersion = kpm::inherited_options(options, path_options, {
-      "energy_window", "num_energy_points", "guess_midgap_energy", "band_edge_peak_threshold"});
+      "energy_window", "num_energy_points", "band_edge_peak_threshold"});
   const auto sampling_option = [&](const std::string& key, const auto& fallback)
   {
     return sampling.find_option(key) ? sampling.get_option(key, fallback) : get_option(key, fallback);
@@ -1030,10 +1030,15 @@ Kpm::do_init()
   _density_grid = read_grid(dos, "DOS");
   _spectral_grid = read_grid(dispersion, "Dispersion");
 
-  _detect_band_gap = dispersion.find_option("guess_midgap_energy");
+  for (const auto* block : {path_options, kpm::option_block(options, "DOS")})
+    if (block && block->find_option("guess_midgap_energy"))
+      throw InitFailedException("Declare KPM guess_midgap_energy at module level, outside DOS/Dispersion.");
+  if (dos.find_option("tetrahedron_gap_energy") || options.find_option("tetrahedron_gap_energy"))
+    throw InitFailedException("Use module-level KPM guess_midgap_energy instead of tetrahedron_gap_energy.");
+  _detect_band_gap = options.find_option("guess_midgap_energy");
   if (_detect_band_gap)
   {
-    _guess_midgap_energy = dispersion.get_option("guess_midgap_energy", 0.0);
+    _guess_midgap_energy = options.get_option("guess_midgap_energy", 0.0);
     if (!std::isfinite(_guess_midgap_energy))
       throw InitFailedException("KPM guess_midgap_energy must be finite (eV).");
     _band_edge_peak_threshold = dispersion.get_option("band_edge_peak_threshold", 0.01);
@@ -1057,13 +1062,6 @@ Kpm::do_init()
   if (_use_tetrahedra)
   {
 
-    _custom_tetrahedron_gap = dos.find_option("tetrahedron_gap_energy");
-    if (_custom_tetrahedron_gap)
-    {
-      _tetrahedron_gap_energy = dos.get_option("tetrahedron_gap_energy", 0.0);
-      if (!std::isfinite(_tetrahedron_gap_energy))
-        throw InitFailedException("KPM tetrahedron_gap_energy must be finite.");
-    }
     if (dos.find_option("tetrahedron_quantiles"))
     {
       _tetrahedron_quantiles = dos.get_option("tetrahedron_quantiles", 0);
@@ -3761,12 +3759,15 @@ Kpm::find_tetrahedron_gaps(const std::vector<KPoint>& points, const MomentCache&
 
   std::vector<GapInterval> candidates;
   double min_gap_width = 0.25 * largest_width;
-  if (_custom_tetrahedron_gap)
+  if (_detect_band_gap)
   {
-    const double radius = 0.5 * min_gap_width;
-    candidates.push_back({_tetrahedron_gap_energy - radius, _tetrahedron_gap_energy + radius});
+    if (!(_guess_midgap_energy > lower && _guess_midgap_energy < upper))
+      throw SolveFailedException("KPM guess_midgap_energy must lie inside the full spectral bounds for tetrahedron partitioning.");
+    // A user hint partitions spectral weight; it does not assert an empty
+    // interval. Keep Jackson tails on their respective sides and never join
+    // quantile ranks across the VB/CB boundary.
+    return {{_guess_midgap_energy, _guess_midgap_energy}};
   }
-  else
   {
     // Oversample the Jackson resolution using all the available moments.
     const int bins = static_cast<int>(std::clamp(std::ceil(8.0 * (upper - lower) / smallest_width),
@@ -3856,8 +3857,6 @@ Kpm::find_tetrahedron_gaps(const std::vector<KPoint>& points, const MomentCache&
   {
     if (!resolved(candidate))
     {
-      if (_custom_tetrahedron_gap)
-        throw SolveFailedException("KPM tetrahedron_gap_energy is not resolved inside a common gap.");
       const double half_width = 0.5 * min_gap_width;
       if (candidate.upper - candidate.lower <= min_gap_width)
         continue;
@@ -4019,7 +4018,7 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
   output << "# Gap split energies (eV)";
   for (const auto& gap : gaps)
     output << ' ' << 0.5 * gap.lower + 0.5 * gap.upper;
-  output << '\n' << "# Resolved gap intervals (eV)";
+  output << '\n' << "# Gap partition intervals (eV)";
   for (const auto& gap : gaps)
     output << " [" << gap.lower << ", " << gap.upper << ']';
   output << '\n';

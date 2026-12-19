@@ -233,9 +233,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     bool _detect_band_gap = false;
     double _guess_midgap_energy = 0.0;
     double _band_edge_peak_threshold = 0.01;
-    double _tetrahedron_gap_energy = 0.0;
     int _tetrahedron_quantiles = 0;
-    bool _custom_tetrahedron_gap = false;
     bool _use_tetrahedra = false;
 };
 

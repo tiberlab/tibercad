@@ -726,8 +726,10 @@ contains
 !$omp& num_threads(outer_threads) if(outer_threads>1)
       do first_order=1,orders,contract_tile
         columns=min(contract_tile,orders-first_order+1)
+        ! Pass a rank-two contiguous column slab, not an element of a pointer
+        ! array: pointer elements cannot use BLAS sequence association.
         call dgemm('T','N',orders,columns,2*n*width,trace_scale,left_ri,2*n*batch, &
-            right_ri(1,first_order),2*n*batch,beta_factor,moments(1,first_order),orders)
+            right_ri(:,first_order:),2*n*batch,beta_factor,moments(1,first_order),orders)
         if(outer_threads>1 .and. first_probe+width-1==probes)then
           do j=first_order,first_order+columns-1
             do i=1,orders

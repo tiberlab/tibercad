@@ -300,8 +300,15 @@ fractions of the cumulative state count are reached. It does not
 diagonalize the Hamiltonian or interpolate individual eigenvalue bands.
 Compare it with the Jackson result and converge the mesh independently.
 ``tetrahedron_quantiles`` is automatic by default, or accepts an integer
-at least two. ``tetrahedron_gap_energy`` supplies a candidate gap energy
-when inspecting separated spectral regions.
+at least two. Optional module-level ``guess_midgap_energy`` (eV) supplies
+a candidate energy inside the gap, shared with spectral band-edge analysis.
+With tetrahedron reconstruction, this replaces automatic gap selection for
+both DOS and LDOS. The supplied energy always partitions the quantiles into
+lower (VB) and upper (CB) groups, preventing interpolation across the split.
+Each group retains its full Jackson spectral weight, including tails.
+The hint does not specify the gap edges or force a finite interval to zero;
+finite-order broadening may therefore leave residual DOS inside a physical
+gap. A group can be empty at individual wave vectors.
 
 Populations, charge and thermodynamics
 --------------------------------------
@@ -418,7 +425,22 @@ values that improve folded-path coverage and Hamiltonian reuse. It defaults
 to ``false``; keep that default when exact path nodes are required.
 Shared folded wave vectors are reused automatically.
 
-Optional ``guess_midgap_energy`` enables a peak-based band-edge estimate;
+Optional module-level ``guess_midgap_energy`` enables a peak-based band-edge estimate;
+declare it once directly in ``Module kpm``, outside ``DOS`` and ``Dispersion``.
+The value is an energy inside the expected gap, in eV relative to the
+Hamiltonian energy reference, not the gap width. For example::
+
+  Module kpm
+  {
+    guess_midgap_energy = 0.15
+    DOS { tetrahedron = true }
+    Dispersion { k-path = L-G-X }
+  }
+
+The same estimate guides DOS/LDOS tetrahedron gap selection.
+Without it, DOS/LDOS retain automatic selection and spectral band-edge
+reporting remains disabled.
+
 ``band_edge_peak_threshold`` defaults to ``0.01`` and must lie in
 :math:`[0,1)`. Interpret these edges with the finite KPM width in mind.
 A gap estimated along one path need not be the fundamental gap and is not

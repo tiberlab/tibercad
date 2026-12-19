@@ -2094,7 +2094,7 @@ function kpm_spectral_quantiles(num_moments, moments, center, half_width, num_qu
   j = 1
   lower_mass = 0.0_c_double
   do interval = 1, num_gaps + 1
-    ! Assign weight at the gap midpoint, but sample only outside resolved gaps.
+    ! Assign weight at the partition midpoint; equal bounds split without deleting weight.
     first_energy = center - half_width
     last_energy = center + half_width
     first_mass = 0.0_c_double
@@ -2111,7 +2111,15 @@ function kpm_spectral_quantiles(num_moments, moments, center, half_width, num_qu
       upper_mass = kpm_interpolate_idos(half, idos, center, half_width, split)
     end if
     masses(interval) = upper_mass - lower_mass
-    if (masses(interval) <= 0.0_c_double .or. last_mass <= first_mass) return
+    if (masses(interval) < 0.0_c_double) return
+    if (masses(interval) == 0.0_c_double) then
+      ! A fixed VB/CB split may leave one side empty at a particular K.
+      ! Its knots carry zero weight, but still must be finite and initialized.
+      quantiles(:, interval) = first_energy
+      lower_mass = upper_mass
+      cycle
+    end if
+    if (last_mass <= first_mass) return
     do q = 1, num_quantiles
       target = first_mass + (last_mass - first_mass) * ((q - 0.5_c_double) / num_quantiles)
       do while (j < half)
