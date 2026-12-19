@@ -109,6 +109,11 @@ class EigenvalueProblem : public SimulationInterface
     //! public member to invoke matrix assembly from other modules
     void assemble(const ModelOptions& options = ModelOptions());
 
+    //! Assemble a k sweep with structure/environment fixed until the caller ends the sweep.
+    /*! The first point must pass reuse_structure=false. Providers which cannot
+     * reuse their initialization retain the ordinary reinit/assemble path. */
+    virtual bool assemble_k_point(const Point& point, bool reuse_structure = false);
+
 
     //! Parse e model options for k-space specific stuff
     /*!

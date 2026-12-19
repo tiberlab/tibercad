@@ -257,6 +257,14 @@ void EigenvalueProblem::do_calculate_density_at_k(DofField&)
 {
 }
 
+bool EigenvalueProblem::assemble_k_point(const Point& point, bool)
+{
+  set_k_point(point);
+  reinit();
+  assemble();
+  return false;
+}
+
 void EigenvalueProblem::do_assemble(const ModelOptions&)
 {
 }

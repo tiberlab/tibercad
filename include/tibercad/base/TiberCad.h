@@ -78,6 +78,15 @@ class TiberCad
 
 
 
+    //! Prepare conservative SLURM/OpenMP defaults before MPI_Init.
+    /*!
+     * Used by the command-line executable. Explicit environment settings are
+     * preserved. Library clients may call this before initializing MPI.
+     * This does not allocate CPUs or enlarge an inherited CPU affinity mask.
+     */
+    static void prepare_parallel_environment(void);
+
+
     //! An initialization routine
     /*!
      * This routine calls init() of libmesh and other libraries, if needed.

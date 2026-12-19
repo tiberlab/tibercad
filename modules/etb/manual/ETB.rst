@@ -557,6 +557,17 @@ In  this  case,  one  has  to  define a  **k-integration**  block inside  **Modu
   }
 
 
+The standard k-integration setup uses uniform refinement of the
+symmetry wedge, with the first entry of ``number_of_elements`` setting
+the refinement level. To use directional sampling, add
+``k_grid_mode = anisotropic`` to the block. Box wedges accept one
+subdivision count per periodic direction in reciprocal basis order.
+Other shapes use a periodic grid with explicit directional counts.
+Alternatively, set ``k_spacing`` in inverse nanometres to choose
+subdivision counts from the reciprocal-space dimensions. Set
+``k_grid_mode = periodic`` when the calculation should integrate the
+full reciprocal cell without assuming lattice point-group symmetry.
+
 The parameters for the *k-space* integration are the following
 
  ``k_max`` :

@@ -92,3 +92,21 @@ include $(addprefix .$(ARCH)/,$(srcfiltered:.cpp=.d))
 endif
 endif
 
+
+# Modules opt in by declaring CUDA_SOURCES before including Make.rules.
+ifeq ($(have_cuda),yes)
+ifneq ($(strip $(CUDA_SOURCES)),)
+ifeq ($(findstring clean,$(MAKECMDGOALS)),)
+$(call tc_cuda_init)
+.PHONY: tc-cuda-config-force
+$(CUDA_CONFIG_STAMP): tc-cuda-config-force
+	$(tc_cuda_write_stamp)
+
+$(CUDA_OBJECTS): $(CUDA_CONFIG_STAMP) Makefile $(topdir)/Make.cuda $(topdir)/tools/cuda_archs.sh $(topdir)/Make.common $(topdir)/Make.defs
+
+.$(ARCH)/%$(obj-suffix): %.cu
+	@mkdir -p "$(@D)"
+	"$(CUDA_NVCC)" $(CUDA_EFFECTIVE_FLAGS) -c $< -o $@
+endif
+endif
+endif

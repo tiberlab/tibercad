@@ -41,6 +41,8 @@
 #include "tibercad/io/Messages.h"
 #include "tibercad/solver/slepc/EigenSolver.h"
 #include "tibercad/utils/Utils.h"
+#include "tibercad/utils/CudaRuntime.h"
+#include "tibercad/base/SolveFailedException.h"
 
 #include "libmesh/mesh.h"
 #include "libmesh/dof_map.h"
@@ -52,6 +54,8 @@
 #include <map>
 #include <algorithm>
 #include <limits>
+#include <memory>
+#include <exception>
  
 #include "tibercad/module/TiberModule.h"
 
@@ -750,6 +754,43 @@ ETB::call_uptight(void)
   }
   else
   {
+    // Bridge the independent library's legacy GPU selector at the adapter only.
+    // The numerical solver and the uptight repository remain unchanged.
+    std::unique_ptr<CudaRuntime::LegacyDeviceScope> cuda_selection;
+    if (_upt_solver_options.solver_flag > 0 &&
+        (_upt_solver_options.solver == "jd" || _upt_solver_options.solver == "lanczos" ||
+         _upt_solver_options.solver == "upt_lanczos"))
+    {
+      std::string failure;
+      try
+      {
+        cuda_selection.reset(new CudaRuntime::LegacyDeviceScope);
+      }
+      catch (const std::exception& error)
+      {
+        failure = error.what();
+      }
+      // Every solver rank must agree before entering the external MPI solver.
+      const auto& comm = get_solver_communicator();
+      unsigned int failed_rank = failure.empty() ? comm.size() : comm.rank();
+      comm.min(failed_rank);
+      if (failed_rank < comm.size())
+      {
+        comm.broadcast(failure, failed_rank);
+        throw SolveFailedException(failure);
+      }
+      if (comm.rank() == 0)
+      {
+        static std::string reported_device;
+        const auto description = CudaRuntime::describe(cuda_selection->device());
+        if (description != reported_device)
+        {
+          Messages::info(description);
+          reported_device = description;
+        }
+      }
+    }
+
     if ((_upt_solver_options.solver.compare("upt_lanczos") == 0) ||
         (_upt_solver_options.solver.compare("lanczos") == 0))
     {
@@ -786,6 +827,8 @@ ETB::call_uptight(void)
           _upt_solver_options.guess_vb, _upt_solver_options.guess_cb);
     }
 
+
+    cuda_selection.reset(); // Restore the caller's environment immediately.
 
     Messages::info(" ");
     Messages::info("("+get_name()+") copy states from uptight");
@@ -1065,6 +1108,33 @@ ETB::read_slepc_solution(void)
 
 
 //-------------------------------------------------------------------------
+bool ETB::assemble_k_point(const Point& point, bool reuse_structure)
+{
+  set_k_point(point);
+  const bool reused = reuse_structure && !_init;
+  if (!reused)
+  {
+    reinit();
+  }
+  else
+  {
+    // The sweep caller guarantees unchanged structure/material/environment.
+    // compute_H destroys/rebuilds its previous matrix. Structure, database,
+    // potentials and strain remain initialized for this fixed-environment sweep.
+    // Optical P assembly changes the matrix but preserves those fields.
+    const Point kp(get_k_point(true));
+    for (unsigned int axis = 0; axis < 3; ++axis)
+      _upt_options.k_point[axis] = kp(axis);
+    inst->set_kpoint(_upt_options.k_point);
+  }
+  const bool previous = _reuse_k_fields;
+  _reuse_k_fields = reused;
+  try { assemble(); }
+  catch (...) { _reuse_k_fields = previous; throw; }
+  _reuse_k_fields = previous;
+  return reused;
+}
+
 void ETB::do_assemble(const ModelOptions& options)
 {
 
@@ -1074,38 +1144,40 @@ void ETB::do_assemble(const ModelOptions& options)
     int poldir = options.get_option("poldir",0);
     //inst->set_verbose(0);
     //optical matrix computed in UPPER format (now also full works)
-    char* sparse_fmt = new char[UPT_MC];    
-    memset(sparse_fmt, UPT_PADCHAR, UPT_MC);
-    std::string string_fmt = "upper";
-    // If provided in options, set format differently than upper
-    string_fmt = options.get_option("sparse_format", string_fmt);
-    string_fmt.copy( sparse_fmt, string_fmt.size() );
-
-    inst->compute_P_matrix(poldir, sparse_fmt);
+    // The Fortran wrapper reads a fixed-width, space-padded string during
+    // this call. Release the buffer after each k point and polarization.
+    std::string sparse_fmt(UPT_MC, UPT_PADCHAR);
+    const auto format = options.get_option("sparse_format", std::string("upper"));
+    format.copy(&sparse_fmt[0], sparse_fmt.size());
+    inst->compute_P_matrix(poldir, &sparse_fmt[0]);
     //inst->set_verbose(_upt_options.verbose);
   }
   else
   {
-    inst->clear_potential();
-
-    if(_upt_options.band_shift_flag)
+    if (!_reuse_k_fields)
     {
-      std::cout<< "("+get_name()+") including band shifts" <<std::endl;
-      add_band_shifts();
-    }
+      inst->clear_potential();
 
-    if(_upt_options.potential_flag)
-    {
-      std::cout<< "("+get_name()+") passing potential" <<std::endl;
-      add_pot_shifts();
-    }
+      if(_upt_options.band_shift_flag)
+      {
+        std::cout<< "("+get_name()+") including band shifts" <<std::endl;
+        add_band_shifts();
+      }
 
-    write_shifts();
-    
-    if(_upt_options.d_states_correction)
-    {
-      std::cout<< "("+get_name()+") passing strain" <<std::endl;
-      project_atom_strain();
+      if(_upt_options.potential_flag)
+      {
+        std::cout<< "("+get_name()+") passing potential" <<std::endl;
+        add_pot_shifts();
+      }
+
+      write_shifts();
+
+      if(_upt_options.d_states_correction)
+      {
+        std::cout<< "("+get_name()+") passing strain" <<std::endl;
+        project_atom_strain();
+      }
+
     }
 
     inst->compute_H(_upt_options.sparse_fmt);
