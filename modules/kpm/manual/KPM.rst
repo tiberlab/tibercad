@@ -695,6 +695,21 @@ without launching duplicate numeric workers.
 The independent-task queue needs MPI thread support at least
 ``MPI_THREAD_FUNNELED``: only the main thread calls MPI. If this support
 or multiple distinct workers are unavailable, the module reports its fallback.
+With ``MPI_THREAD_SINGLE``, KPM uses one OpenMP thread and synchronous
+execution; existing modules retain their previous initialization behavior.
+
+KPM applies its OpenMP budget only for the duration of a solve, then restores
+the caller's thread limit and dynamic-team setting, including on failure.
+It respects explicit ``OMP_NUM_THREADS``, ``OMP_DYNAMIC`` and
+``OMP_THREAD_LIMIT`` settings. Without ``OMP_NUM_THREADS``, a valid
+``SLURM_CPUS_PER_TASK`` can provide the KPM budget. This does not change
+the default thread policy of other modules or libMesh.
+
+CPU affinity and MPI pinning belong to the launcher. Set the intended binding
+before launching a hybrid job; KPM diagnostics cannot enlarge a rank's inherited
+CPU affinity. Likewise, set ``CUDA_DEVICE_ORDER`` before MPI initialization
+if the site's numeric GPU masks require PCI ordering. KPM does not rewrite
+the launcher's device order or GPU visibility mask.
 
 Every active worker must hold a complete Hamiltonian and its recurrence
 workspace. This parallelism does not combine node memories into a distributed

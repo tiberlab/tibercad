@@ -38,7 +38,8 @@ namespace CudaRuntime
   };
 
   //! Match SLURM/NVML device ordering when the user has not selected an order.
-  //! Call before MPI or any other library that might initialize CUDA.
+  //! Explicit opt-in before MPI or any library that might initialize CUDA.
+  //! Normal startup and select_device do not call this automatically.
   //! This function makes no CUDA calls and is also available in CPU-only builds.
   void prepare_environment();
 

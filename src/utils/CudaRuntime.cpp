@@ -75,8 +75,8 @@ namespace
 #ifndef TC_HAVE_CUDA
     throw std::runtime_error("CUDA was requested, but this TiberCAD core was built without CUDA support.");
 #else
-    // Also cover embedded callers that do not use TiberCAD's main().
-    CudaRuntime::prepare_environment();
+    // Device ordering is fixed by the launcher (or explicit pre-MPI client
+    // preparation). Do not mutate process-wide environment during a solve.
     CudaRuntime::DeviceInfo info;
     check(cudaGetDeviceCount(&info.visible_devices), "enumerate visible GPUs");
     if (info.visible_devices < 1)

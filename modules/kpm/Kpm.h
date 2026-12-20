@@ -100,6 +100,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     const ModelOptions& dispersion_options() const;
     std::vector<KPoint> build_gmp_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved,
         const std::string& resolved_output);
+    ModelOptions provider_kspace_options(const ModelOptions& options);
     ModelOptions kspace_options(ModelOptions options, std::array<unsigned int, 3>& periodic_axes,
         bool& atomistic);
     std::vector<KPathPoint> build_k_path();

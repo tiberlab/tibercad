@@ -20,6 +20,11 @@ topdir := ../..
 
 include $(topdir)/Make.common
 
+# Load shared CUDA defaults only for this explicit CUDA consumer.
+ifeq ($(have_cuda),yes)
+include $(topdir)/Make.cuda
+endif
+
 target := modules
 
 core := $(dll_prefix)tckpm_core$(shared_libext)
@@ -38,9 +43,9 @@ endif
 core_libs := $(if $(strip $(BLASLAPACK_LDFLAGS)),$(BLASLAPACK_LDFLAGS),-llapack -lblas) $(core_cxx_runtime) -pthread
 installed_core := $(topdir)/$(ARCH)/modules/kpm/$(core)
 
-# build_module's dependency parser skips lines containing more than three
-# tokens. GCC groups our short local header names on the first .d line, so
-# an updated class layout can otherwise leave Kpm.o older than KpmOptics.o.
+# Keep controller objects in sync after local class-layout/config changes,
+# including when an older installed build_module skips grouped dependencies.
+# New core builds also track every prerequisite in the compiler's .d output.
 # Invalidate the module's C++ objects together after local-header/config changes.
 # build_module always names C++ objects .o (independent of obj-suffix).
 # Match the module sources in module.conf; the numeric core is built separately.

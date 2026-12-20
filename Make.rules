@@ -97,6 +97,12 @@ endif
 ifeq ($(have_cuda),yes)
 ifneq ($(strip $(CUDA_SOURCES)),)
 ifeq ($(findstring clean,$(MAKECMDGOALS)),)
+ifeq ($(origin tc_cuda_init),undefined)
+-include $(topdir)/Make.cuda
+endif
+ifeq ($(origin tc_cuda_init),undefined)
+$(error CUDA_SOURCES requires Make.cuda from a matching tiberCAD source tree or SDK)
+endif
 $(call tc_cuda_init)
 .PHONY: tc-cuda-config-force
 $(CUDA_CONFIG_STAMP): tc-cuda-config-force

@@ -29,8 +29,9 @@
 
 #include "tibercad/physics/tightbinding/TightBinding.h"
 #include "tibercad/physics/StrainInterface.h"
+#include "tibercad/physics/schroedinger/KPointAssembly.h"
 
-class ETB : public TightBinding
+class ETB : public TightBinding, public KPointAssembly
 {
 
  public:

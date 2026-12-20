@@ -41,7 +41,8 @@ CUDA-enabled installation needs no new configure option for KPM. After
 updating the shared CUDA code, run the normal top-level `make` to update
 both the core and its modules.
 
-The common build defaults to `CUDA_ARCHS=auto`: it asks the configured
+CUDA consumers opting into the shared rules default to `CUDA_ARCHS=auto`:
+the helper asks the configured
 `nvcc` for all supported generic GPU targets, emits their native images
 and includes PTX for the newest target. It does not inspect the GPU on the
 build machine, so a CPU-only login node can build for GPU compute nodes.
@@ -51,35 +52,39 @@ targets; architecture options in `NVCCFLAGS` override automatic selection.
 Targets must be supported by that toolkit. Hardware removed from a newer
 toolkit needs a compatible older toolkit and dependency stack.
 
-KPM and TiberCAD's uptight build wrapper use this same configuration.
-Compiler/version/flag changes invalidate stale CUDA objects automatically.
-The wrapper passes make variables to the independent uptight build; it
-does not modify that library's sources or impose a TiberCAD dependency on it.
-Build errors propagate instead of silently reusing an older library.
+This shared policy is opt-in for modules declaring CUDA sources; KPM uses it.
+Compiler/version/flag changes invalidate those CUDA objects automatically.
+The ETB/UPTight wrapper retains the external library's own compiler and GPU
+architecture defaults. It does not impose KPM flags or automatically clean
+the independent checkout. Dependency build errors are reported rather than
+silently installing an older solver library.
 
 At runtime the common CUDA API respects `CUDA_VISIBLE_DEVICES`, including
-scheduler GPU masks and UUIDs. Under SLURM, with a nonempty GPU mask and
-no explicit `CUDA_DEVICE_ORDER`, startup sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`
-before `MPI_Init`. This matches SLURM/NVML numbering instead of CUDA's
-default performance-based ordering. Explicit ordering is preserved and
-`CUDA_VISIBLE_DEVICES` is never rewritten. GPU logs include both variables.
-One visible GPU is selected directly;
-otherwise node-local MPI rank selects an ordinal cyclically. This maps
-ranks to devices; it does not turn a single-GPU algorithm into a multi-GPU
-algorithm. KPM uses one GPU on its solver root. Normally users only request
-a GPU from the scheduler and enable their module's GPU backend. They do
-not need to export `CUDA_SELECT_GPU`. An explicit value remains supported
-as an ordinal in the visible list, starting at zero; legacy scripts that
-copy `CUDA_VISIBLE_DEVICES` into it are also accepted. GPU logs identify
-the device actually selected.
+scheduler GPU masks and UUIDs. Startup and module solves preserve the
+launcher's CUDA ordering and CPU affinity settings. If a SLURM site's numeric
+GPU masks use PCI/NVML numbering, set `CUDA_DEVICE_ORDER=PCI_BUS_ID` in the
+job script before launching MPI; CUDA-aware MPI may initialize CUDA early.
+Library clients can explicitly call `TiberCad::prepare_parallel_environment()`
+before MPI initialization for this ordering default. This helper never sets
+CPU thread counts or pinning. `CUDA_VISIBLE_DEVICES` is never rewritten.
+GPU logs include both variables.
+Consumers of this API, including KPM, select a single visible GPU directly;
+with multiple visible devices, node-local MPI rank selects an ordinal
+cyclically. KPM can also distribute independent work across GPUs/ranks.
+An explicit `CUDA_SELECT_GPU` remains supported as an ordinal in the
+visible list, starting at zero; legacy scripts that copy
+`CUDA_VISIBLE_DEVICES` into it are also accepted. GPU logs identify the
+device actually selected. Existing ETB eigensolver workflows keep UPTight's
+device selection and do not enter this KPM runtime adapter.
 
-For module authors, declare `CUDA_SOURCES`, use `CUDA_OBJECTS` in the
-module's dependencies and include the normal `Make.rules`. Shared
+For module authors, include `Make.cuda` after `Make.common` in the
+CUDA-enabled branch, then declare `CUDA_SOURCES`, use `CUDA_OBJECTS` in
+the module's dependencies and include the normal `Make.rules`. Shared
 `Make.cuda` supplies architecture policy, compile flags and configuration
 stamps. Host-side code can include `tibercad/utils/CudaRuntime.h` and call
 `CudaRuntime::select_device()`; the public interface needs no CUDA headers.
-Embedded applications should call `CudaRuntime::prepare_environment()`
-before initializing MPI or any CUDA-using library.
+Embedded applications may explicitly call `CudaRuntime::prepare_environment()`
+before MPI/CUDA initialization when they want the PCI-ordering default.
 CPU-only builds retain the API and report an error only if GPU execution
 is requested. External libraries with a legacy device selector can be
 called through `CudaRuntime::LegacyDeviceScope`, which restores the

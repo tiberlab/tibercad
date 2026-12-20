@@ -132,10 +132,7 @@ Kspace::Kspace( const Kspace& kspace)
    k_max(kspace.k_max),
    k_space_symmetry(kspace.k_space_symmetry),
    k_path(kspace.k_path),
-   num_nodes(kspace.num_nodes),
-   _k_grid_mode(kspace._k_grid_mode),
-   _k_spacing(kspace._k_spacing),
-   _periodic_divisions(kspace._periodic_divisions)
+   num_nodes(kspace.num_nodes)
 {
    transform_matrix = 0;
    transform_matrix += kspace.transform_matrix;
@@ -579,9 +576,9 @@ void Kspace::build_k_grid()
   //build mesh
   kmesh = new libMesh::ReplicatedMesh(kspace_comm, k_space_dim);
 
-  const bool explicit_grid = _k_spacing == 0.0 && mod_opt.find_option("number_of_nodes") &&
+  const bool explicit_grid = grid_spacing() == 0.0 && mod_opt.find_option("number_of_nodes") &&
       num_nodes.size() > 1;
-  if (k_space_dim > 0 && _k_grid_mode != "legacy" && explicit_grid &&
+  if (k_space_dim > 0 && grid_mode() != "legacy" && explicit_grid &&
       (num_nodes.size() != k_space_dim ||
       std::any_of(num_nodes.begin(), num_nodes.end(), [](unsigned int n) { return n < 2; })))
     throw InitFailedException("Kspace: specify one positive subdivision count per periodic direction.");
@@ -589,12 +586,12 @@ void Kspace::build_k_grid()
   const bool box_wedge = k_space_symmetry == RECTANGULAR || k_space_symmetry == ORTHORHOMBIC;
   const bool left_handed = k_space_dim == 3 &&
       (k_basis_vector1 * k_basis_vector2.cross(k_basis_vector3)) < 0.0;
-  if (_k_grid_mode == "wedge" && k_space_dim > 0 && k_space_symmetry == GAMMA)
+  if (grid_mode() == "wedge" && k_space_dim > 0 && k_space_symmetry == GAMMA)
     throw InitFailedException("Kspace: no irreducible wedge is available for this reciprocal basis.");
 
   const bool needs_periodic = k_space_symmetry == GAMMA || left_handed || (explicit_grid && !box_wedge);
-  if (k_space_dim > 0 && (_k_grid_mode == "periodic" ||
-      (_k_grid_mode == "anisotropic" && needs_periodic)))
+  if (k_space_dim > 0 && (grid_mode() == "periodic" ||
+      (grid_mode() == "anisotropic" && needs_periodic)))
   {
     build_periodic_grid();
     return;
@@ -818,16 +815,18 @@ void Kspace::build_k_grid()
     // all processes.
     kmesh->skip_partitioning(true);
 
-    if (_k_grid_mode == "wedge" && k_space_dim >= 2 && !box_wedge)
+    if (grid_mode() == "wedge" && k_space_dim >= 2 && !box_wedge)
       mesh_directional_wedge();
-    else if (_k_grid_mode == "anisotropic" || _k_grid_mode == "wedge")
+    else if (grid_mode() == "anisotropic" || grid_mode() == "wedge")
       refine_k_wedge();
     else
     {
       if (_mesh_order == libMesh::SECOND)
         kmesh->all_second_order();
-      const auto divisions = num_nodes.front() > 1 ? num_nodes.front() - 1 : 1u;
-      libMesh::MeshRefinement(*kmesh).uniformly_refine(refinement_level(divisions));
+      unsigned int level = 0;
+      if (num_nodes.front() > 2 && !is_k_path())
+        level = std::floor(std::log(num_nodes.front() - 1) / std::log(2.0));
+      libMesh::MeshRefinement(*kmesh).uniformly_refine(level);
     }
   }
   else
@@ -855,23 +854,23 @@ Kspace::build_periodic_grid()
     lengths[i] = axis.norm();
   }
 
-  _periodic_divisions.resize(k_space_dim);
-  if (_k_spacing == 0.0 && mod_opt.find_option("number_of_nodes") && num_nodes.size() > 1)
+  std::vector<unsigned int> divisions(k_space_dim);
+  if (grid_spacing() == 0.0 && mod_opt.find_option("number_of_nodes") && num_nodes.size() > 1)
   {
     for (unsigned int i = 0; i < k_space_dim; ++i)
-      _periodic_divisions[i] = num_nodes[i] - 1;
+      divisions[i] = num_nodes[i] - 1;
   }
   else
   {
     const auto density = num_nodes.front() > 1 ? num_nodes.front() - 1 : 1u;
     const double longest = *std::max_element(lengths.begin(), lengths.end());
-    const double spacing = _k_spacing > 0.0 ? _k_spacing : longest / density;
+    const double spacing = grid_spacing() > 0.0 ? grid_spacing() : longest / density;
     for (unsigned int i = 0; i < k_space_dim; ++i)
-      _periodic_divisions[i] = subdivisions(lengths[i], spacing);
+      divisions[i] = subdivisions(lengths[i], spacing);
   }
 
   using namespace libMesh::MeshTools::Generation;
-  const auto& n = _periodic_divisions;
+  const auto& n = divisions;
   if (k_space_dim == 1)
     build_line(*kmesh, n[0], 0.0, 1.0, EDGE2);
   else if (k_space_dim == 2)
@@ -907,6 +906,10 @@ Kspace::build_periodic_grid()
   kmesh->skip_partitioning(true);
   if (_mesh_order == libMesh::SECOND)
     kmesh->all_second_order();
+  // Private generated metadata; it is not an input sampling option.
+  mod_opt.set_option("__tc_periodic_divisions", divisions);
+  std::vector<unsigned int> consumed;
+  mod_opt.get_option("__tc_periodic_divisions", consumed);
   degeneracy_factor = 1;
   std::ostringstream message;
   message << "Periodic k-grid subdivisions:";
@@ -915,10 +918,36 @@ Kspace::build_periodic_grid()
   Messages::info(message.str());
 }
 
+std::string
+Kspace::grid_mode() const
+{
+  if (k_path || k_space_dim == 0) return "legacy";
+  return mod_opt.get_option("k_grid_mode",
+      grid_spacing() > 0.0 ? std::string("anisotropic") : std::string("legacy"));
+}
+
+double
+Kspace::grid_spacing() const
+{
+  if (k_path || k_space_dim == 0) return 0.0;
+  return mod_opt.get_option("k_spacing", 0.0);
+}
+
+std::vector<unsigned int>
+Kspace::periodic_divisions() const
+{
+  std::vector<unsigned int> result;
+  const auto raw = mod_opt.get_raw_option_string("__tc_periodic_divisions");
+  if (!raw.empty()) Utils::extract_vector(raw, result);
+  return result;
+}
+
+
 Point
 Kspace::canonical_point(const Point& point) const
 {
-  if (_periodic_divisions.empty())
+  const auto counts = periodic_divisions();
+  if (counts.empty())
     return point;
 
   Point fractional = point;
@@ -929,7 +958,7 @@ Kspace::canonical_point(const Point& point) const
   for (unsigned int i = 0; i < k_space_dim; ++i)
   {
     const auto axis = first_axis + i;
-    const long long divisions = _periodic_divisions[i];
+    const long long divisions = counts[i];
     const double position = fractional(axis) * divisions;
     const auto node = std::llround(position);
     if (std::abs(position - node) <= 1e-8)
@@ -959,14 +988,14 @@ Kspace::refine_k_wedge()
   if (type != EDGE2 && type != QUAD4 && type != HEX8 && type != PRISM6)
   {
     auto level = refinement_level(density);
-    if (_k_spacing > 0.0)
+    if (grid_spacing() > 0.0)
     {
       double longest = 0.0;
       for (const auto* elem : kmesh->active_local_element_ptr_range())
         for (unsigned int i = 1; i < elem->n_vertices(); ++i)
           for (unsigned int j = 0; j < i; ++j)
             longest = std::max(longest, length(Point(elem->point(i) - elem->point(j))));
-      level = refinement_level(subdivisions(longest, _k_spacing), true);
+      level = refinement_level(subdivisions(longest, grid_spacing()), true);
     }
     if (_mesh_order == libMesh::SECOND)
       kmesh->all_second_order();
@@ -989,8 +1018,8 @@ Kspace::refine_k_wedge()
   const double longest = std::max(basal_width, widths[2]);
   if (!(longest > 0.0) || !std::isfinite(longest))
     throw InitFailedException("Kspace: invalid reciprocal wedge extent.");
-  const double spacing = _k_spacing > 0.0 ? _k_spacing : longest / density;
-  const bool explicit_grid = _k_spacing == 0.0 && mod_opt.find_option("number_of_nodes") &&
+  const double spacing = grid_spacing() > 0.0 ? grid_spacing() : longest / density;
+  const bool explicit_grid = grid_spacing() == 0.0 && mod_opt.find_option("number_of_nodes") &&
       num_nodes.size() > 1;
   const auto edge_subdivisions = [&](unsigned int edge)
   {
@@ -1017,7 +1046,7 @@ Kspace::refine_k_wedge()
     triangle->set_node(2) = base.add_point(Point(0.0, 1.0));
     base.add_elem(std::move(triangle));
     base.prepare_for_use();
-    const auto level = refinement_level(subdivisions(basal_width, spacing), _k_spacing > 0.0);
+    const auto level = refinement_level(subdivisions(basal_width, spacing), grid_spacing() > 0.0);
     libMesh::MeshRefinement(base).uniformly_refine(level);
     libMesh::MeshTools::Modification::flatten(base);
     const auto layers = subdivisions(widths[2], spacing);
@@ -1325,6 +1354,39 @@ Kspace::mesh_directional_wedge()
 void
 Kspace::define_k_space(Tensor1 k_vector)
 {
+  if (grid_mode() == "legacy" &&
+      !mod_opt.get_option("stable_reciprocal_basis", false))
+  {
+    // Preserve the established convention for existing module inputs.
+      Tensor1& basis1 = k_vector;
+
+      if (basis1(1) == 1)
+        transform_matrix = Tensor2(1);
+      else
+      {
+        Tensor1 basis2;
+
+        basis2(1) = 0;
+        basis2(2) = -basis1(3);
+        basis2(3) =  basis1(2);
+
+        Tensor1 basis3 = vectorProduct(basis1, basis2);
+
+
+        for (short i = 1; i < 4; i++)
+        {
+          transform_matrix(i,1) = basis2(i);
+          transform_matrix(i,2) = basis3(i);
+          transform_matrix(i,3) = basis1(i);
+
+          k_basis_vector1(i-1) = basis2(i);
+          k_basis_vector2(i-1) = basis3(i);
+          k_basis_vector3(i-1) = basis1(i);
+        }
+
+      }
+    return;
+  }
   const auto& basis1 = k_vector;
   const double length = norm(basis1);
   if (!(length > 0.0) || !std::isfinite(length))
@@ -1408,6 +1470,7 @@ void Kspace::define_k_space(Tensor1 k_vector1,
 //----------------------------------------------------------------------------------------//
 void Kspace::do_init()
 {
+  mod_opt.delete_option("__tc_periodic_divisions");
 
   //if (! mod_opt.find_option("mesh_units") )
   //  throw  InitFailedException("Kspace: mesh_units must be defined");
@@ -1439,15 +1502,13 @@ void Kspace::do_init()
   {
     if (mod_opt.find_option("k_spacing"))
     {
-      _k_spacing = mod_opt.get_option("k_spacing", 0.0);
-      if (!(_k_spacing > 0.0) || !std::isfinite(_k_spacing))
+      if (!(grid_spacing() > 0.0) || !std::isfinite(grid_spacing()))
         throw InitFailedException("Kspace: k_spacing must be finite and positive (nm^-1).");
     }
-    _k_grid_mode = mod_opt.get_option("k_grid_mode", _k_spacing > 0.0 ? "anisotropic" : "legacy");
-    if (_k_grid_mode != "legacy" && _k_grid_mode != "anisotropic" &&
-        _k_grid_mode != "periodic" && _k_grid_mode != "wedge")
+    if (grid_mode() != "legacy" && grid_mode() != "anisotropic" &&
+        grid_mode() != "periodic" && grid_mode() != "wedge")
       throw InitFailedException("Kspace: k_grid_mode must be legacy, anisotropic, periodic, or wedge.");
-    if (_k_grid_mode == "legacy" && _k_spacing > 0.0)
+    if (grid_mode() == "legacy" && grid_spacing() > 0.0)
       throw InitFailedException("Kspace: k_spacing requires anisotropic or periodic sampling.");
   }
 
@@ -1703,7 +1764,7 @@ void Kspace::do_init()
 
   // transform the mesh to real units
   rotate_mesh();
-  if (_k_grid_mode == "wedge" && k_space_dim == 3)
+  if (grid_mode() == "wedge" && k_space_dim == 3)
     libMesh::MeshTools::Modification::orient_elements(*kmesh);
 
   string filename = mod_opt.get_option("write_k_mesh", "");
@@ -1919,7 +1980,7 @@ void Kspace::find_k_space_symmetry()
       break;
   }
 
-  if (k_space_dim > 0 && k_space_symmetry == GAMMA && _k_grid_mode != "legacy")
+  if (k_space_dim > 0 && k_space_symmetry == GAMMA && grid_mode() != "legacy")
     Messages::info("No reduced k-space wedge available for this reciprocal basis.");
   else
     Messages::info("Symmetry of k space: " + symmetry_names.at(k_space_symmetry));

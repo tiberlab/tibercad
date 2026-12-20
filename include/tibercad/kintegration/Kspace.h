@@ -195,9 +195,10 @@ class Kspace
    //! number of nodes in k-domain
    std::vector<unsigned int>  num_nodes;
 
-   std::string _k_grid_mode = "legacy";
-   double _k_spacing = 0.0;
-   std::vector<unsigned int> _periodic_divisions;
+   // Computed options, not added data members: preserve the public class layout.
+   std::string grid_mode() const;
+   double grid_spacing() const;
+   std::vector<unsigned int> periodic_divisions() const;
 
    //! matrix that rotates mesh
    Tensor2 transform_matrix;

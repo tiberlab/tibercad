@@ -37,6 +37,10 @@ flowchart TD
 
 The provider interface is
 [EigenvalueProblem.h](../../include/tibercad/physics/schroedinger/EigenvalueProblem.h).
+Its nonvirtual assembly dispatcher discovers the optional
+[KPointAssembly.h](../../include/tibercad/physics/schroedinger/KPointAssembly.h)
+capability. Existing provider vtables are unchanged; providers without this
+capability retain ordinary reinit/assembly.
 The tight-binding implementation is
 [EmpiricalTightBinding.cpp](../etb/EmpiricalTightBinding.cpp). Provider export
 prepares a complete Hamiltonian, not an eigensystem. Scalar calculations
@@ -190,6 +194,59 @@ elapsed time; sums over overlapping wave-vector jobs or workers can exceed
 wall time. Helping/wait elapsed is not arithmetic work. Do not infer FLOP
 counts or hardware utilization directly from these sums.
 
+## Parallel runtime compatibility boundary
+
+Core startup preserves the main-branch libMesh initialization: it passes the
+current OpenMP limit to LibMeshInit and leaves the resulting runtime policy
+in place. In a serial libMesh build this may lower the limit to one, just as
+before KPM. Core records pre/post limits without modifying them;
+TiberCad::openmp_thread_budget() exposes a budget for explicitly scoped
+module workers. No other module consumes that snapshot.
+
+KpmThreadScope.h applies that budget only inside Kpm::do_solve(), including
+scalar, local and optical stages. It owns the calling task's first thread
+limit and dynamic-team setting, and restores both on return or exception.
+The scope precedes every worker owner, so CPU/GPU/MPI workers are drained
+before restoration. Worker-thread ICV changes are local to those workers.
+Nested thread-list entries and maximum active levels are not rewritten.
+The standalone regression source is tests/thread_scope.cpp.
+
+| Existing setting or execution path | Compatibility behavior |
+| --- | --- |
+| Non-KPM continuum/ETB/NEGF solve | Same core/libMesh thread policy as main; no KPM thread policy runs |
+| OMP_NUM_THREADS, including nested lists | KPM uses the budget without rewriting the environment; restores the caller's first limit |
+| OMP_DYNAMIC explicitly configured | Preserved inside KPM and on exit |
+| OMP_DYNAMIC unset | KPM temporarily disables dynamic teams; caller setting restored |
+| SLURM_CPUS_PER_TASK without OMP_NUM_THREADS | Inferred only inside KPM; other modules keep their previous defaults |
+| OMP_THREAD_LIMIT | Caps KPM's temporary budget |
+| CPU binding/places and MPI pinning | Launcher settings retained; no implicit unbinding or environment rewrite |
+| MPI_THREAD_SINGLE, including embedded MPI_Init clients | Legacy modules still initialize; KPM uses one OpenMP thread, disables asynchronous task/device queues |
+| MPI_THREAD_FUNNELED or higher | KPM compute workers never call MPI; main-thread/provider collectives remain on the controlling thread |
+| CUDA ordering | Launcher choice preserved; optional pre-MPI preparation must be requested explicitly |
+
+The executable still requests MPI_THREAD_FUNNELED, checks MPI initialization
+failure and reports a lower provided level without rejecting legacy modules.
+KPM queries actual support collectively, including for embedded clients, and
+its independent-task eligibility also checks query success. No communicator
+split, rank numbering, solver communicator, or MPI finalization order was
+changed for older modules in this compatibility fix. MpiTasks continues to
+duplicate the provider communicator and confines queue traffic to that copy.
+
+CUDA_VISIBLE_DEVICES is not rewritten. CUDA_DEVICE_ORDER is no longer set
+implicitly at startup or inside device selection: numeric PCI/NVML mask
+ordering, when needed, belongs in the launcher environment before MPI_Init.
+The explicit preparation API remains available for library clients.
+Existing ETB eigensolvers no longer enter the shared GPU-selection adapter:
+their external-library device policy and solver collectives remain unchanged.
+The optional LegacyDeviceScope API remains available for explicit callers.
+
+This boundary preserves scheduling defaults; it is not a claim that every
+external numerical library has been tested. The regression matrix and
+manual commands in tests/README.md must be run on matching main/feature
+builds before release. Relevant cases include another module after KPM,
+exception unwinding, serial and threaded libMesh, MPI-only and hybrid jobs,
+and explicit nested/dynamic/binding settings.
+
 ## Build and external dependencies
 
 There are two artifacts: the module's C++ controller and a separate numeric
@@ -327,3 +384,9 @@ adding a header.
 This document describes source structure, not a benchmark guarantee.
 The user manual remains the reference for supported physical inputs and
 limitations. Keep both documents synchronized when capabilities change.
+
+## Compatibility audit outside KPM
+
+See [COMPATIBILITY.md](COMPATIBILITY.md) for the comparison baseline, shared
+API/layout changes, k-space defaults, ETB build/runtime boundaries and SDK
+packaging checks. These are source-review findings, not executed regressions.

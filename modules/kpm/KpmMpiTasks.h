@@ -51,8 +51,9 @@ class MpiTasks {
   using Execute=std::function<MpiPacket(MpiPacket&)>;
   using Consume=std::function<void(MpiPacket&&)>;
   static bool eligible(const libMesh::Parallel::Communicator& comm,const std::vector<int>& ranks) {
-    int support=MPI_THREAD_SINGLE,main=0;MPI_Query_thread(&support);MPI_Is_thread_main(&main);
-    int ok=comm.size()>1 && ranks.size()>1 && main && support>=MPI_THREAD_FUNNELED;
+    int support=MPI_THREAD_SINGLE,main=0;
+    const bool queried=MPI_Query_thread(&support)==MPI_SUCCESS && MPI_Is_thread_main(&main)==MPI_SUCCESS;
+    int ok=queried && comm.size()>1 && ranks.size()>1 && main && support>=MPI_THREAD_FUNNELED;
 #ifdef _OPENMP
     if(omp_in_parallel())ok=0;
 #endif

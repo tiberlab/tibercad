@@ -78,13 +78,20 @@ class TiberCad
 
 
 
-    //! Prepare conservative SLURM/OpenMP defaults before MPI_Init.
+    //! Explicitly prepare CUDA ordering before MPI_Init, if desired by a client.
     /*!
-     * Used by the command-line executable. Explicit environment settings are
-     * preserved. Library clients may call this before initializing MPI.
-     * This does not allocate CPUs or enlarge an inherited CPU affinity mask.
+     * The executable does not call this automatically. CPU thread counts,
+     * dynamic teams and launcher affinity are never changed here.
      */
     static void prepare_parallel_environment(void);
+
+    //! Original OpenMP budget, without overriding libMesh's runtime policy.
+    /*!
+     * Used by modules which manage their own scoped worker teams. If the
+     * current limit differs from the post-libMesh value, use that limit;
+     * otherwise return the pre-libMesh snapshot. No ICV is modified.
+     */
+    static int openmp_thread_budget(void);
 
 
     //! An initialization routine

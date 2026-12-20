@@ -11,7 +11,7 @@ ifeq ($(have_cuda),yes)
 CPPFLAGS += -DTC_HAVE_CUDA $(CUDA_INCLUDE)
 endif
 
-.$(ARCH)/CudaRuntime$(obj-suffix): Makefile $(topdir)/Make.common $(topdir)/Make.defs
-
 include $(topdir)/Make.rules
 
+# Keep Make.rules' all target as the default for clean utility builds.
+.$(ARCH)/CudaRuntime$(obj-suffix): Makefile $(topdir)/Make.common $(topdir)/Make.defs

@@ -103,6 +103,9 @@ wininstaller linuxinstaller deb tgz tbz: manual SHAREDLIBS
 
 
 sdk:
+	@mkdir -p SDK/tools
+	@cp $(srcdir)/Make.cuda SDK/Make.cuda
+	@cp $(srcdir)/tools/cuda_archs.sh SDK/tools/cuda_archs.sh
 	@mkdir -p SDK/etc
 	@cp share/modules.conf SDK/etc
 	@./collect_headers

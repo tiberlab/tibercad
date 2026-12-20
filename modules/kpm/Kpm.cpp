@@ -27,10 +27,12 @@
 #include "KpmParallelMoments.h"
 #include "KpmKQueue.h"
 #include "KpmCpuKQueue.h"
+#include "KpmThreadScope.h"
 
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/atomistic/BulkCrystal.h"
 #include "tibercad/base/Device.h"
+#include "tibercad/base/TiberCad.h"
 #include "tibercad/base/InitFailedException.h"
 #include "tibercad/base/SolveFailedException.h"
 #include "tibercad/io/Messages.h"
@@ -1120,12 +1122,21 @@ Kpm::kspace_structure()
 }
 
 ModelOptions
+Kpm::provider_kspace_options(const ModelOptions& options)
+{
+  auto result = _hamiltonian->parse_kspace_options(options);
+  result.set_option("stable_reciprocal_basis", true);
+  return result;
+}
+
+ModelOptions
 Kpm::kspace_options(ModelOptions options, std::array<unsigned int, 3>& periodic_axes, bool& atomistic)
 {
+  options.set_option("stable_reciprocal_basis", true);
   const auto* provider_structure = _hamiltonian->get_atomistic_structure();
   const auto* structure = kspace_structure();
   if (_hamiltonian->has_environment() && structure == provider_structure)
-    options = _hamiltonian->parse_kspace_options(options);
+    options = provider_kspace_options(options);
 
   unsigned int dimension = options.get_option("k_space_dimension", 0u);
   atomistic = (structure != nullptr);
@@ -1483,7 +1494,7 @@ Kpm::build_k_path()
         options.delete_option("unfold_to");
         if (!options.find_option("k-path"))
           options.set_option("k-path", path);
-        Kspace supercell(_hamiltonian->parse_kspace_options(
+        Kspace supercell(provider_kspace_options(
             unfolding_mesh_options(options, "write_SC_mesh")), serial_comm);
         std::unique_ptr<BulkCrystal> bulk(BulkCrystal::create(material));
         if (!bulk)
@@ -1520,7 +1531,7 @@ Kpm::build_k_path()
           throw SolveFailedException("KPM could not determine the supercell transformation for unfolding.");
         RealTensor transform = integer_cell * cell.inverse();
 
-        Kspace primitive_zone(_hamiltonian->parse_kspace_options(
+        Kspace primitive_zone(provider_kspace_options(
             unfolding_mesh_options(options, "write_PC_mesh")), serial_comm);
         if (optimize_nodes && supercell.dimension() == 3)
         {
@@ -1643,7 +1654,7 @@ Kpm::build_k_path()
         // representatives in the optimizer and in the Hamiltonian job list.
         const auto fold_path = [&](const ModelOptions& path_options, bool trial)
         {
-          const Kspace unfolded_path(_hamiltonian->parse_kspace_options(path_options), serial_comm);
+          const Kspace unfolded_path(provider_kspace_options(path_options), serial_comm);
           const auto& mesh = *unfolded_path.get_k_mesh();
           FoldedPath result;
           result.coordinates.reserve(static_cast<std::size_t>(mesh.n_nodes()) * path_stride);
@@ -1736,7 +1747,7 @@ Kpm::build_k_path()
             // conversion and the strained supercell basis for folding.
             auto endpoints = trial_options;
             endpoints.set_option("number_of_nodes", std::vector<int>(labels.size() - 1, 2));
-            const Kspace reference_path(_hamiltonian->parse_kspace_options(endpoints), serial_comm);
+            const Kspace reference_path(provider_kspace_options(endpoints), serial_comm);
             std::vector<double> lengths;
             std::vector<libMesh::Point> ideal_displacements, vertices;
             for (const auto& label : labels)
@@ -1890,7 +1901,7 @@ Kpm::build_k_path()
           {
             options.delete_option("number_of_nodes_per_segment");
             options.set_option("number_of_nodes", nodes);
-            const Kspace selected_path(_hamiltonian->parse_kspace_options(options), serial_comm);
+            const Kspace selected_path(provider_kspace_options(options), serial_comm);
           }
         }
         else
@@ -2702,13 +2713,25 @@ Kpm::do_solve()
   _gpu_worker_failed = false;
   const auto& comm = _hamiltonian->get_communicator();
   const bool root = (comm.rank() == 0);
+  int thread_support = MPI_THREAD_SINGLE, main_thread = 0;
+  kpm::moment_collective_guard(comm, [&]
+  {
+    if (MPI_Query_thread(&thread_support) != MPI_SUCCESS ||
+        MPI_Is_thread_main(&main_thread) != MPI_SUCCESS)
+      throw SolveFailedException("Cannot query MPI thread support for KPM.");
+  });
+  // Every rank uses a safe level, including embedded callers initialized
+  // through MPI_Init (THREAD_SINGLE) rather than the command-line executable.
+  comm.min(thread_support);
+  const kpm::ThreadScope thread_scope(TiberCad::openmp_thread_budget(),
+      thread_support >= MPI_THREAD_FUNNELED);
+  if (root && thread_support < MPI_THREAD_FUNNELED)
+    Messages::info("KPM: MPI provides THREAD_SINGLE; using one OpenMP thread and synchronous execution.");
   kpm::TimingRun timing(root, [](const std::string& line) { Messages::info(line); });
   struct WorkerScope {
     std::unique_ptr<kpm::TaskWorker>& worker;PrefetchedCsr& prefetched;
     ~WorkerScope(){worker.reset();prefetched=PrefetchedCsr();}
   } worker_scope{_gpu_worker,_prefetched};
-  int thread_support = MPI_THREAD_SINGLE, main_thread = 0;
-  MPI_Query_thread(&thread_support);MPI_Is_thread_main(&main_thread);
   int pipeline_ok = _use_gpu && _gpu_overlap && comm.size() == 1 &&
       main_thread && thread_support >= MPI_THREAD_FUNNELED;
   _moment_ranks.resize(comm.size());
