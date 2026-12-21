@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file Kpm.cpp
+ * \brief KPM module configuration, provider access and spectral workflows.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include <cstdint>
 
 #include "Kpm.h"
@@ -856,6 +863,12 @@ Kpm::dispersion_options() const
 void
 Kpm::do_init()
 {
+  int thread_support = MPI_THREAD_SINGLE;
+  if (MPI_Query_thread(&thread_support) != MPI_SUCCESS)
+    throw InitFailedException("Cannot query MPI thread support for KPM.");
+  if (get_communicator().rank() == 0 && thread_support < MPI_THREAD_FUNNELED)
+    Messages::info("KPM: MPI provides THREAD_SINGLE; using one OpenMP thread and synchronous execution.");
+
   const auto& options = get_options();
   const auto solver = kpm::grouped_options(options, "Solver", {
       "num_moments", "num_random_vectors", "seed", "backend", "cpu_parallel",
@@ -2725,8 +2738,6 @@ Kpm::do_solve()
   comm.min(thread_support);
   const kpm::ThreadScope thread_scope(TiberCad::openmp_thread_budget(),
       thread_support >= MPI_THREAD_FUNNELED);
-  if (root && thread_support < MPI_THREAD_FUNNELED)
-    Messages::info("KPM: MPI provides THREAD_SINGLE; using one OpenMP thread and synchronous execution.");
   kpm::TimingRun timing(root, [](const std::string& line) { Messages::info(line); });
   struct WorkerScope {
     std::unique_ptr<kpm::TaskWorker>& worker;PrefetchedCsr& prefetched;

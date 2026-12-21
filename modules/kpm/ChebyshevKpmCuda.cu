@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file ChebyshevKpmCuda.cu
+ * \brief CUDA kernels and workspaces for scalar KPM moments.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "KpmCudaTiming.h"
 
 #include <cuda_runtime.h>

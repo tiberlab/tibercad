@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmMpiTasks.h
+ * \brief MPI scheduling of independent numerical tasks.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_MPI_TASKS_H
 #define TC_KPM_MPI_TASKS_H
 

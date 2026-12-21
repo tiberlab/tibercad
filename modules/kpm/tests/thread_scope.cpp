@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file thread_scope.cpp
+ * \brief Regression checks for scoped KPM OpenMP settings.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "../KpmThreadScope.h"
 #include <cstdlib>
 #include <iostream>

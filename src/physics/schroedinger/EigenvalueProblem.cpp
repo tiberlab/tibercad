@@ -22,7 +22,6 @@
 
 
 #include "tibercad/physics/schroedinger/EigenvalueProblem.h"
-#include "tibercad/physics/schroedinger/KPointAssembly.h"
 #include "tibercad/module/SimulationEnvironment.h"
 #include "tibercad/atomistic/AtomisticStructure.h"
 #include "tibercad/solver/slepc/EigenSolver.h"
@@ -258,11 +257,9 @@ void EigenvalueProblem::do_calculate_density_at_k(DofField&)
 {
 }
 
-bool EigenvalueProblem::assemble_k_point(const Point& point, bool reuse_structure)
+bool EigenvalueProblem::assemble_k_point(const Point& point, bool /*reuse_structure*/)
 {
-  if (auto* provider = dynamic_cast<KPointAssembly*>(this))
-    return provider->assemble_k_point(point, reuse_structure);
-  // Old plugins and providers without this capability retain ordinary assembly.
+  // Providers without a reuse implementation retain ordinary assembly.
   set_k_point(point);
   reinit();
   assemble();

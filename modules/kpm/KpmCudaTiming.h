@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmCudaTiming.h
+ * \brief CUDA timing helpers for KPM numerical stages.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_CUDA_TIMING_H
 #define TC_KPM_CUDA_TIMING_H
 #include "KpmTiming.h"

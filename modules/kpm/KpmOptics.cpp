@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmOptics.cpp
+ * \brief Optical configuration, moment workflows and spectrum reconstruction.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "Kpm.h"
 #include "KpmLdos.h"
 #include "KpmOccupation.h"

@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmScalarCpuPlans.h
+ * \brief Preparation and validation of CPU scalar kernel plans.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 /* Internal CPU plan selection. Included only by KpmScalarCpu.cpp.
  */
 #ifndef TC_KPM_SCALAR_CPU_PLANS_H

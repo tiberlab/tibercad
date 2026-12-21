@@ -15,6 +15,11 @@
 ! You should have received a copy of the GNU General Public License
 ! along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
 
+!> \file ChebyshevKpm.f90
+!! \brief Prepared Hamiltonians and scalar Chebyshev moment recurrences.
+!!
+!! \note Internal to the kpm module; not part of the public tiberCAD API.
+
 ! One prepared operator is owned by a serial caller's explicit batch scope.
 ! MPI processes and CPU K workers own separate state. CPU queue workers use
 ! thread-local prepared/symbolic caches; CUDA K workers use exported snapshots.

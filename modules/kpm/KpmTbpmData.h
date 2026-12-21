@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmTbpmData.h
+ * \brief Shared data contracts for time-propagation calculations.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_TBPM_DATA_H
 #define TC_KPM_TBPM_DATA_H
 #include "KpmOpticalBatch.h"

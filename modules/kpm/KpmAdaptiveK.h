@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmAdaptiveK.h
+ * \brief Adaptive reciprocal-space quadrature for optical spectra.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_ADAPTIVE_K_H
 #define TC_KPM_ADAPTIVE_K_H
 #include <algorithm>

@@ -15,6 +15,11 @@
 ! You should have received a copy of the GNU General Public License
 ! along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
 
+!> \file KpmTiming.fh
+!! \brief Profiling interfaces and aggregated KPM timing reports.
+!!
+!! \note Internal to the kpm module; not part of the public tiberCAD API.
+
 ! Shared profiling interface; indices match KpmTiming.h (zero-based C indices).
 integer(c_int), parameter :: kpm_t_assembly = 0
 integer(c_int), parameter :: kpm_t_prepare = 1

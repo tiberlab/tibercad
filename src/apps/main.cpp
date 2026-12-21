@@ -114,10 +114,10 @@ namespace
 int main (int argc, char** argv)
 {
 
+  // Initialize MPI before the application and its dependent libraries.
+  // FUNNELED allows compute workers while MPI calls stay on the main thread.
+  // Modules must check the provided support before enabling compute workers.
   // Preserve the launcher/OpenMP environment for existing modules.
-  // KPM's compute-only workers need FUNNELED, not process-wide MULTIPLE.
-  // A lower provided level is legal: legacy modules may still run, while
-  // KPM checks the actual support and disables its threaded execution.
   int mpi_thread_support = MPI_THREAD_SINGLE;
   const int mpi_status = MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &mpi_thread_support);
   if (mpi_status != MPI_SUCCESS)
@@ -128,9 +128,6 @@ int main (int argc, char** argv)
 
   int my_rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
-  if (my_rank == 0 && mpi_thread_support < MPI_THREAD_FUNNELED)
-    std::cerr << "TiberCAD: MPI provides THREAD_SINGLE; KPM threaded execution will be disabled."
-              << std::endl;
 
   // on rank other than 0 we set stdout to the nullstream
   if (my_rank != 0)

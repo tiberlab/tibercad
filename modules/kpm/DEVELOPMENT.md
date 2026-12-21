@@ -37,10 +37,13 @@ flowchart TD
 
 The provider interface is
 [EigenvalueProblem.h](../../include/tibercad/physics/schroedinger/EigenvalueProblem.h).
-Its nonvirtual assembly dispatcher discovers the optional
-[KPointAssembly.h](../../include/tibercad/physics/schroedinger/KPointAssembly.h)
-capability. Existing provider vtables are unchanged; providers without this
-capability retain ordinary reinit/assembly.
+Its virtual assemble_k_point() method provides ordinary set-k-point,
+reinitialization and assembly by default. ETB overrides it to reuse initialized
+structure and fields during a caller-declared fixed-environment sweep.
+Other providers inherit the default path without adding an override. This
+changes the EigenvalueProblem ABI: rebuild the core and all provider modules
+with matching headers. The API/release version transition is coordinated with
+the maintainer before release.
 The tight-binding implementation is
 [EmpiricalTightBinding.cpp](../etb/EmpiricalTightBinding.cpp). Provider export
 prepares a complete Hamiltonian, not an eigensystem. Scalar calculations
@@ -224,9 +227,11 @@ The standalone regression source is tests/thread_scope.cpp.
 | MPI_THREAD_FUNNELED or higher | KPM compute workers never call MPI; main-thread/provider collectives remain on the controlling thread |
 | CUDA ordering | Launcher choice preserved; optional pre-MPI preparation must be requested explicitly |
 
-The executable still requests MPI_THREAD_FUNNELED, checks MPI initialization
-failure and reports a lower provided level without rejecting legacy modules.
-KPM queries actual support collectively, including for embedded clients, and
+The executable still requests MPI_THREAD_FUNNELED and checks MPI initialization
+failure without rejecting legacy modules when a lower level is provided.
+Kpm::do_init() owns the KPM-specific low-support diagnostic; the executable
+does not print KPM messages when another module is used. KPM queries actual
+support collectively again at solve time, including for embedded clients, and
 its independent-task eligibility also checks query success. No communicator
 split, rank numbering, solver communicator, or MPI finalization order was
 changed for older modules in this compatibility fix. MpiTasks continues to

@@ -10,8 +10,8 @@ or copied by this cleanup.
 
 | Area | Finding and compatibility boundary |
 | --- | --- |
-| EigenvalueProblem | Inserting a virtual assembly method changed the base vtable. The method is now a nonvirtual dispatcher; optional reuse is implemented through the separate KPointAssembly interface. Existing providers do not need a new virtual slot. |
-| ETB provider | The new ETB implements the optional interface. Reuse is enabled only for a caller-declared fixed-environment sweep; ordinary ETB assembly still clears/updates fields. The reuse flag is restored on exceptions. |
+| EigenvalueProblem | assemble_k_point is a virtual method with a default set-k-point/reinit/assemble implementation. Existing providers need no override, but the base vtable changes: the core and provider modules must be rebuilt together. |
+| ETB provider | ETB overrides the base assembly method directly. Reuse is enabled only for a caller-declared fixed-environment sweep; ordinary ETB assembly still clears/updates fields. The reuse flag is restored on exceptions. |
 | Kspace layout | New data fields shifted the original public class layout. Sampling policy is now computed from the existing ModelOptions; generated periodic counts are stored in those options. No new instance fields or virtual methods remain. |
 | Kspace copies | The existing ModelOptions copy carries generated periodic metadata. Canonicalization reads raw metadata without modifying the options-used set. |
 | Legacy k integration | Legacy wedge topology, refinement formula and 1D auxiliary-basis convention are retained. New periodic/directional meshes require explicit modes. |
@@ -23,13 +23,14 @@ or copied by this cleanup.
 | Shared CUDA API | Additive, SDK-independent interface. Automatic device-order environment mutation is disabled. Existing ETB eigensolvers no longer call the shared device selector or its added MPI guard. |
 | ETB optical matrix | The fixed-width format buffer now has automatic storage ownership; valid format strings and padding are unchanged. This removes the old per-call allocation leak. |
 
-Restoring the original base vtable/layout avoids an unnecessary break for
-other providers. This is not a blanket ABI promise across compilers,
-dependency versions or binaries built against intermediate feature/kpm
-headers. Rebuild the core and modules with matching headers; in particular the new
-ETB capability must be built with the new interface definition. Do not mix
-module binaries from intermediate feature/kpm states. A clean rebuild is the
-safest transition when such binaries are already installed.
+Source-level fallback and the existing module workflows are preserved; binary
+compatibility with previously compiled EigenvalueProblem providers is not.
+The assembly operation is integrated directly into the base API, as requested
+during review, instead of using a second provider interface to preserve the old
+vtable. Rebuild the core and all modules with matching headers, compilers and
+dependencies. Do not load old provider binaries with the changed core.
+The maintainer must coordinate the API/major-release version transition before
+release, including the corresponding public-header version annotations.
 
 ## Build and SDK
 

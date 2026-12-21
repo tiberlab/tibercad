@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file OpticalKpmCuda.cu
+ * \brief CUDA optical recurrences, transforms and time propagation.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "KpmCudaTiming.h"
 #include <cuda_runtime.h>
 #include <cooperative_groups.h>

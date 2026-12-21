@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmSnapshot.h
+ * \brief Transfer of prepared numerical state between KPM workers.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_SNAPSHOT_H
 #define TC_KPM_SNAPSHOT_H
 #include <cstdint>

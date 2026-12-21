@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmThreadScope.h
+ * \brief Scoped OpenMP budgets and restoration of caller settings.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_THREAD_SCOPE_H
 #define TC_KPM_THREAD_SCOPE_H
 

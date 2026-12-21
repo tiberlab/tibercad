@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmMomentFile.h
+ * \brief Cache record types and cache-writer ownership.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_MOMENT_FILE_H
 #define TC_KPM_MOMENT_FILE_H
 

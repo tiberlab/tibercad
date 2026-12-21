@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmKQueue.h
+ * \brief Bounded scheduling of independent GPU K tasks.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_K_QUEUE_H
 #define TC_KPM_K_QUEUE_H
 #include "KpmTaskWorker.h"

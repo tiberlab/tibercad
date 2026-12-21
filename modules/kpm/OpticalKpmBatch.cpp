@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file OpticalKpmBatch.cpp
+ * \brief Batched CPU optical moment recurrences.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "KpmOpticalBatch.h"
 #include "KpmTiming.h"
 #include <algorithm>

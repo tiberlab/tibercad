@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmCacheStorage.h
+ * \brief Indexed cache journals, checkpoints and record recovery.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_CACHE_STORAGE_H
 #define TC_KPM_CACHE_STORAGE_H
 

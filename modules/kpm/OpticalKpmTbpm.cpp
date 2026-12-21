@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file OpticalKpmTbpm.cpp
+ * \brief CPU bridge for time-propagation optical calculations.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "KpmTbpmCore.h"
 #include "KpmOccupation.h"
 #include "KpmTiming.h"

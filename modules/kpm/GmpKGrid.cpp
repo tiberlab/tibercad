@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file GmpKGrid.cpp
+ * \brief Generalized Monkhorst-Pack grids and symmetry reduction.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "GmpKGrid.h"
 
 #include <algorithm>

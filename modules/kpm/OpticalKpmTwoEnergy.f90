@@ -15,6 +15,11 @@
 ! You should have received a copy of the GNU General Public License
 ! along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
 
+!> \file OpticalKpmTwoEnergy.f90
+!! \brief CPU contraction of two-energy optical moments.
+!!
+!! \note Internal to the kpm module; not part of the public tiberCAD API.
+
 ! Two-energy CPU bin contraction and bounded-memory streaming helpers.
 ! Shared probe recurrences and moment contractions are in OpticalKpm.f90.
 

@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmTbpmCore.h
+ * \brief Shared CPU/CUDA time-propagation operations.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_TBPM_CORE_H
 #define TC_KPM_TBPM_CORE_H
 #include "KpmTbpmData.h"

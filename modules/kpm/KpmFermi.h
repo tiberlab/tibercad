@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmFermi.h
+ * \brief Stochastic charge-neutrality estimates of the Fermi level.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_FERMI_H
 #define TC_KPM_FERMI_H
 #include "KpmOptics.h"

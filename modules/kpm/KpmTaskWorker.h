@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmTaskWorker.h
+ * \brief Compute-only worker lifetime and task submission.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_TASK_WORKER_H
 #define TC_KPM_TASK_WORKER_H
 #include <condition_variable>

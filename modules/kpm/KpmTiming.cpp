@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmTiming.cpp
+ * \brief Profiling interfaces and aggregated KPM timing reports.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "KpmTiming.h"
 #include "KpmScalarCpu.h"
 #include "KpmSnapshot.h"

@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmParallelMoments.h
+ * \brief Scalar moment interfaces and MPI distribution.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_PARALLEL_MOMENTS_H
 #define TC_KPM_PARALLEL_MOMENTS_H
 #include <algorithm>

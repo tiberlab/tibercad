@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmObservables.cpp
+ * \brief Reconstruction of observables from KPM moments.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #include "Kpm.h"
 #include "KpmLdos.h"
 #include "KpmOptions.h"

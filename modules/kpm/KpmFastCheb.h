@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmFastCheb.h
+ * \brief FastCheb photon-energy contraction and transforms.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_FAST_CHEB_H
 #define TC_KPM_FAST_CHEB_H
 #include "KpmOccupation.h"

@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmScalarCpu.h
+ * \brief CPU scalar KPM kernels and runtime kernel selection.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_SCALAR_CPU_H
 #define TC_KPM_SCALAR_CPU_H
 #include <cstdint>

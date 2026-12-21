@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmLdos.h
+ * \brief File-backed accumulation of local spectral moments.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_LDOS_H
 #define TC_KPM_LDOS_H
 

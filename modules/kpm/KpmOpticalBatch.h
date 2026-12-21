@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmOpticalBatch.h
+ * \brief Cross-language descriptors for optical recurrence batches.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_OPTICAL_BATCH_H
 #define TC_KPM_OPTICAL_BATCH_H
 #include "KpmFastChebData.h"

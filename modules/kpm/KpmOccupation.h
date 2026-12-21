@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmOccupation.h
+ * \brief Occupation factors and spectral filter coefficients.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_OCCUPATION_H
 #define TC_KPM_OCCUPATION_H
 #include "KpmOptics.h"

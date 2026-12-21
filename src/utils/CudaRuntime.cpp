@@ -1,8 +1,6 @@
 /*
  * This file is part of tiberCAD.
  *
- * SPDX-License-Identifier: LGPL-3.0-or-later
- *
  * tiberCAD is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Lesser General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
@@ -15,6 +13,13 @@
  *
  * You should have received a copy of the GNU Lesser General Public License
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/*!
+ * \file CudaRuntime.cpp
+ * \brief Shared CUDA device selection without CUDA SDK types in the API.
+ *
+ * \note Implementation of the public CudaRuntime interface; not a public header.
  */
 
 #include "tibercad/utils/CudaRuntime.h"

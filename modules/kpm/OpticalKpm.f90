@@ -15,6 +15,11 @@
 ! You should have received a copy of the GNU General Public License
 ! along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
 
+!> \file OpticalKpm.f90
+!! \brief Optical Chebyshev recurrences and backend dispatch.
+!!
+!! \note Internal to the kpm module; not part of the public tiberCAD API.
+
 ! Short CSR rows fit in cache. Give each thread entire probe recurrences,
 ! avoiding an OpenMP team launch for every term of a long carrier filter.
 ! Keep native complex CSR accumulation in probe-private kernels. Forcing

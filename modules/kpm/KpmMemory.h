@@ -17,6 +17,13 @@
  * along with tiberCAD. If not, see <https://www.gnu.org/licenses/>.
  */
 
+/*!
+ * \file KpmMemory.h
+ * \brief Memory allowances and workspace accounting.
+ *
+ * \note Internal to the kpm module; not part of the public tiberCAD API.
+ */
+
 #ifndef TC_KPM_MEMORY_H
 #define TC_KPM_MEMORY_H
 #include <algorithm>
