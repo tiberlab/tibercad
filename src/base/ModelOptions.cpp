@@ -138,28 +138,6 @@ ModelOptions::set_option(const string& name, const vector<T>& value)
 }
 
 
-void
-ModelOptions::assign_value(const string& text, libMesh::RealVectorValue& value)
-{
-  Utils::extract_vector(text, value);
-}
-
-
-void
-ModelOptions::assign_value(const string& text, libMesh::Point& value)
-{
-  Utils::extract_vector(text, value);
-}
-
-
-void
-ModelOptions::assign_value(const string& text, libMesh::RealTensor& value)
-{
-  Utils::extract_tensor(text, value);
-}
-
-
-
 ModelOptions::OptionsMap::const_iterator
 ModelOptions::_find(const std::string& name) const
 {

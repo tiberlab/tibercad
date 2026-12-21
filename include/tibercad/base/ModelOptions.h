@@ -132,41 +132,6 @@ class ModelOptions
     template <typename T>
     void read_option(const std::string& name, T& value) const;
 
-    //! Convert a stored option to the type of the destination
-    template <typename T>
-    static void assign_value(const std::string& text, T& value)
-    {
-      value = Utils::convert<T>(text);
-    }
-
-    template <typename T>
-    static void assign_value(const std::string& text, std::vector<T>& value)
-    {
-      Utils::extract_vector(text, value);
-    }
-
-    template <typename T>
-    static void assign_value(const std::string& text, std::set<T>& value)
-    {
-      std::vector<T> entries;
-      Utils::extract_vector(text, entries);
-      value.insert(entries.begin(), entries.end());
-    }
-
-    template <typename T>
-    static void assign_value(const std::string& text, std::vector<std::vector<T>>& value)
-    {
-      std::vector<std::string> rows;
-      Utils::extract_vector(text, rows);
-      value.resize(rows.size());
-      for (size_t i = 0; i < rows.size(); ++i)
-        Utils::extract_vector(rows[i], value[i]);
-    }
-
-    static void assign_value(const std::string& text, libMesh::RealVectorValue& value);
-    static void assign_value(const std::string& text, libMesh::Point& value);
-    static void assign_value(const std::string& text, libMesh::RealTensor& value);
-
     //! Get an option which is a vector of values (of the same type)
     /*!
      * \param name the name of the option
@@ -226,7 +191,7 @@ class ModelOptions
     //! Set an option
     /*!
      * \param name the name of the option
-     * \param value the value to set/home/maufder/Work/TiberCAD/TransferToGit/include/base/common/ModelOptions.h
+     * \param value the value to set
      */
     template <typename T>
     void set_option(const std::string& name, const T& value);
@@ -530,7 +495,7 @@ ModelOptions::read_option(const std::string& name, T& value) const
 {
   const auto it = _find(name);
   if (it != _options.end())
-    assign_value(it->second, value);
+    Utils::convert(it->second, value);
 }
 
 

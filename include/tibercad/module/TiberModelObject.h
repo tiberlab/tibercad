@@ -467,7 +467,7 @@ TiberModelObject::read_const_option(const std::string& name, T& value) const
   std::string text;
   constexpr bool is_string = std::is_same_v<T, std::string>;
   if (find_input_value(name, text, false, is_string))
-    ModelOptions::assign_value(text, value);
+    Utils::convert(text, value);
   _effective_options.set_option(name, value);
   record_binding(name, "");
 }
@@ -481,7 +481,7 @@ TiberModelObject::read_const_option(const std::string& name, T& value,
   std::string text;
   constexpr bool is_string = std::is_same_v<T, std::string>;
   if (find_input_value(name, text, false, is_string))
-    ModelOptions::assign_value(text, value);
+    Utils::convert(text, value);
   else if (required || database.has_value(name))
     database.read_option(name, value, required);
   _effective_options.set_option(name, value);
@@ -528,7 +528,7 @@ TiberModelObject::read_bindable_scalar(const std::string& name, T& value,
   else
   {
     if (from_input)
-      ModelOptions::assign_value(text, value);
+      value = Utils::convert<T>(text);
     if (initializer)
       (*initializer)(value);
   }

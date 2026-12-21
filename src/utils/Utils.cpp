@@ -36,6 +36,8 @@
 #include "tibercad/base/RuntimeException.h"
 
 #include "libmesh/type_vector.h"
+#include "libmesh/vector_value.h"
+#include "libmesh/point.h"
 #include "libmesh/tensor_value.h"
 
 #include <cctype>
@@ -691,6 +693,28 @@ Utils::extract_vector(const string& input, vector<double>& vec)
         throw RuntimeException("'" + vs[i] + "' is invalid double range");
     }
   }
+}
+
+
+
+void
+Utils::convert(const string& text, libMesh::RealVectorValue& value)
+{
+  extract_vector(text, value);
+}
+
+
+void
+Utils::convert(const string& text, libMesh::Point& value)
+{
+  extract_vector(text, value);
+}
+
+
+void
+Utils::convert(const string& text, libMesh::RealTensor& value)
+{
+  extract_tensor(text, value);
 }
 
 

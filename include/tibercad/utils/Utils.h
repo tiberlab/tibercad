@@ -31,6 +31,7 @@
 
 #include <typeinfo>
 #include <string>
+#include <set>
 #include <vector>
 #include <cmath>
 #include <cstdlib>
@@ -38,6 +39,7 @@
 
 namespace libMesh
 {
+class Point;
 template <typename T> class VectorValue;
 template <typename T> class TypeVector;
 typedef VectorValue<double> RealVectorValue;
@@ -60,6 +62,42 @@ class Utils
     //! Convert from a string to another type
     template <typename T>
     static T convert(const std::string& val);
+
+    //! Convert text into an existing value, using the destination type's input syntax.
+    template <typename T>
+    static void convert(const std::string& text, T& value)
+    {
+      value = convert<T>(text);
+    }
+
+    template <typename T>
+    static void convert(const std::string& text, std::vector<T>& value)
+    {
+      extract_vector(text, value);
+    }
+
+    template <typename T>
+    static void convert(const std::string& text, std::set<T>& value)
+    {
+      std::vector<T> entries;
+      extract_vector(text, entries);
+      value.insert(entries.begin(), entries.end());
+    }
+
+    template <typename T>
+    static void convert(const std::string& text, std::vector<std::vector<T>>& value)
+    {
+      std::vector<std::string> rows;
+      extract_vector(text, rows);
+      value.resize(rows.size());
+      for (size_t i = 0; i < rows.size(); ++i)
+        extract_vector(rows[i], value[i]);
+    }
+
+    static void convert(const std::string& text, libMesh::RealVectorValue& value);
+    static void convert(const std::string& text, libMesh::Point& value);
+    static void convert(const std::string& text, libMesh::RealTensor& value);
+
 
     //! Extract a vector of type \c T from a string
     /*!
