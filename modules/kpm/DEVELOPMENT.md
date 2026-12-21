@@ -290,6 +290,54 @@ A descriptor change may require coordinated edits in a C++ header, Fortran
 declarations, CPU implementation and CUDA implementation. Check the explicit
 Makefile prerequisites as well as C++ includes.
 
+### ETB provider and legacy build boundary
+
+The ETB Makefile, UPTight wrapper template and ETB manual match main.
+The existing configured local wrapper was synchronized with the template
+without running configure. UPTight's own repository is unchanged.
+KPM's shared CUDA flags and host-compiler selection do not feed into that
+wrapper. Main's original error handling is also restored, including ignored
+recursive-build/copy errors; this is workflow compatibility, not evidence that
+a failed CUDA compilation now succeeds.
+
+The only ETB source extensions retained are the fixed-environment
+assemble_k_point() override, its scoped field-reuse flag, and automatic
+ownership of the optical format buffer. The override is called through the
+EigenvalueProblem API by KPM; ordinary ETB assembly retains its existing field
+updates. Removing the override would force the base implementation to
+reinitialize the provider at each K and lose the assembly-reuse optimization.
+
+### CUDA host compiler and system headers
+
+The shared CUDA rules explicitly pass -ccbin using tiberCAD's configured CC,
+including an SDK/MPI wrapper when one is configured. CUDA_HOST_COMPILER can
+select a different toolkit-compatible compiler executable or directory.
+An explicit -ccbin or --compiler-bindir in NVCCFLAGS or CUDA_COMPILE_OPTIONS
+takes priority, including the separated-argument forms; the default is not
+added a second time. Use a single executable/directory path, or a wrapper
+script when the host compiler needs additional command-line arguments.
+The effective flags, including host selection, are recorded in the existing
+CUDA build stamp, so a change invalidates the CUDA objects. These defaults
+apply only to modules declaring CUDA_SOURCES; UPTight retains its own rules.
+
+A matching host compiler is necessary but does not guarantee that an old CUDA
+toolkit supports the machine's glibc headers. For example, CUDA 11.4 errors
+about argument-taking __malloc__ attributes or conflicting sinpi/cospi
+exception specifications point to a toolkit/host-header compatibility problem.
+The UPTight log reporting these errors already contains -ccbin, and its
+lanczos_cuda.cu uses ordinary standard/CUDA includes. /usr/include is a normal
+source of glibc headers even for a compiler installed elsewhere; a compiler
+installation does not necessarily supply its own glibc/sysroot.
+
+Before changing includes, obtain the exact nvcc version, the compiler behind
+the SDK/MPI wrapper, its include search path/sysroot and the glibc header
+version on the failing machine. Select a mutually supported toolkit, host
+compiler and OS/sysroot. Do not mix individual libc headers from different
+installations or hide the conflict with attribute/function macros.
+The CUDA 11.4 support matrix and compiler options are documented at:
+https://docs.nvidia.com/cuda/archive/11.4.0/cuda-installation-guide-linux/index.html
+https://docs.nvidia.com/cuda/archive/11.4.0/cuda-compiler-driver-nvcc/index.html
+
 ## Caches and numerical invariants
 
 ### Storage contracts

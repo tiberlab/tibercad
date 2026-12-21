@@ -32,10 +32,10 @@ libuptight$(shared_libext) :  .$(ARCH)/UptWrapper$(obj-suffix) libuptight_$(ARCH
 .$(ARCH)/UptWrapper$(obj-suffix) : libuptight_$(ARCH).a 
 
 libuptight_$(ARCH).a: update
-	@set -e; echo "Compiling libuptight ..."; \
+	echo "Compiling libuptight ..."; \
 	cd uptight/src; \
-	CC='$(CC)' CXX='$(CXX)' FC='$(FC)' ./configure $(CUDACONF) $(MKLCONF) --with-subversion=$(SVN); \
-	$(MAKE) -C api libuptight;
+	CC=$(CC) CXX=$(CXX) FC=$(FC) ./configure $(CUDACONF) $(MKLCONF) --with-subversion=$(SVN); \
+	$(MAKE) -C api libuptight; 
 	@mv uptight/src/api/libuptight_$(ARCH).a .	
 	@cp uptight/src/api/fortran.h .
 	@cp uptight/src/api/uptight.h . 

@@ -52,7 +52,6 @@
 #include <map>
 #include <algorithm>
 #include <limits>
-#include <memory>
  
 #include "tibercad/module/TiberModule.h"
 

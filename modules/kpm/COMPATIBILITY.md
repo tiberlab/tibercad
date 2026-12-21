@@ -38,12 +38,13 @@ release, including the corresponding public-header version annotations.
 | --- | --- |
 | Make.common.in | Does not load Make.cuda globally, so CUDA_ARCHS/default-flag variables do not change legacy modules. Older SDKs without the helper can still build their old modules. |
 | Make.rules | New CUDA rules require an explicit CUDA_SOURCES consumer; missing helper errors are restricted to that path and skipped for cleaning. Existing C/C++/Fortran rules are unchanged. |
+| CUDA host compiler | Explicit CUDA consumers default to -ccbin using the configured CC. CUDA_HOST_COMPILER or an explicit host option can override it; the existing build stamp tracks effective flags. UPTight retains its own -ccbin policy. |
 | src/utils/Makefile | The added CudaRuntime dependency now follows Make.rules, so all remains the default goal; a clean utility build must not stop after one object. |
-| ETB/UPTight | The wrapper uses UPTight's own architecture defaults and existing configure arguments. It no longer calls tc_cuda_init, passes KPM architecture flags, or forces configuration-stamp clean rebuilds. |
+| ETB/UPTight | modules/etb/Makefile and libuptight/Makefile.in match main. Compiler propagation, configure invocation, update and library-copy recipes use main's original policy. No KPM CUDA defaults or automatic wrapper-regeneration rule are applied to ETB. |
 | build_module dependency parser | Collects every prerequisite token instead of discarding lines with two or more than three entries, preventing stale module objects after shared-header changes. |
-| Build errors | Dependency failures remain visible. Successful legacy builds do not need a new variable. Intentionally reusing artifacts after a failed dependency build is not treated as a supported compatibility guarantee. |
-| Cleaning | The ETB wrapper does not copy/install libuptight.so during cleanup goals. |
-| Direct ETB builds | In a configured source tree the wrapper Makefile is regenerated from its template when needed, even without a top-level make. SDK trees without config.status retain their existing wrapper. |
+| Build errors | ETB restores main's original handling, including ignored recursive-build/copy errors. This can leave an existing UPTight library in use after a failed rebuild; restoring that workflow does not establish that the CUDA compilation error is repaired. Other build rules retain their current error handling. |
+| Cleaning | ETB uses main's existing target and cleanup recipes without KPM-specific guards. |
+| Direct ETB builds | Wrapper generation follows main's configuration workflow. The added automatic config.status invocation from the ETB Makefile has been removed. |
 | SDK | Packaging includes Make.cuda and its compiler-query helper. Header collection exports the current include/tibercad tree, while retaining the historical manifest path for older layouts. |
 | Module registration | KPM is added to the normal module build list. No existing module is removed or renamed. |
 | Ignore files/submodules | The extra ignore rule covers a generated build stamp. Existing child-repository commit pointers were not changed by this cleanup. |
