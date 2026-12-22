@@ -116,6 +116,9 @@ BulkDOS::do_init(void)
       mass = std::pow(m_X_t * m_X_t * m_X_l, 1.0/3.0);
     }
 
+    // override DOS mass if provided
+    mass = read(conduction, "dos_mass", mass);
+
     read_const_option("varshni_a", varshni_a);
     read_const_option("varshni_b", varshni_b);
 
