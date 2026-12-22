@@ -328,9 +328,25 @@ Messages::hint(const string& msg, bool newline)
 }
 
 
+thread_local const Messages::ScopedInfoFilter* Messages::ScopedInfoFilter::_current = nullptr;
+
+Messages::ScopedInfoFilter::ScopedInfoFilter(Predicate suppress) noexcept
+  : _suppress(suppress), _previous(_current)
+{
+  _current = this;
+}
+
+Messages::ScopedInfoFilter::~ScopedInfoFilter() noexcept
+{
+  _current = _previous;
+}
+
 void
 Messages::info(const string& msg, bool newline)
 {
+  for (auto filter = ScopedInfoFilter::_current; filter != nullptr; filter = filter->_previous)
+    if (filter->_suppress != nullptr && filter->_suppress(msg))
+      return;
   if (_mpi_comm->rank() == _rank)
   {
     static bool contd = false;

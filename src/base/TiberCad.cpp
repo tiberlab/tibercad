@@ -27,6 +27,7 @@
 #include "tibercad/solver/slepc/EigenSolver.h"
 #include "tibercad/io/Database.h"
 #include "tibercad/utils/Utils.h"
+#include "tibercad/utils/CudaRuntime.h"
 #include "tibercad/io/Messages.h"
 #include "tibercad/base/InitFailedException.h"
 
@@ -35,6 +36,9 @@
 #include "libmesh/libmesh.h"
 #include "petscsys.h"
 #include "petscerror.h"
+
+#include <cstdlib>
+#include <exception>
 
 //#ifdef _WIN32
  #include "omp.h"
@@ -52,6 +56,11 @@ namespace
   char** __empty_argv = new char*[2];
   char __executable[] = "tibercad";
   char __option[] = "--node-major-dofs";
+  // A budget snapshot only: never restore it into other modules' OpenMP state.
+  // Thread-local storage also avoids applying an initial-thread budget to a
+  // different calling thread in library clients.
+  thread_local int omp_threads_before_libmesh = 0;
+  thread_local int omp_threads_after_libmesh = 0;
 }
 
 
@@ -177,6 +186,32 @@ TiberCad::git_hash(void)
 
 
 void
+TiberCad::prepare_parallel_environment(void)
+{
+  // Explicit library-client opt-in only. Normal startup retains the launcher
+  // environment, including CPU pinning and CUDA's original device ordering.
+  try
+  {
+    CudaRuntime::prepare_environment();
+  }
+  catch (const std::exception& error)
+  {
+    std::cerr << "TiberCAD: " << error.what() << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+}
+
+int
+TiberCad::openmp_thread_budget(void)
+{
+  const int current = omp_get_max_threads();
+  if (omp_threads_before_libmesh > 0 && current == omp_threads_after_libmesh)
+    return omp_threads_before_libmesh;
+  return current;
+}
+
+
+void
 TiberCad::init(const std::string& inputfile)
 {
   if (_is_initialized)
@@ -187,7 +222,7 @@ TiberCad::init(const std::string& inputfile)
   if (root != NULL)
     _tiberroot = std::string(root);
 
-  Messages::debug("Using TIBERCADROOT=" + std::string(root));
+  Messages::debug("Using TIBERCADROOT=" + _tiberroot);
 
   if (_tiberroot.size() != 0)
   {
@@ -216,12 +251,13 @@ TiberCad::init(const std::string& inputfile)
   __empty_argv[0] = __executable;
   __empty_argv[1] = __option;
 
-  // Note: it is the responsability of the user to define OMP_NUM_THREADS correctly
-  // in case of MPI parallel runs
-  int omp_procs = omp_get_max_threads();
-
-  // prepare libMesh
+  // Preserve the main-branch initialization and libMesh thread policy.
+  // In a serial libMesh build this may set OpenMP to one thread; do not undo
+  // that globally. KPM can use the saved budget inside its own solve scope.
+  const int omp_procs = omp_get_max_threads();
+  omp_threads_before_libmesh = omp_procs;
   _libmeshinit = new libMesh::LibMeshInit(__empty_argc, __empty_argv, _mpi_comm.get(), omp_procs);
+  omp_threads_after_libmesh = omp_get_max_threads();
 
   // do not pass all arguments to slepc
   __empty_argc = 1;
@@ -272,6 +308,8 @@ TiberCad::cleanup(void)
 
   // close libMesh and return
   delete _libmeshinit;
+  omp_threads_before_libmesh = 0;
+  omp_threads_after_libmesh = 0;
 
   _mpi_comm.clear();
 

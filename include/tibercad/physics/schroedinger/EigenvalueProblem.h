@@ -109,6 +109,18 @@ class EigenvalueProblem : public SimulationInterface
     //! public member to invoke matrix assembly from other modules
     void assemble(const ModelOptions& options = ModelOptions());
 
+    //! Assemble the Hamiltonian at one point of a fixed-environment k sweep.
+    /*!
+     * The caller guarantees unchanged structure, materials and environment
+     * throughout the sweep, and starts each new sweep with reuse_structure=false.
+     * Providers may override this method to reuse their initialization.
+     * The default implementation always sets the k point, reinitializes and
+     * assembles, so providers without a reuse implementation keep that path.
+     *
+     * \return true if existing initialization was reused, false otherwise.
+     */
+    virtual bool assemble_k_point(const Point& point, bool reuse_structure = false);
+
 
     //! Parse e model options for k-space specific stuff
     /*!

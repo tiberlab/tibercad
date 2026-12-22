@@ -63,6 +63,7 @@ ifeq ($(have_cuda),yes)
  CUDA_LDFLAGS = @CUDA_LIBS@
  LDFLAGS += $(CUDA_LDFLAGS)
  CUDA_INCLUDE = -I@CUDA_INCLUDEDIR@
+ CUDA_NVCC = @CUDA_DIR@/bin/nvcc
 endif
 
 ifeq ($(target_os), linux)

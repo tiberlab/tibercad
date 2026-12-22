@@ -103,6 +103,11 @@ wininstaller linuxinstaller deb tgz tbz: manual SHAREDLIBS
 
 
 sdk:
+	@mkdir -p SDK/tools
+	@cp $(srcdir)/Make.cuda SDK/Make.cuda
+	@cp $(srcdir)/tools/cuda_archs.sh SDK/tools/cuda_archs.sh
+	@mkdir -p SDK/tools/cuda_compat
+	@cp $(srcdir)/tools/cuda_compat/*.h SDK/tools/cuda_compat/
 	@mkdir -p SDK/etc
 	@cp share/modules.conf SDK/etc
 	@./collect_headers
@@ -126,7 +131,7 @@ $(srcdir)/configure: configure.ac aclocal.m4
 	cd '$(srcdir)' && autoconf
 
 
-Makefile: Makefile.in Make.common.in config.status
+Makefile: Makefile.in Make.common.in modules/etb/libuptight/Makefile.in config.status
 	./config.status
 
 aclocal.m4: acinclude.m4
