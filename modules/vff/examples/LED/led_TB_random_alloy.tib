@@ -1,0 +1,177 @@
+@define INCONT 0.25
+
+Device
+{
+
+  meshfile = led.msh
+  mesh_units = 1e-9
+
+  y-growth-direction = (1,0,-1,0)
+  z-growth-direction = (-1,2,-1,0)
+  x-growth-direction = (0,0,0,1)
+
+  material = GaN
+
+  # the non-intentional doping
+  Doping
+  {
+    density = 1e16
+    type =  donor
+    level = 0.025
+  }
+
+
+  Region well1
+  {
+    material = InGaN
+    x = INCONT
+  }
+ 
+  Region  qbarrierl
+  {
+  }
+   
+  Region  qbarriert
+  {
+  }
+  
+
+  Region  buffer
+  {
+    Doping
+    {
+      density = 1e19
+      type =  donor
+      level = 0.025
+    }
+  }
+
+  Region  buffer_q
+  {
+    Doping
+    {
+      density = 1e19
+      type =  donor
+      level = 0.025
+    }
+  }
+
+  Region  cap
+  {
+    Doping
+    {
+      density = 5e19
+      type =  acceptor
+      level = 0.17
+    }
+  }
+
+
+
+  Region  p+
+  {
+    Doping
+    {
+      density = 1e20
+      type =  acceptor
+      level = 0.17
+    }
+  }
+
+
+
+
+  Region  ebl
+  {
+    material = AlGaN
+    x = 0.15
+ 
+    # we put doping as traps in driftdiffusion block  
+  }
+
+  # for k-dot-p
+  Cluster quantum
+  {
+    regions = (well1, qbarrierl, qbarriert, buffer_q)
+  }
+
+  # for tight binding
+  Cluster atomistic
+  {
+    regions = (well1, qbarrierl, qbarriert)
+  }
+
+
+  Atomistic tb
+  {
+    reference_region = qbarrierl
+    regions = atomistic
+    passivation = no
+    print = (xyz)
+
+    random_alloy = true
+    
+    
+    # we can put here an optional seed to allow for repeatability and reload of results
+    #
+    # to repeat or extend calculations with the same random alloy configuration, just 
+    # set random_generator_seed to the value used in previous calculations
+    # Ex.: random_generator_seed = 1
+    # the variable MPI_DEV_KEY is useful when more than one device is calculated in parallel;
+    # each device (that is its random alloy configuration) can be identified by the value of MPI_DEV_KEY
+
+    random_generator_seed = MPI_DEV_KEY  # 1
+   
+
+    # supercell size should be at least 10 nm (100 Angstrom) for realistic calculations
+    #supercell_size_z = 100 
+    #supercell_size_y = 100 
+ 
+    cells_along_z = 4 # size in Angstrom
+    cells_along_y = 4  
+  }
+
+
+}
+
+
+
+Module vff
+{
+
+ regions = atomistic 
+ atomistic_structure = tb
+
+ # fixes first layer of atoms on x-plane,
+ # with a certain tolerance on x coordinate
+ boundary_conditions = substrate
+ substrate_plane = x
+ substrate_tol = 0.519
+
+ plot = (xyz, StrainCells)
+
+ Physics
+ {
+
+   keating automatic
+   {
+     use_four_wz_parameters = true
+   }
+ }
+}
+
+
+
+Simulation
+{  
+  
+  temperature = 300
+
+  solve = (vff) 
+
+  resultpath = output
+}
+
+
+
+
