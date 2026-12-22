@@ -108,7 +108,7 @@ $(call tc_cuda_init)
 $(CUDA_CONFIG_STAMP): tc-cuda-config-force
 	$(tc_cuda_write_stamp)
 
-$(CUDA_OBJECTS): $(CUDA_CONFIG_STAMP) Makefile $(topdir)/Make.cuda $(topdir)/tools/cuda_archs.sh $(topdir)/Make.common $(topdir)/Make.defs
+$(CUDA_OBJECTS): $(CUDA_CONFIG_STAMP) Makefile $(topdir)/Make.cuda $(topdir)/tools/cuda_archs.sh $(wildcard $(CUDA_COMPAT_DIR)/*.h) $(topdir)/Make.common $(topdir)/Make.defs
 
 .$(ARCH)/%$(obj-suffix): %.cu
 	@mkdir -p "$(@D)"
