@@ -887,3 +887,15 @@ References
    *Modeling electronic structure and transport properties of graphene with
    resonant scattering centers*, Phys. Rev. B **82**, 115448 (2010),
    doi:10.1103/PhysRevB.82.115448.
+
+Internal example and validation
+-------------------------------
+
+A complete dilute GaSb:N example is available in modules/kpm/examples/GaSbN.
+It demonstrates strain relaxation, total DOS, nitrogen LDOS and unfolding
+onto L-G-X. Its README explains execution, convergence and scalar-cache reuse.
+
+The modules/kpm/test directory contains a small GaAs validation against an
+independent LAPACK spectrum and DOS/LDOS reference files. It uses the
+standard test.conf/run_tests workflow; the larger example runs separately.
+Reference provenance and numerical checks are documented in its reference directory.

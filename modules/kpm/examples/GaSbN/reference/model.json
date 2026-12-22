@@ -1,0 +1,22 @@
+{
+  "source_case": "zb_GaSb:N, user-supplied local research input",
+  "nitrogen_fraction": 0.015625,
+  "alloy_seed": 9,
+  "primitive_supercell": [
+    4,
+    4,
+    4
+  ],
+  "relaxation": [
+    "elasticity",
+    "vff"
+  ],
+  "spin_orbit": true,
+  "parameter_sha256": {
+    "GaN.dat": "0c17c84b7300eb65f217c5ba47d9baf17aa3d4443133f2386629a37806a77504",
+    "GaN.etb": "b8cfda4638fef6592c39baaf20e95e1e3c841bcb8691006c0ca5b12fba28687a",
+    "GaNSb.dat": "3a9586f4b1f450cee0ea12137421a5daeb6c31fc23650b6dc79736c8e2de82a9",
+    "GaSb.dat": "b0bb1fe0c5142006c5f7d3901b1b8ae0d0d2d0ddc3c0eccd7a47d35722168cbc",
+    "GaSb.etb": "3ce375ca7ed2f60189180398f5a9eb0031d6c6ec994a4f04eb09274079532f1f"
+  }
+}

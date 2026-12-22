@@ -3574,7 +3574,8 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
          << "# moments " << _num_moments << (_colored_probes ? " minimum_probes " : " probes ")
          << _num_probes << " seed " << _seed
          << " k_points " << points.size() << '\n'
-         << "# Energy midpoint (eV)   Jackson DOS (states/eV)\n";
+         << "# Energy midpoint (eV)   Jackson DOS (states/eV)\n"
+         << "# Energy_eV Jackson_DOS\n";
   for (std::size_t j = 1; j < energies.size(); ++j)
   {
     const double width = energies[j] - energies[j - 1];
@@ -4473,6 +4474,13 @@ Kpm::solve_ldos(const std::vector<KPoint>& points, const std::vector<Tetrahedron
     for (const auto* method : (use_tetrahedra ? std::vector<const char*>{"J", "T"} : std::vector<const char*>{"J"}))
       for (const auto index : _ldos_atoms)
         output << ' ' << atoms[index].get_specie().get_string() << index + 1 << '(' << method << ')';
+    output << '\n';
+    // Match the standard TestSuite column-header convention. Keep the
+    // preceding columns marker for LDOS viewers.
+    output << "# E_eV";
+    for (const auto* method : (use_tetrahedra ? std::vector<const char*>{"J", "T"} : std::vector<const char*>{"J"}))
+      for (const auto index : _ldos_atoms)
+        output << ' ' << atoms[index].get_specie().get_string() << index + 1 << '_' << method;
     output << '\n';
     for (std::size_t e = 0; e < bins; ++e)
     {

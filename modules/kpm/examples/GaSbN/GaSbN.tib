@@ -1,0 +1,148 @@
+@define CONTENT 0.015625
+@define INDEX 9
+@define SEED 1.00
+
+Device
+{
+
+  meshfile = bulk.msh
+  mesh_units = 1e-9
+
+  x-growth-direction = (1, 0, 0)
+  y-growth-direction = (0, 1, 0)
+  z-growth-direction = (0, 0, 1)
+
+  Region bulk
+  {
+    material = GaNSb
+    x = CONTENT
+  }
+
+  Atomistic tb
+  {
+
+    reference_region = bulk
+    regions = bulk
+    passivation = no
+    periodicity = true
+    cells_along_y = 4
+    cells_along_z = 4
+    cells_along_x = 4
+    use_primitive_cell = true
+
+    print = (xyz)
+    random_alloy = true
+    random_generator_seed = INDEX
+    fix_mean_alloy_concentration = true
+    clustering = N
+    cluster_seeds = SEED
+
+  }
+
+}
+
+Module elasticity
+{
+ name = strain
+
+ mesh_deformation = true
+ shape_error = 1e-6
+ strain_atomistic_structure = tb
+
+ non_linear_strain = true
+
+ Physics
+ {
+  body_force lattice_mismatch
+  {
+   reference_material = bulk
+
+  }
+ }
+
+ Solver
+ {
+  preconditioner = lu
+
+ }
+
+}
+
+Module vff
+{
+
+ regions = bulk
+ atomistic_structure = tb
+
+ plot = xyz
+
+ Physics
+ {
+
+  keating automatic
+  {
+  }
+
+ }
+}
+
+Module empirical_tb
+{
+  regions = bulk
+  name = tb
+
+  atomistic_structure = tb
+  Harrison_scaling = true
+
+  relativistic = true
+  sparse_format = full
+  add_band_shifts = false
+}
+
+Module kpm
+{
+  name = kpm
+  hamiltonian = tb
+  atomistic_structure = tb
+  plot = (dos, ldos, spectral_function)
+  guess_midgap_energy = 0.15
+  k-sampling { number_of_elements = (2, 2, 2) }
+  Solver
+  {
+    backend = cpu
+    spectral_bounds = gershgorin
+    num_moments = 2048
+    num_random_vectors = 8
+    seed = 19
+  }
+  DOS
+  {
+    energy_window = (-1.5, 1.5)
+    num_energy_points = 601
+    tetrahedron = true
+  }
+  LDOS { atom_list = N }
+  Dispersion
+  {
+    k-path = L-G-X
+    number_of_nodes = (9, 9)
+    optimize_unfolding_nodes = true
+    unfold_to = bulk
+    energy_window = (-1.5, 1.5)
+    num_energy_points = 601
+  }
+  cache
+  {
+    save_cache = overwrite
+    # To reuse moments later, use save_cache = append and:
+    # load_cache_from = output/kpm_cache.bin
+  }
+}
+Simulation
+{
+  searchpath = materials
+  solve = (strain, vff, kpm)
+  resultpath = output
+  output_format = grace
+  verbose = 0
+}

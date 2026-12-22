@@ -1,0 +1,90 @@
+# GaAs primitive cell: independent LAPACK reference and KPM.
+Device
+{
+  meshfile = bulk.msh
+  mesh_units = 1e-9
+  x-growth-direction = (1, 0, 0)
+  y-growth-direction = (0, 1, 0)
+  z-growth-direction = (0, 0, 1)
+  material = GaAs
+  Region bulk
+  {
+  }
+  Atomistic atoms
+  {
+    reference_region = bulk
+    regions = bulk
+    passivation = false
+    periodicity = true
+    use_primitive_cell = true
+    cells_along_x = 1
+    cells_along_y = 1
+    cells_along_z = 1
+    print = xyz
+  }
+}
+Module empirical_tb
+{
+  name = exact
+  regions = bulk
+  atomistic_structure = atoms
+  relativistic = true
+  Harrison_scaling = false
+  add_band_shifts = false
+  sparse_format = full
+  plot = tbstates
+  Solver
+  {
+    solver = lapack
+    guess_valence = 0
+    guess_conduction = 0
+    num_valence_eigenvalues = 8
+    num_conduction_eigenvalues = 32
+  }
+}
+Module empirical_tb
+{
+  name = provider
+  regions = bulk
+  atomistic_structure = atoms
+  relativistic = true
+  Harrison_scaling = false
+  add_band_shifts = false
+  sparse_format = full
+}
+Module kpm
+{
+  name = kpm
+  hamiltonian = provider
+  atomistic_structure = atoms
+  plot = (dos, ldos)
+  k-sampling
+  {
+    method = gmp
+    min_total_kpoints = 1
+    shift = gamma
+    symmetry = none
+  }
+  Solver
+  {
+    backend = cpu
+    num_moments = 2048
+    num_random_vectors = 8
+    seed = 19
+  }
+  DOS
+  {
+    num_energy_points = 8001
+    tetrahedron = false
+  }
+  LDOS
+  {
+    atom_list = (Ga, As)
+  }
+}
+Simulation
+{
+  solve = (exact, kpm)
+  resultpath = output
+  output_format = grace
+}

@@ -87,7 +87,7 @@ doc:
 run_tests:
 	@git submodule update --init --depth 1
 	@if test -d testsuite; then \
-	 cd testsuite && ./run_tests -t all -v -i ; \
+	 cd testsuite && ./run_tests -t all,../modules/kpm/test -v -i ; \
 	fi
 
 
