@@ -113,7 +113,22 @@ Physics
 
 
 
-The Physics section of the input file is used to allow the definition of a **custom** bond stretching parameter :math:`\alpha` and a **custom** bond bending parameter :math:`\beta` through special blocks **keating** with the type *user*. As a default, all these parameters are calculated internally. An example of custom parameters is ::
+Keating models read ``a``, ``c``, and ``u`` from the material's ``lattice``
+section, according to the crystal structure. The same keys can override
+the reference bond geometry in the input block.
+
+The ``automatic`` model reads force constants from the material's ``keating``
+section and applies input overrides. If coefficients are missing, it
+estimates them from the ``elasticity`` section. Use ``parameter_set`` to select
+the elastic constants used for the fit.
+
+The ``user`` model reads force constants from the material's ``keating`` section
+and applies input overrides. Here ``parameter_set`` selects a Keating parameter
+set. Use ``alpha`` and ``beta`` for shared values in N/m. For wurtzite,
+``alpha_0``, ``alpha_1``, ``beta_0``, and ``beta_1`` provide directional
+values. A matching ``component`` block can override individual coefficients.
+
+The following input sets force constants by material::
 
   Physics
   {

@@ -46,18 +46,6 @@ protected:
 
   UserKeating(const ModelOptions& options);
 
-private:
-
-  void assign_alpha(void);
-
-  void assign_beta(void);
-
-  //! Parse parent material parameters. To be used if the models belongs to an alloy
-  void assign_alpha_parents(void);
-
-  void assign_beta_parents(void);
-
-
 };
 
 

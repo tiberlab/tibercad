@@ -73,22 +73,6 @@ private:
       libMesh::DenseVector<double>& residual,
       libMesh::DenseMatrix<double>& gradients);
 
-  //! Get needed information from material database
-  /*
-   * If alpha and beta are found here, then they will be used.
-   * Otherwise they will be calculated from the stiffness constant.
-   * Note that the first method is not safe for alloys, as the stiffness
-   * constant follow Vegard law while alpha and beta don't.
-   */
-  void parse_zb_database(void);
-
-  //! Get needed information from material database
-  /*
-   * If alpha and beta are found here, then they will be used.
-   * Calculation from stiffness constants is still not supported for wurtzite.
-   */
-  void parse_wz_database(void);
-
   double _c11;
   double _c12;
   double _c44;

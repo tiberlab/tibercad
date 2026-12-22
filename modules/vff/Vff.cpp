@@ -51,8 +51,12 @@ Vff::Options::Options(void)
 : boundary_conditions("free_standing"),
   substrate_plane("z"),
   substrate_tol(1.0),
+  substrate_updown(false),
+  sigma(2.0),
+  cutoff(1e-4),
+  method("cg"),
   absolute_tolerance(1e-3),
-  method("cg")
+  print_lev(1)
 {
 }
 
@@ -80,23 +84,19 @@ Vff::create_bulk_model(const ModelOptions& options,
 void
 Vff::parse_options()
 {
-  const ModelOptions& opts = get_options();
   Options& myopts = get_my_options();
 
-   myopts.boundary_conditions = opts.get_option("boundary_conditions", "free_standing");
-   myopts.substrate_plane = opts.get_option("substrate_plane", "z");
-   myopts.substrate_tol = opts.get_option("substrate_tol", 1.0);
-   myopts.substrate_updown = opts.get_option("substrate_updown", false);
+  read_const_option("boundary_conditions", myopts.boundary_conditions);
+  read_const_option("substrate_plane", myopts.substrate_plane);
+  read_const_option("substrate_tol", myopts.substrate_tol);
+  read_const_option("substrate_updown", myopts.substrate_updown);
+  read_const_option("sigma", myopts.sigma);
+  read_const_option("cutoff", myopts.cutoff);
 
-   myopts.sigma = opts.get_option("sigma",2.0);
-   myopts.cutoff = opts.get_option("cutoff",1e-4);
-
-   //Solver options
-   myopts.method = get_solver_options().get_option("method", "cg");
-   myopts.absolute_tolerance = get_solver_options().get_option("absolute_tolerance", 1e-3);
-   myopts.print_lev = get_solver_options().get_option("print_level", 1);
-
-   
+  const auto& solver = get_solver_options();
+  solver.read_option("method", myopts.method);
+  solver.read_option("absolute_tolerance", myopts.absolute_tolerance);
+  solver.read_option("print_level", myopts.print_lev);
 }
 
 void

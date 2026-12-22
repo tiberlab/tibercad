@@ -36,9 +36,8 @@ using namespace std;
 void
 Keating::do_init(void)
 {
-  const Database& db = get_database();
-  db.set_section("lattice");
-  _a = db.get("a", 0.0, true);
+  const auto db = get_database().for_section("lattice");
+  read_const_option("a", _a, db, true);
   if (get_material()->get_structure() == "zb")
     {
       double d = _a * (sqrt(3.0) / 4.0) * 10.0;
@@ -48,8 +47,8 @@ Keating::do_init(void)
     }
   if (get_material()->get_structure() == "wz")
     {
-      _c = db.get("c", 0.0, true);
-      _u = db.get("u", 0.0, true);
+      read_const_option("c", _c, db, true);
+      read_const_option("u", _u, db, true);
 
       _d_1 = _c * _u * 10.0;
       double v = 1.0 - 2.0 * _u;
@@ -65,7 +64,33 @@ Keating::do_init(void)
 }
 
 
-
+void
+Keating::read_force_constants(const Database& db)
+{
+  const auto& structure = get_material()->get_structure();
+  const auto read_pair = [&](const string& name, double& first, double& second)
+  {
+    double shared = 0.0;
+    read_const_option(name, shared, db);
+    first = second = shared;
+    if (structure == "wz")
+    {
+      // A shared input value overrides directional defaults from the database.
+      if (has_option(name))
+      {
+        read_const_option(name + "_0", first);
+        read_const_option(name + "_1", second);
+      }
+      else
+      {
+        read_const_option(name + "_0", first, db);
+        read_const_option(name + "_1", second, db);
+      }
+    }
+  };
+  read_pair("alpha", _alpha_0, _alpha_1);
+  read_pair("beta", _beta_0, _beta_1);
+}
 
 void
 Keating::do_print_info(void)

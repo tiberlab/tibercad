@@ -77,12 +77,6 @@ protected:
   //! Constructor
   VffModel(const ModelOptions& options);
 
-  //! Read database
-  void read_database(void);
-
-  //! Initialize
-  virtual void do_init(void);
-
   //virtual void prepare_submodels(void);
   virtual void do_print_info(void);
 

@@ -53,20 +53,6 @@ VffModel::prepare_submodels(void)
 
 }
 
-void
-VffModel::read_database( )
-{
-
-}
-
-void
-VffModel::do_init( )
-{
-  //NOTE: in database the lattice constant is in nm and the stiffness constants
-  //are in GPa, therefore alpha and beta are in N/m without unit conversion
-  //The reference distance must be in A, as atomic distances are evaluated in Amstrong
-}
-
 
 double
 VffModel::get_alpha(const Atom& atm1, const Atom& atm2) const

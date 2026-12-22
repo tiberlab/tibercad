@@ -68,7 +68,10 @@ class TC_DLEXPORT Keating : public PhysicalModel
   protected:
 
     //! Init operation common to all derived classes
-    void do_init(void);
+    void do_init(void) override;
+
+    //! Resolve force constants from the material and input.
+    void read_force_constants(const Database& db);
 
 
     double get_a(void) { return _a; }

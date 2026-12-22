@@ -40,7 +40,7 @@ using namespace std;
 
 ThermalModel::ThermalModel(const ModelOptions& options)
   : PhysicalModel(options),
-    _tcm(NULL),
+    _tcm(nullptr),
     _kappa(0),
     _heat_source(0)
 {

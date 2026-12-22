@@ -54,7 +54,7 @@ MTModel::create(const Material* mat, const ModelOptions& options)
   string type("default");
   options.get_option("type", type);
 
-  MTModel* pm = NULL;
+  MTModel* pm = nullptr;
 
   if (type == "default")
     // we create the default model from explicit creation method

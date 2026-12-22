@@ -28,6 +28,7 @@
 #include "tibercad/io/Database.h"
 #include "tibercad/io/Messages.h"
 #include "tibercad/base/RuntimeException.h"
+#include "tibercad/base/InitFailedException.h"
 
 #include "tibercad/module/TiberModule.h"
 
@@ -148,42 +149,56 @@ AutomaticKeating::do_init(void)
 {
   Keating::do_init();
 
-  std::string warning1("Calculating keating parameters for alloy with Vegard's law. This is not safe.");
+  const auto& structure = get_material()->get_structure();
+  const bool wurtzite = structure == "wz";
+  if (!wurtzite && structure != "zb")
+    return;
 
-  if (get_material()->get_structure() == "zb")
+  const auto keating = get_database().for_section("keating");
+  read_force_constants(keating);
+
+  if (wurtzite)
   {
-    parse_zb_database();
-    if ((alpha_0() == 0.0) || (alpha_1() == 0.0))
-    {
-      //if (get_material()->is_alloy())
-      //  Messages::warning(warning1);
-      calculate_zb_alpha();
-    }
-    if ((beta_0() == 0.0) || (beta_1() == 0.0))
-    {
-      //if (get_material()->is_alloy())
-      //  Messages::warning(warning1);
-      calculate_zb_beta();
-    }
+    read_const_option("weights", _weights, keating);
+    read_const_option("use_four_wz_parameters", _use_four_wz_params, keating);
+    if (_weights.size() < 6)
+      throw InitFailedException("Keating weights require six values (C11, C12, C33, C13, C44, C66)");
   }
 
-  if (get_material()->get_structure() == "wz")
+  const bool fit_alpha = (alpha_0() == 0.0) || (alpha_1() == 0.0);
+  const bool fit_beta = (beta_0() == 0.0) || (beta_1() == 0.0);
+  if (!fit_alpha && !fit_beta)
   {
-    parse_wz_database();
-    get_option("weights", _weights);
-    _use_four_wz_params = get_option("use_four_wz_parameters", _use_four_wz_params);
-    if ((alpha_0() == 0.0) || (alpha_1() == 0.0) ||
-        (beta_0() == 0.0) || (beta_1() == 0.0))
-    {
-      //ostringstream os;
-      //os << "Using weights: " << _weights[0] << " " << _weights[1] << " " << _weights[2] << " "<<
-      //    _weights[3] << " " << _weights[4] << " " << _weights[5] <<
-      //    "  (C11 C12 C33 C13 C44 C66)";
-      //Messages::info(os.str());
-      calculate_wz_params();
-    }
+    if (has_option("parameter_set"))
+      get_database_section("elasticity");
+    return;
   }
 
+  const auto elasticity = get_database_section("elasticity");
+  // Combining lattice lengths in nm with elastic constants in GPa gives N/m.
+  read_const_option("C11", _c11, elasticity, true);
+  read_const_option("C12", _c12, elasticity, true);
+  if (wurtzite)
+  {
+    read_const_option("C33", _c33, elasticity, true);
+    read_const_option("C13", _c13, elasticity, true);
+    read_const_option("C44", _c44, elasticity, true);
+
+    const double supplied_alpha_0 = alpha_0();
+    const double supplied_alpha_1 = alpha_1();
+    const double supplied_beta_0 = beta_0();
+    const double supplied_beta_1 = beta_1();
+    calculate_wz_params();
+    if (supplied_alpha_0 != 0.0) alpha_0() = supplied_alpha_0;
+    if (supplied_alpha_1 != 0.0) alpha_1() = supplied_alpha_1;
+    if (supplied_beta_0 != 0.0) beta_0() = supplied_beta_0;
+    if (supplied_beta_1 != 0.0) beta_1() = supplied_beta_1;
+  }
+  else
+  {
+    if (fit_alpha) calculate_zb_alpha();
+    if (fit_beta) calculate_zb_beta();
+  }
 }
 
 
@@ -232,62 +247,6 @@ AutomaticKeating::do_print_info(void)
     Messages::info(os.str());
   }
 }
-
-void
-AutomaticKeating::parse_zb_database(void)
-{
-  double alpha, beta;
-  const Database& db = get_database();
-  db.set_section("keating");
-
-  alpha = db.get("alpha", 0.0, false);
-  alpha_0() = alpha;
-  alpha_1() = alpha;
-  beta = db.get("beta", 0.0, false);
-  beta_0() = beta;
-  beta_1() = beta;
-
-  db.set_section("elasticity");
-  _c11 = db.get("C11", 0.0, true);
-  _c12 = db.get("C12", 0.0, true);
-  _c44 = db.get("C44", 0.0, true);
-
-
-}
-
-
-void
-AutomaticKeating::parse_wz_database(void)
-{
-  double alpha, beta;
-  const Database& db = get_database();
-  db.set_section("keating");
-
-  alpha = db.get("alpha", 0.0, false);
-  alpha_0() = alpha;
-  alpha_1() = alpha;
-  beta = db.get("beta", 0.0, false);
-  beta_0() = beta;
-  beta_1() = beta;
-  alpha = db.get("alpha_0", 0.0, false);
-  alpha_0() = alpha;
-  alpha = db.get("alpha_1", 0.0, false);
-  alpha_1() = alpha;
-  beta = db.get("beta_0", 0.0, false);
-  beta_0() = beta;
-  beta = db.get("beta_1", 0.0, false);
-  beta_1() = beta;
-
-  db.set_section("elasticity");
-  _c11 = db.get("C11", 0.0, true);
-  _c12 = db.get("C12", 0.0, true);
-  _c44 = db.get("C44", 0.0, true);
-  _c13 = db.get("C13", 0.0, true);
-  _c33 = db.get("C33", 0.0, true);
-
-
-}
-
 
 void
 AutomaticKeating::calculate_wz_params(void)
