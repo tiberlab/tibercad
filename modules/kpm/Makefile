@@ -106,7 +106,7 @@ $(cxx_header_stamp): $(cxx_headers) module.conf Makefile $(topdir)/Make.common $
 	$(CXX) $(CXXFLAGS) -O3 -fopenmp $(core_cppflags) -c $< -o $@
 
 $(core): $(core_objects)
-	$(FC) $(FCFLAGS) -fopenmp $(core_link_flags) -o $@ $^ $(core_libs)
+	$(CXX) $(LDFLAGS) -fopenmp $(core_link_flags) -o $@ $^ $(core_libs)
 
 $(installed_core): $(core)
 	@mkdir -p $(dir $@)
