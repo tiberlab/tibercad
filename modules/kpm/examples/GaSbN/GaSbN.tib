@@ -140,7 +140,7 @@ Module kpm
 }
 Simulation
 {
-  searchpath = materials
+  searchpath = datafiles
   solve = (strain, vff, kpm)
   resultpath = output
   output_format = grace
