@@ -84,6 +84,7 @@ CPPFLAGS += $(NON_TIBER_INCLUDES)
 TC_GITREVISION='"$(shell git describe --always --tags --dirty | sed 's/^v//')"'
 TC_GITHASH='"$(shell git rev-parse HEAD)"'
 TC_GITMODIFIED='"$(shell git log -n 1 | grep Date | awk '{print $$3, $$4, $$5, $$6}' )"'
+TC_GITBRANCH='"$(shell git branch --show-current)"'
 TC_COMPDATE='"$(shell date +'%F')"'
 TC_COMPSYS='"$(shell uname -r -n -m  -o -v)"'
 
@@ -91,6 +92,7 @@ TC_COMPSYS='"$(shell uname -r -n -m  -o -v)"'
 CPPFLAGS += -DTC_REVISION=$(TC_GITREVISION)
 CPPFLAGS += -DTC_HASH=$(TC_GITHASH)
 CPPFLAGS += -DTC_MODIFIED=$(TC_GITMODIFIED)
+CPPFLAGS += -DTC_BRANCH=$(TC_GITBRANCH)
 CPPFLAGS += -DTC_COMPDATE=$(TC_COMPDATE)
 CPPFLAGS += -DTC_COMPSYS=$(TC_COMPSYS)
 

@@ -385,7 +385,7 @@ Control::setup_globals(const ModelOptions& opts)
   }
 
   ostringstream os;
-  os << "tiberCAD release " << TiberCad::version_string(true)
+  os << "tiberCAD " << TiberCad::version_string(true)
      << " (" << TiberCad::arch_string() << ")\n"
      << TiberCad::compilation_system();
   Messages::info(os.str());

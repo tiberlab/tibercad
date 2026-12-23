@@ -60,7 +60,7 @@ TiberCad::_filename_suffix;
 
 
 Control*
-TiberCad::_control = NULL;
+TiberCad::_control = nullptr;
 
 
 unsigned int
@@ -83,6 +83,9 @@ const std::string
 TiberCad::_git_modified = TC_MODIFIED;
 
 const std::string
+TiberCad::_git_branch = TC_BRANCH;
+
+const std::string
 TiberCad::_compilation_date = TC_COMPDATE;
 
 const std::string
@@ -94,7 +97,7 @@ TiberCad::_mpi_comm;
 
 
 TiberCad::TiberCad(MPI_Comm mpi_comm) :
-  _libmeshinit(NULL)
+  _libmeshinit(nullptr)
 {
   if (_object_counter > 0)
     throw InitFailedException("Only one TiberCAD instance may exist in a process!");
@@ -123,7 +126,7 @@ std::string
 TiberCad::version_string(bool include_compilation_date)
 {
   std::ostringstream os;
-  os << _git_revision;
+  os << _git_revision << " (" << _git_branch << ")";
   if (include_compilation_date)
     os << " compiled on " << _compilation_date;
 
@@ -175,6 +178,12 @@ TiberCad::git_hash(void)
 }
 
 
+const std::string&
+TiberCad::git_branch(void)
+{
+  return _git_branch;
+}
+
 
 void
 TiberCad::init(const std::string& inputfile)
@@ -184,7 +193,7 @@ TiberCad::init(const std::string& inputfile)
 
   // read TIBERCADROOT from environment
   char* root = getenv("TIBERCADROOT");
-  if (root != NULL)
+  if (root != nullptr)
     _tiberroot = std::string(root);
 
   Messages::debug("Using TIBERCADROOT=" + std::string(root));
@@ -207,7 +216,7 @@ TiberCad::init(const std::string& inputfile)
 #endif
 #endif
     char* modelpath = getenv("TIBERMODULEPATH");
-    if (modelpath != NULL)
+    if (modelpath != nullptr)
       DLLoader::prepend_to_library_path(modelpath);
   }
 
