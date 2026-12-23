@@ -41,6 +41,7 @@ valenceband {
 
   # (for now set it to the kp result)
   m_dos = 1.63813
+  #m_dos = 0.81
 }
 
 conductionband { # [3]
@@ -50,7 +51,7 @@ conductionband { # [3]
   m_X_t = 0.19
   m_X_l = 0.916
 
-  m_dos = 1.189
+  m_dos = 0.320972
 }
 
 bandgap { # [3]
