@@ -3524,6 +3524,60 @@ Kpm::energy_grid(const MomentCache& samples, bool spectral) const
   return energies;
 }
 
+namespace
+{
+void report_density_edges(const std::string& label, const std::vector<double>& energy,
+    const std::vector<double>& spectrum, double guess, double threshold)
+{
+  if (energy.size() < 3 || energy.size() != spectrum.size() ||
+      !(guess > energy.front() && guess < energy.back()))
+  {
+    Messages::warning("KPM " + label + " band-edge detection skipped: guess_midgap_energy must lie inside a sufficiently resolved energy grid.");
+    return;
+  }
+  const auto upper = std::upper_bound(energy.begin(), energy.end(), guess);
+  const auto right = static_cast<std::size_t>(upper - energy.begin());
+  const auto left = right - 1;
+  if (spectrum[left] > 0.0 && spectrum[right] > 0.0)
+  {
+    Messages::warning("KPM " + label + " band-edge detection skipped: DOS is nonzero at both energy samples bracketing guess_midgap_energy; the guess may not lie inside a gap.");
+    return;
+  }
+  double vb = -std::numeric_limits<double>::infinity();
+  double cb = std::numeric_limits<double>::infinity();
+  const double floor = threshold * std::max(0.0, *std::max_element(spectrum.begin(), spectrum.end()));
+  for (std::size_t begin = 1; begin + 1 < energy.size(); )
+  {
+    std::size_t end = begin;
+    while (end + 1 < energy.size() && spectrum[end + 1] == spectrum[begin]) ++end;
+    if (end + 1 < energy.size() && spectrum[begin] > 0.0 &&
+        spectrum[begin] > spectrum[begin - 1] && spectrum[end] > spectrum[end + 1])
+    {
+      std::size_t left = begin, right = end;
+      while (left > 0 && spectrum[left - 1] <= spectrum[left]) --left;
+      while (right + 1 < spectrum.size() && spectrum[right + 1] <= spectrum[right]) ++right;
+      if (spectrum[begin] - std::max(spectrum[left], spectrum[right]) > floor)
+      {
+        const double peak = 0.5 * (energy[begin] + energy[end]);
+        if (peak <= guess || (energy[begin] <= guess && guess <= energy[end])) vb = std::max(vb, peak);
+        if (peak >= guess || (energy[begin] <= guess && guess <= energy[end])) cb = std::min(cb, peak);
+      }
+    }
+    begin = end + 1;
+  }
+  if (!std::isfinite(vb) || !std::isfinite(cb))
+  {
+    Messages::warning("KPM " + label + " band-edge estimate incomplete: no significant interior peak on one or both sides of guess_midgap_energy.");
+    return;
+  }
+  std::ostringstream result;
+  result << std::setprecision(10) << "KPM " << label << " peak estimate: VBE = "
+         << vb << " eV, CBE = " << cb << " eV, gap = " << cb - vb
+         << " eV (sampled spectrum; k locations and gap type undetermined).";
+  Messages::info(result.str());
+}
+}
+
 void
 Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>& tetrahedra,
     const MomentCache& samples, const std::vector<double>& energies)
@@ -3581,6 +3635,18 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
     write_tetrahedron_dos(points, tetrahedra, samples, energies, idos_sum);
     Messages::info("KPM tetrahedron post-processing (s): " + std::to_string(elapsed_seconds(start)));
     return;
+  }
+
+  if (_detect_band_gap)
+  {
+    std::vector<double> centers, density;
+    for (std::size_t j = 1; j < energies.size(); ++j)
+    {
+      const double width = energies[j] - energies[j - 1];
+      centers.push_back(energies[j - 1] + 0.5 * width);
+      density.push_back(std::max(0.0, idos_sum[j] - idos_sum[j - 1]) / width);
+    }
+    report_density_edges("DOS (Jackson)", centers, density, _guess_midgap_energy, _band_edge_peak_threshold);
   }
 
   kpm::PhaseTimer file_time(kpm::ScalarFileOutput);
@@ -4059,6 +4125,17 @@ Kpm::write_tetrahedron_dos(const std::vector<KPoint>& points,
     tetrahedron_idos[i] += tail;
   }
 
+  if (_detect_band_gap)
+  {
+    std::vector<double> centers, density;
+    for (std::size_t j = 1; j < energies.size(); ++j)
+    {
+      const double width = energies[j] - energies[j - 1];
+      centers.push_back(energies[j - 1] + 0.5 * width);
+      density.push_back(std::max(0.0, tetrahedron_idos[j] - tetrahedron_idos[j - 1]) / width);
+    }
+    report_density_edges("DOS (tetrahedron)", centers, density, _guess_midgap_energy, _band_edge_peak_threshold);
+  }
   Messages::info("KPM tetrahedra integrated: " + std::to_string(tetrahedron_count));
   const auto filename = get_output_directory() + "/kpm_dos.dat";
   std::ofstream output(filename);
