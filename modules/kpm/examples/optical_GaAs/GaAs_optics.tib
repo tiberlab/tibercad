@@ -75,7 +75,7 @@ Module kpm
   }
 
   # Full periodic optical quadrature; independent of any Dispersion path.
-  k-sampling
+  k_integration
   {
     method = wedge
     number_of_elements = (4, 4, 4)

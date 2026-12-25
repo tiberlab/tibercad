@@ -106,7 +106,8 @@ Module kpm
   atomistic_structure = tb
   plot = (dos, ldos, spectral_function)
   guess_midgap_energy = 0.15
-  k-sampling { number_of_elements = (2, 2, 2) }
+  k_integration { method = wedge
+    number_of_elements = (2, 2, 2) }
   Solver
   {
     backend = cpu

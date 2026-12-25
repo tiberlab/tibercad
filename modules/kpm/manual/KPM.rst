@@ -94,7 +94,7 @@ The energies and sampling values are illustrative, not material defaults.
     name = spectrum
     hamiltonian = tb
 
-    k-sampling
+    k_integration
     {
       number_of_elements = (8, 8, 8)
     }
@@ -152,7 +152,7 @@ Choosing outputs
 
 Options belong to the case-sensitive blocks ``Solver``, ``DOS``, ``LDOS``,
 ``PDOS``, ``Occupation``, ``Charge``, ``GreenFunction`` and ``Dispersion``.
-The blocks ``k-sampling``, ``optics`` and ``cache`` use lower-case names.
+The blocks ``k_integration``, ``optics`` and ``cache`` use lower-case names.
 Optical accuracy and caching have their own ``Solver`` and ``cache`` blocks
 inside ``optics``.
 
@@ -163,12 +163,33 @@ DOS and related cell-averaged quantities require integration over reciprocal
 space. Periodic directions need a converged wave-vector mesh; nonperiodic
 directions do not. An isolated system is evaluated at the Gamma point.
 
-The default method is ``wedge``, which uses the provider's reciprocal-space
-mesh and symmetry description:
+If the module has no ``k_integration`` block, DOS and LDOS are evaluated
+only at Gamma, with unit integration weight. To select this explicitly::
+
+  k_integration
+  {
+    gamma_point_calculation = true
+  }
+
+When true, all other entries in this block are ignored. When the block
+is present, ``gamma_point_calculation`` defaults to false and reciprocal-space
+integration is enabled. Spectral functions continue to use their
+``Dispersion`` path. Gamma-only calculations do not use tetrahedra.
+
+An integration block must explicitly specify its method and the parameters
+needed to construct the grid. An empty or incomplete block is an error;
+KPM does not supply a default grid. For ``wedge``, provide
+``number_of_elements``; for ``gmp``, provide a positive ``min_distance``
+or ``min_total_kpoints``. These entries belong inside ``k_integration``.
+The ``iai`` method also requires ``number_of_elements`` for its accompanying
+fixed grid.
+
+The ``wedge`` method uses the provider's reciprocal-space mesh and symmetry
+description:
 
 ::
 
-  k-sampling
+  k_integration
   {
     method = wedge
     number_of_elements = (8, 8, 8)
@@ -183,7 +204,7 @@ provides a generalized Monkhorst-Pack grid [KPMGmp]_:
 
 ::
 
-  k-sampling
+  k_integration
   {
     method = gmp
     min_total_kpoints = 64
@@ -573,7 +594,7 @@ where the photon response needs it [KPMIAI]_:
   {
     # Electronic and photon windows are specified here as above.
 
-    k-sampling
+    k_integration
     {
       method = iai
       refinement_target = band_edge

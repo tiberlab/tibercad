@@ -844,7 +844,7 @@ const ModelOptions&
 Kpm::sampling_options() const
 {
   const auto& options = get_options();
-  if (const auto* sampling = kpm::option_block(options, "k-sampling"))
+  if (const auto* sampling = kpm::option_block(options, "k_integration"))
     return *sampling;
   return options;
 }
@@ -880,24 +880,33 @@ Kpm::do_init()
   const auto cache = kpm::grouped_options(options, "cache", {"save_cache", "load_cache_from"});
   kpm::option_block(options, "LDOS");
   kpm::option_block(options, "optics");
-  const auto& sampling = sampling_options();
+  const auto* integration_options = kpm::option_block(options, "k_integration");
+  _gamma_point_calculation = !integration_options ||
+      integration_options->get_option("gamma_point_calculation", false);
+  const ModelOptions ignored_sampling;
+  const auto& sampling = _gamma_point_calculation ? ignored_sampling : sampling_options();
   const auto* path_options = kpm::option_block(options, "Dispersion");
   if (!path_options) path_options = kpm::option_block(sampling, "Dispersion");
   const auto dispersion = kpm::inherited_options(options, path_options, {
       "energy_window", "num_energy_points", "band_edge_peak_threshold"});
   const auto sampling_option = [&](const std::string& key, const auto& fallback)
   {
-    return sampling.find_option(key) ? sampling.get_option(key, fallback) : get_option(key, fallback);
+    return _gamma_point_calculation ? get_option(key, fallback) :
+        (sampling.find_option(key) ? sampling.get_option(key, fallback) : get_option(key, fallback));
   };
   const auto has_sampling_option = [&](const std::string& key)
   {
     return sampling.find_option(key) || get_options().find_option(key);
   };
 
-  const auto method = get_options().has_submodel("k-sampling") ?
+  if (!_gamma_point_calculation && !sampling.find_option("method"))
+    throw InitFailedException("KPM k_integration requires an explicit method and grid parameters. "
+        "Set method = wedge with number_of_elements, or method = gmp with "
+        "min_distance or min_total_kpoints. For Gamma only, set gamma_point_calculation = true.");
+  const auto method = !_gamma_point_calculation && get_options().has_submodel("k_integration") ?
       sampling.get_option("method", std::string("wedge")) : std::string("wedge");
   if (method != "wedge" && method != "gmp" && method != "iai")
-    throw InitFailedException("KPM k-sampling method must be 'wedge', 'gmp' or 'iai' (optical photon spectra).");
+    throw InitFailedException("KPM k_integration method must be 'wedge', 'gmp' or 'iai' (optical photon spectra).");
   // Module-level IAI selects optical quadrature. Other observables and the
   // automatic-Fermi prepass retain the configured fixed wedge/periodic grid.
   _gmp_sampling = method == "gmp";
@@ -908,7 +917,9 @@ Kpm::do_init()
     if (has_sampling_option("number_of_elements"))
       throw InitFailedException("KPM GMP uses min_distance and min_total_kpoints. "
           "Use method = wedge for number_of_elements.");
-    if (!sampling.find_option("min_distance") && !sampling.find_option("min_total_kpoints"))
+    if ((!sampling.find_option("min_distance") ||
+         sampling.get_option("min_distance", 0.0) <= 0.0) &&
+        !sampling.find_option("min_total_kpoints"))
       throw InitFailedException("Set min_distance or min_total_kpoints for KPM GMP.");
     _gmp_options.min_distance = sampling.get_option("min_distance", 0.0);
     _gmp_options.min_total_kpoints = sampling.get_option("min_total_kpoints", 1);
@@ -1019,7 +1030,7 @@ Kpm::do_init()
   if (get_options().find_option("energy_min") || get_options().find_option("energy_max"))
     throw InitFailedException("Use KPM energy_window = (E_min, E_max) for the energy limits.");
   if (has_sampling_option("k_points_file"))
-    throw InitFailedException("KPM builds its k-grid from the k-sampling options.");
+    throw InitFailedException("KPM builds its k-grid from the k_integration options.");
 
   const auto read_grid = [](const ModelOptions& input, const std::string& scope)
   {
@@ -1073,7 +1084,7 @@ Kpm::do_init()
   const bool tetrahedron = density_options && density_options->find_option("tetrahedron") ?
       density_options->get_option("tetrahedron", false) :
       sampling_option("tetrahedron", tetrahedron_default);
-  _use_tetrahedra = (_compute_dos || _compute_ldos) && tetrahedron;
+  _use_tetrahedra = !_gamma_point_calculation && (_compute_dos || _compute_ldos) && tetrahedron;
   if (_use_tetrahedra)
   {
 
@@ -1087,13 +1098,16 @@ Kpm::do_init()
 
   _atomistic_name = sampling_option("atomistic_structure", std::string());
   if (has_sampling_option("k_grid_density"))
-    throw InitFailedException("KPM: use k-sampling options in place of k_grid_density.");
+    throw InitFailedException("KPM: use k_integration options in place of k_grid_density.");
 
-  if (!_gmp_sampling)
+  if (!_gamma_point_calculation && !_gmp_sampling)
   {
-    std::vector<int> divisions{4, 4, 4};
-    const auto& division_options = sampling.find_option("number_of_elements") ? sampling : get_options();
-    division_options.get_option("number_of_elements", divisions);
+    if (!sampling.find_option("number_of_elements"))
+      throw InitFailedException("KPM k_integration requires number_of_elements = (nx, ny, nz) "
+          "for method = wedge or the fixed grid accompanying method = iai. "
+          "Supply three positive integers, or set gamma_point_calculation = true.");
+    std::vector<int> divisions;
+    sampling.get_option("number_of_elements", divisions);
     if (divisions.size() != 3 || std::any_of(divisions.begin(), divisions.end(),
         [](int count) { return count <= 0; }))
       throw InitFailedException("KPM number_of_elements requires three positive integers.");
@@ -1324,6 +1338,11 @@ std::vector<Kpm::KPoint>
 Kpm::build_k_grid(std::vector<Tetrahedron>& tetrahedra, bool atom_resolved,
     const std::string& resolved_output)
 {
+  if (_gamma_point_calculation)
+  {
+    tetrahedra.clear();
+    return {{libMesh::Point(), libMesh::Point(), 1.0}};
+  }
   const bool use_tetrahedra = _use_tetrahedra && resolved_output != "optics" && resolved_output != "population";
   const std::string resolved_label = resolved_output == "ldos" ? "LDOS" : resolved_output;
   if (_gmp_sampling)

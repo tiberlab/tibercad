@@ -855,9 +855,9 @@ void Kpm::init_optics()
         "Rebuild the complete kpm module using its Makefile (make -C modules/kpm). "
         "If invoking build_module directly, remove stale kpm C++ objects first.");
   if(!(_plot_optical_transitions || _plot_optical_absorption || _plot_spontaneous_emission || _plot_optical_gain)) {
-    const auto* sampling=kpm::option_block(get_options(),"k-sampling");
-    if(sampling && sampling->get_option("method",std::string("wedge"))=="iai")
-      throw InitFailedException("KPM k-sampling.method = iai requires an optical photon output. Use wedge or gmp for other observables.");
+    const auto* sampling=kpm::option_block(get_options(),"k_integration");
+    if(!_gamma_point_calculation && sampling && sampling->get_option("method",std::string("wedge"))=="iai")
+      throw InitFailedException("KPM k_integration.method = iai requires an optical photon output. Use wedge or gmp for other observables.");
     return;
   }
   if(!get_options().has_submodel("optics"))throw InitFailedException("KPM optical outputs require an optics block.");
@@ -869,19 +869,19 @@ void Kpm::init_optics()
       "fermi_num_random_vectors", "fermi_max_lanczos_steps", "fermi_tolerance",
       "fermi_density_tolerance", "tbpm_broadening_eV", "tbpm_time_step_fs"});
   const auto cache=kpm::grouped_options(input, "cache", {"save_cache", "load_cache_from"});
-  // Accept IAI at module scope as well as in optics.k-sampling. Import only
+  // Accept IAI at module scope as well as in optics.k_integration. Import only
   // its optical controls; wedge/GMP methods belong to the fixed grid.
-  // Explicit optics.k-sampling entries override the module-level IAI defaults.
-  const auto* module_sampling=kpm::option_block(get_options(),"k-sampling");
+  // Explicit optics.k_integration entries override the module-level IAI defaults.
+  const auto* module_sampling=kpm::option_block(get_options(),"k_integration");
   const ModelOptions empty_sampling;
-  const bool module_iai=module_sampling &&
+  const bool module_iai=!_gamma_point_calculation && module_sampling &&
       module_sampling->get_option("method",std::string("wedge"))=="iai";
   const auto sampling=kpm::inherited_options(module_iai?*module_sampling:empty_sampling,
-      kpm::option_block(input,"k-sampling"),
+      _gamma_point_calculation ? nullptr : kpm::option_block(input,"k_integration"),
       {"method","relative_tolerance","max_k_points","max_depth","refinement_target"});
   const auto sampling_method=sampling.get_option("method",std::string("fixed"));
   if(sampling_method!="fixed" && sampling_method!="iai")
-    throw InitFailedException("optics.k-sampling.method must be fixed or iai.");
+    throw InitFailedException("optics.k_integration.method must be fixed or iai.");
   _optics.adaptive_k=sampling_method=="iai";
   _optics.k_tolerance=sampling.get_option("relative_tolerance",0.02);
   _optics.k_max_points=sampling.get_option("max_k_points",4096);
@@ -889,7 +889,7 @@ void Kpm::init_optics()
   _optics.k_refinement_target=sampling.get_option("refinement_target",
       std::string((_plot_optical_absorption || _plot_optical_gain)?"band_edge":"all"));
   if(_optics.k_refinement_target!="band_edge" && _optics.k_refinement_target!="all")
-    throw InitFailedException("optics.k-sampling.refinement_target must be band_edge or all.");
+    throw InitFailedException("optics.k_integration.refinement_target must be band_edge or all.");
   if(_optics.adaptive_k && _optics.k_refinement_target=="band_edge" &&
       !(_plot_optical_absorption || _plot_optical_gain))
     throw InitFailedException("IAI band_edge refinement requires optical_absorption or optical_gain.");
@@ -898,7 +898,7 @@ void Kpm::init_optics()
       _optics.k_max_depth<1 || _optics.k_max_depth>24)
     throw InitFailedException("Invalid optical IAI tolerance/work limits: tolerance in [1e-8,1), max_k_points >= 343, max_depth in [1,24].");
   if(_optics.adaptive_k && _plot_optical_transitions)
-    throw InitFailedException("Optical IAI currently integrates photon spectra. Use fixed k-sampling for optical_transitions.");
+    throw InitFailedException("Optical IAI currently integrates photon spectra. Use fixed k_integration for optical_transitions.");
   const auto read_window=[&](const std::string& name,std::array<double,2>& target){
     std::vector<double> v;input.get_option(name,v);
     if(v.size()!=2 || !std::isfinite(v[0]) || !std::isfinite(v[1]) || v[0]>=v[1])
@@ -931,7 +931,7 @@ void Kpm::init_optics()
   if((_optics.method=="fastcheb" || _optics.method=="tbpm") && _plot_optical_transitions)
     throw InitFailedException("fastcheb/tbpm compute photon spectra. Use method=two_energy for optical_transitions.");
   if(_optics.method=="tbpm" && _optics.adaptive_k)
-    throw InitFailedException("method=tbpm currently requires fixed optical k-sampling; use optics.k-sampling.method = fixed.");
+    throw InitFailedException("method=tbpm currently requires fixed optical k_integration; use optics.k_integration.method = fixed.");
   _optics.tbpm_broadening=solver.get_option("tbpm_broadening_eV",0.0);
   _optics.tbpm_time_step=solver.get_option("tbpm_time_step_fs",0.0);
   if(!std::isfinite(_optics.tbpm_broadening) || _optics.tbpm_broadening<0 ||
@@ -1107,7 +1107,7 @@ void Kpm::solve_optics()
     const double factor=20*pi/(cell[0]*cell[1].cross(cell[2])); // angstrom -> nm^-1
     reciprocal={cell[1].cross(cell[2])*factor,cell[2].cross(cell[0])*factor,cell[0].cross(cell[1])*factor};
     on_root([&]{
-      Messages::info("KPM optics k-sampling: experimental nested IAI, embedded G3/K7; persistent global refinement; common probes; broadened auxiliary spectra.");
+      Messages::info("KPM optics k_integration: experimental nested IAI, embedded G3/K7; persistent global refinement; common probes; broadened auxiliary spectra.");
       Messages::info("KPM IAI tolerance controls k quadrature of the finite-M, finite-probe spectra; converge moments, probes and energy bins separately.");
       Messages::info("KPM IAI refinement target: "+o.k_refinement_target+
           "; live spectra: *_live.dat; progress: kpm_optics_iai_progress.dat.");

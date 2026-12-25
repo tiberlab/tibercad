@@ -58,12 +58,9 @@ Module kpm
   hamiltonian = provider
   atomistic_structure = atoms
   plot = (dos, ldos)
-  k-sampling
+  k_integration
   {
-    method = gmp
-    min_total_kpoints = 1
-    shift = gamma
-    symmetry = none
+    gamma_point_calculation = true
   }
   Solver
   {

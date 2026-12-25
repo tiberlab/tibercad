@@ -229,6 +229,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     std::vector<std::size_t> _ldos_atoms;
     bool _plot_spectral_function = false;
     kpm::GmpOptions _gmp_options;
+    bool _gamma_point_calculation = true;
     bool _gmp_sampling = false;
     bool _write_k_mesh = false;
     // Values passed to the Fortran moment kernel.
