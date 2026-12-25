@@ -3535,14 +3535,6 @@ void report_density_edges(const std::string& label, const std::vector<double>& e
     Messages::warning("KPM " + label + " band-edge detection skipped: guess_midgap_energy must lie inside a sufficiently resolved energy grid.");
     return;
   }
-  const auto upper = std::upper_bound(energy.begin(), energy.end(), guess);
-  const auto right = static_cast<std::size_t>(upper - energy.begin());
-  const auto left = right - 1;
-  if (spectrum[left] > 0.0 && spectrum[right] > 0.0)
-  {
-    Messages::warning("KPM " + label + " band-edge detection skipped: DOS is nonzero at both energy samples bracketing guess_midgap_energy; the guess may not lie inside a gap.");
-    return;
-  }
   double vb = -std::numeric_limits<double>::infinity();
   double cb = std::numeric_limits<double>::infinity();
   const double floor = threshold * std::max(0.0, *std::max_element(spectrum.begin(), spectrum.end()));

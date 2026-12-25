@@ -448,7 +448,7 @@ Shared folded wave vectors are reused automatically.
 
 Optional module-level ``guess_midgap_energy`` enables a peak-based band-edge estimate for DOS and spectral functions;
 declare it once directly in ``Module kpm``, outside ``DOS`` and ``Dispersion``.
-DOS estimates use the output bins (tetrahedron when enabled, otherwise Jackson). If both DOS samples bracketing the guess are nonzero, KPM warns and skips the estimate. These peak estimates depend on broadening, sampling and energy resolution; DOS alone does not identify k locations or direct/indirect gaps. LDOS does not provide a gap estimate.
+DOS estimates use the output bins (tetrahedron when enabled, otherwise Jackson). These peak estimates depend on broadening, sampling and energy resolution; DOS alone does not identify k locations or direct/indirect gaps. LDOS does not provide a gap estimate.
 The value is an energy inside the expected gap, in eV relative to the
 Hamiltonian energy reference, not the gap width. For example::
 
