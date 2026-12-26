@@ -90,6 +90,8 @@ namespace kpm
 
   struct MomentFileRecord
   {
+    // Runtime metadata serialized in the checksummed scalar payload.
+    std::int32_t probe_count = 0;
     std::uint64_t hamiltonian = 0;
     double center = 0.0;
     double half_width = 0.0;

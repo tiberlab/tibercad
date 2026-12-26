@@ -27,6 +27,8 @@
 #include <cstdint>
 
 #include "Kpm.h"
+#include "KpmProbeStats.h"
+
 #include "KpmLdos.h"
 #include "KpmLogging.h"
 #include "KpmTiming.h"
@@ -873,11 +875,11 @@ Kpm::do_init()
   const auto solver = kpm::grouped_options(options, "Solver", {
       "num_moments", "num_random_vectors", "seed", "backend", "cpu_parallel",
       "gpu_overlap", "gpu_devices", "gpu_sparse_format", "spectral_bounds",
-      "lanczos_steps", "probe_mode"});
+      "lanczos_steps", "probe_mode", "min_vectors", "max_vectors", "relative_tolerance", "absolute_tolerance"});
   const auto dos = kpm::grouped_options(options, "DOS", {
       "energy_window", "num_energy_points", "tetrahedron", "tetrahedron_window",
       "tetrahedron_quantiles"});
-  const auto cache = kpm::grouped_options(options, "cache", {"save_cache", "load_cache_from"});
+  const auto cache = kpm::grouped_options(options, "cache", {"save_cache", "load_cache_from", "checkpoint_interval"});
   kpm::option_block(options, "LDOS");
   kpm::option_block(options, "optics");
   const auto* integration_options = kpm::option_block(options, "k_integration");
@@ -1010,7 +1012,20 @@ Kpm::do_init()
     _hamiltonian->init();
 
   _num_moments = solver.get_option("num_moments", _num_moments);
-  _num_probes = solver.get_option("num_random_vectors", _num_probes);
+  _auto_probes = solver.get_option("num_random_vectors", std::string()) == "auto";
+  if (_auto_probes)
+  {
+    _min_vectors = solver.get_option("min_vectors", 2);
+    _max_vectors = solver.get_option("max_vectors", 64);
+    _probe_rel = solver.get_option("relative_tolerance", 0.01);
+    _probe_abs = solver.get_option("absolute_tolerance", 1e-4);
+    if (_min_vectors < 2 || _max_vectors < _min_vectors ||
+        !std::isfinite(_probe_rel) || !std::isfinite(_probe_abs) ||
+        _probe_rel < 0 || _probe_abs < 0 || (!_probe_rel && !_probe_abs))
+      throw InitFailedException("Invalid KPM adaptive probe limits or tolerances.");
+  }
+  else
+    _num_probes = solver.get_option("num_random_vectors", _num_probes);
   _seed = solver.get_option("seed", _seed);
   const auto save_cache = cache.get_option("save_cache", std::string("none"));
   if (save_cache == "none")
@@ -1021,6 +1036,11 @@ Kpm::do_init()
     _save_cache = CacheSaveMode::append;
   else
     throw InitFailedException("KPM save_cache must be 'none', 'overwrite' or 'append'.");
+  _checkpoint_interval=cache.get_option("checkpoint_interval",0.0);
+  if (cache.find_option("checkpoint_interval") &&
+      (!std::isfinite(_checkpoint_interval) || _checkpoint_interval<=0 ||
+       !_auto_probes || _save_cache==CacheSaveMode::none))
+    throw InitFailedException("checkpoint_interval requires positive seconds, auto DOS and append or overwrite.");
   _load_cache_from = cache.get_option("load_cache_from", std::string());
   if (_num_moments < 2 || _num_probes < 1)
     throw InitFailedException("KPM Solver requires at least two moments and one random vector.");
@@ -1085,6 +1105,8 @@ Kpm::do_init()
       density_options->get_option("tetrahedron", false) :
       sampling_option("tetrahedron", tetrahedron_default);
   _use_tetrahedra = !_gamma_point_calculation && (_compute_dos || _compute_ldos) && tetrahedron;
+  if (_auto_probes && (!_plot_dos || _use_tetrahedra || _colored_probes))
+    throw InitFailedException("Automatic sampling requires Jackson DOS and random probes.");
   if (_use_tetrahedra)
   {
 
@@ -2149,6 +2171,141 @@ Kpm::assemble_csr(const libMesh::Point& point, std::vector<int>& rows,
   return dimension;
 }
 
+namespace
+{
+  std::string partial_path(const std::string& base,const kpm::MomentKey& key)
+  {
+    kpm::Fingerprint hash;
+    hash.add(key);
+    return base+".partial/"+std::to_string(hash.value())+".bin";
+  }
+}
+
+std::vector<double> Kpm::adaptive_payload(const SpectrumMoments& x,int streak,
+    const std::vector<double>& statistics) const
+{
+  std::vector<double> data;
+  data.reserve(x.moments.size()+8+statistics.size());
+  data.insert(data.end(),x.moments.begin(),x.moments.end());
+  data.insert(data.end(),{double(x.probes),0.,double(streak),_probe_abs,_probe_rel,
+      double(_min_vectors),_density_grid.custom?_density_grid.lower:x.center-x.half_width,
+      _density_grid.custom?_density_grid.upper:x.center+x.half_width});
+  data.insert(data.end(),statistics.begin(),statistics.end());
+  return data;
+}
+
+// All backends deliver separate moment columns for one k at a time.
+// The callback owns the prepared operator until this task converges.
+template<class Expand>
+void Kpm::adaptive_trace(SpectrumMoments& sample, std::int64_t seed, int step, Expand expand) const
+{
+  kpm::ProbeStats stats;
+  std::vector<double> edges, idos, unused, bins, columns;
+  std::vector<std::int64_t> seeds;
+  const int initial=sample.probes;
+  bool timed=!_partial_output.empty();
+  auto last=std::chrono::steady_clock::now();
+  if (initial)
+  {
+    stats.restore(initial,sample.streak,std::move(sample.statistics));
+    edges=energy_grid(MomentCache{{libMesh::Point(), &sample}});
+    idos.resize(edges.size());
+    unused.resize(edges.size());
+    bins.resize(edges.size()-1);
+  }
+  else sample.moments.assign(_num_moments,0.0);
+  sample.converged = false;
+  while (sample.probes < _max_vectors)
+  {
+    const int done = sample.probes;
+    const int count = std::min({64, _max_vectors-done, done<_min_vectors ? _min_vectors-done : step});
+    seeds.resize(count);
+    columns.resize(std::size_t(count)*_num_moments);
+    for (int j=0; j<count; ++j)
+    {
+      kpm::Fingerprint hash;
+      hash.add(seed);
+      hash.add(done+j);
+      seeds[j] = std::int64_t(1+(hash.value() & UINT64_C(0x3fffffffffffffff)));
+    }
+    double center=0, width=0;
+    // RNG indices are global to this k. Operator reuse starts only after
+    // a batch in the current process, including when resuming from disk.
+    expand(done-initial, count, seeds, columns, center, width);
+    if (!done)
+    {
+      sample.center=center;
+      sample.half_width=width;
+      edges=energy_grid(MomentCache{{libMesh::Point(), &sample}});
+      idos.resize(edges.size());
+      unused.resize(edges.size());
+      bins.resize(edges.size()-1);
+    }
+    else if (sample.center!=center || sample.half_width!=width)
+      throw std::runtime_error("Adaptive DOS scale changed. Use Gershgorin bounds.");
+    for (int j=0; j<count; ++j)
+    {
+      const auto* x=columns.data()+std::size_t(j)*_num_moments;
+      const int status=kpm_reconstruct_jackson(_num_moments,x,center,width,int(edges.size()),
+          edges.data(),unused.data(),idos.data(),2);
+      if (status) throw std::runtime_error(kpm_error(status));
+      for (std::size_t i=0; i<bins.size(); ++i)
+        bins[i]=(idos[i+1]-idos[i])/(edges[i+1]-edges[i]);
+      stats.add(bins);
+      ++sample.probes;
+      for (int m=0; m<_num_moments; ++m)
+        sample.moments[m]+=(x[m]-sample.moments[m])/sample.probes;
+    }
+    if (sample.probes>=_min_vectors && stats.check(_probe_abs,_probe_rel))
+    {
+      sample.converged=true;
+      break;
+    }
+    if (timed && sample.probes<_max_vectors &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now()-last).count()>=_checkpoint_interval)
+    {
+      try
+      {
+        auto cfg=_partial_config;
+        auto rec=sample.checkpoint_record;
+        cfg.dimension=rec.dimension;
+        rec.center=sample.center;
+        rec.half_width=sample.half_width;
+        const auto path=partial_path(_partial_output,sample.checkpoint_key);
+        // First append syncs and atomically installs a single-record journal.
+        kpm::MomentFileWriter out(path,cfg,nullptr,false);
+        out.append(sample.checkpoint_key,rec,adaptive_payload(sample,stats.streak(),stats.pack()));
+        sample.wrote_partial=true;
+        last=std::chrono::steady_clock::now();
+      }
+      catch (const std::exception& e)
+      {
+        timed=false;
+        std::fprintf(stderr,"KPM warning: intermediate checkpoint disabled for this k point (%s)\n",e.what());
+      }
+    }
+  }
+  sample.streak=stats.streak();
+  if (_save_cache!=CacheSaveMode::none) sample.statistics=stats.pack();
+}
+
+void Kpm::adaptive_csr(SpectrumMoments& sample, std::int64_t seed, int n, int nnz,
+    int* rows, int* cols, libMesh::Complex* values, int block, int devices) const
+{
+  struct Release { ~Release(){ kpm_release_operator(); } } release;
+  int dummy=0;
+  libMesh::Complex unused{};
+  adaptive_trace(sample,seed,_use_gpu?4:1,[&](int done,int count,auto& seeds,auto& out,double& center,double& width)
+  {
+    std::array<char,256> error{};
+    const int status=kpm_compute_moments(n,nnz,rows,nnz?cols:&dummy,nnz?values:&unused,
+        _num_moments,1,count,seeds.data(),_seed,&center,&width,out.data(),_use_gpu,
+        int(_cpu_parallel),error.data(),error.size(),0,&dummy,&unused,n,double(n),
+        _lanczos_steps,1,&dummy,block,done?2:1,devices,0,0);
+    if (status) throw std::runtime_error(error.front()?error.data():kpm_error(status));
+  });
+}
+
 std::string
 Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentRequest>& requests,
     double& moment_seconds, std::size_t processed, std::size_t total, const kpm::MomentFileRecord* validate,
@@ -2192,7 +2349,7 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
         if (validate != nullptr && validate->dimension > 0 && validate->dimension != dimension)
           return "Hamiltonian dimension changed from " + std::to_string(validate->dimension) +
               " to " + std::to_string(dimension);
-        if (_save_cache != CacheSaveMode::none || validate != nullptr)
+        if (_save_cache != CacheSaveMode::none || validate != nullptr || (requests.front().adaptive && requests.front().sample.probes))
         {
           kpm::Fingerprint hash;
           hash.add(dimension);
@@ -2221,7 +2378,7 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
           }
         }
         int color_period = 1;
-        int num_probes = _num_probes;
+        int num_probes = requests.front().adaptive ? 1 : _num_probes;
         std::vector<int> color;
         if (_colored_probes && requests.front().cells == 0.0)
         {
@@ -2236,6 +2393,20 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
           num_probes = static_cast<int>(count);
         }
 
+        record.probe_count=num_probes;
+        if (requests.front().adaptive)
+        {
+          const auto& req=requests.front();
+          auto& x=req.sample;
+          if (x.probes && x.cached_hash!=record.hamiltonian)
+          {
+            if (!x.partial) throw SolveFailedException("Cannot resume adaptive DOS after Hamiltonian change.");
+            Messages::warning("Ignoring stale intermediate DOS checkpoint at "+moment_point_name(folded));
+            x=SpectrumMoments{};
+          }
+          x.checkpoint_key=moment_key(req.point,folded,req.cells,req.time_reversed);
+          x.checkpoint_record=record;
+        }
         int block_size = 1;
         if (_use_bsr && _hamiltonian->get_type() == "empirical_tb")
         {
@@ -2307,7 +2478,7 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
             std::max<std::size_t>(1,(32u*1024u*1024u)/phase_bytes),
             std::max<std::size_t>(1,(16u*1024u*1024u)/sizeof(double)/_num_moments)});
         std::vector<std::int64_t> seeds;
-        const std::int64_t bounds_seed=groups?_seed:requests.front().seed;
+        const std::int64_t bounds_seed=(groups || requests.front().adaptive)?_seed:requests.front().seed;
         std::vector<double> moments;
         double center=0.0, half_width=0.0;
         libMesh::Complex unused_value{};
@@ -2333,13 +2504,38 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
             task.seeds.push_back(request.seed);
             for(int axis=0;axis<3;++axis)task.reals.push_back(request.point(axis));
           }
+          if (requests.front().adaptive)
+          {
+            const auto& x=requests.front().sample;
+            if (x.probes)
+            {
+              task.reals={double(x.probes),double(x.streak),x.center,x.half_width};
+              task.reals.insert(task.reals.end(),x.moments.begin(),x.moments.end());
+              task.reals.insert(task.reals.end(),x.statistics.begin(),x.statistics.end());
+            }
+            else task.reals.clear();
+            if (!_partial_output.empty())
+            {
+              task.seeds.insert(task.seeds.end(),x.checkpoint_key.begin(),x.checkpoint_key.end());
+              task.seeds.push_back(static_cast<std::int64_t>(record.hamiltonian));
+              task.reals.insert(task.reals.end(),record.folded_k.begin(),record.folded_k.end());
+            }
+          }
           task.values.assign(values.begin(),values.begin()+nonzeros);
           mpi_tasks->submit(std::move(task),[saved=requests,record,M=_num_moments](kpm::MpiPacket&& result) {
-            if(result.reals.size()!=2+std::size_t(M)*saved.size())
+            if(result.reals.size()<2+std::size_t(M)*saved.size() || (!saved.front().adaptive && result.reals.size()!=2+std::size_t(M)*saved.size()))
               throw std::runtime_error("Invalid scalar MPI result size");
             for(std::size_t p=0;p<saved.size();++p) {
               auto& sample=saved[p].sample;
               sample.center=result.reals[0];sample.half_width=result.reals[1];
+              if (saved[p].adaptive)
+              {
+                sample.probes=result.integers.at(0);
+                sample.converged=result.integers.at(1)!=0;
+                sample.streak=result.integers.at(2);
+                sample.wrote_partial=sample.wrote_partial || result.integers.at(3)!=0;
+                sample.statistics.assign(result.reals.begin()+2+M,result.reals.end());
+              }
               sample.moments.assign(result.reals.begin()+2+p*M,result.reals.begin()+2+(p+1)*M);
               saved[p].record=record;saved[p].record.center=sample.center;
               saved[p].record.half_width=sample.half_width;
@@ -2376,6 +2572,29 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
                norm_squared,color_period,block_size,batch_limit,cells](bool bounded) -> kpm::KTaskTimes
           {
             kpm::KTaskTimes totals;
+            if (saved_requests.front().adaptive)
+            {
+              const auto& request=saved_requests.front();
+              adaptive_trace(request.sample,request.seed,4,[&](int done,int count,auto& seeds,auto& out,double& center,double& width)
+              {
+                int dummy=0;
+                libMesh::Complex unused{};
+                double timing[5]{};
+                std::array<char,256> error{};
+                kpm_profile_scalar(dimension,nonzeros,count,_num_moments);
+                const int status=kpm_k_compute(snapshot.get(),_num_moments,1,count,seeds.data(),
+                    out.data(),0,&dummy,&unused,dimension,norm_squared,1,&dummy,block_size,
+                    done!=0,bounded,&center,&width,timing,error.data(),error.size());
+                totals.recurrence+=timing[0]; totals.reduction+=timing[1]; totals.selection+=timing[2];
+                totals.upload+=timing[3]; totals.download+=timing[4];
+                if (status) throw std::runtime_error(error.front()?error.data():kpm_error(status));
+              });
+              request.record=record;
+              request.record.center=request.sample.center;
+              request.record.half_width=request.sample.half_width;
+              if (request.completed) request.completed->store(true,std::memory_order_release);
+              return totals;
+            }
             std::vector<std::int64_t> batch_seeds;
             std::vector<double> batch_moments;
             std::vector<libMesh::Complex> batch_phase;
@@ -2483,6 +2702,17 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
               std::vector<double> batch_moments;
               std::vector<libMesh::Complex> batch_phase;
               std::array<char,256> error{};int dummy=0;libMesh::Complex unused{};
+              if (saved_requests.front().adaptive)
+              {
+                const auto& request=saved_requests.front();
+                adaptive_csr(request.sample,request.seed,dimension,nonzeros,raw->rows.data(),
+                    raw->columns.data(),raw->values.data(),block_size,1);
+                request.record=record;
+                request.record.center=request.sample.center;
+                request.record.half_width=request.sample.half_width;
+                if (request.completed) request.completed->store(true,std::memory_order_release);
+                return;
+              }
               // Keep original CSR for a whole-K replay if a later projector
               // exposes an eigenvalue outside the first batch's Lanczos scale.
               for(int attempt=0;attempt<2;++attempt)
@@ -2556,6 +2786,34 @@ Kpm::compute_moments(const libMesh::Point& folded, const std::vector<MomentReque
         const auto expansion = [&]
         {
           compute_begin = kpm_wall_seconds();
+          if (requests.front().adaptive)
+          {
+            const auto& request=requests.front();
+            if (!distributed)
+              adaptive_csr(request.sample,request.seed,dimension,nonzeros,rows.data(),
+                  columns.data(),values.data(),block_size,_gpu_devices);
+            else
+              adaptive_trace(request.sample,request.seed,int(numeric_ranks.size()),
+                  [&](int,int count,auto& batch,auto& out,double& c,double& w)
+              {
+                kpm::MomentInput input;
+                input.n=dimension; input.orders=_num_moments; input.probes=1; input.projections=count;
+                input.groups=0; input.orbitals=dimension; input.cuda=_use_gpu;
+                input.cpu=int(_cpu_parallel); input.lanczos=_lanczos_steps;
+                input.period=1; input.block=block_size; input.bounds_seed=bounds_seed; input.trace=dimension;
+                input.rows=&rows; input.columns=&columns; input.values=&values; input.seeds=&batch;
+                input.group=&group; input.phase=&phase; input.color=&color;
+                int action=1;
+                comm.broadcast(action);
+                kpm::mpi_moments(*numeric_comm,numeric_ranks,input,mpi_state,out.data(),c,w);
+              });
+            request.record=record;
+            request.record.center=request.sample.center;
+            request.record.half_width=request.sample.half_width;
+            if (request.completed) request.completed->store(true,std::memory_order_release);
+            compute_end=kpm_wall_seconds();
+            return 0;
+          }
           struct OperatorScope { ~OperatorScope(){kpm_release_operator();} } operator_scope;
           for(std::size_t first=0;first<requests.size();first+=batch_limit)
           {
@@ -2985,6 +3243,7 @@ Kpm::do_solve()
     std::string path;
     kpm::MomentFileReader file;
     int dimension = 0;
+    bool legacy=false;
     kpm::MomentKey checked_key{};
     std::array<double, 3> checked_k{};
   };
@@ -3030,7 +3289,20 @@ Kpm::do_solve()
       }
     }
     const int backend = _use_gpu ? (_use_bsr ? 2 : 1) : 0;
-    config = {system.value(), _seed, _lanczos_steps, _colored_probes, _num_moments, _num_probes, backend, 0};
+    // Negative format markers distinguish per-k records from legacy global counts.
+    // The existing journal codec stores a fixed number of doubles per record.
+    const std::int64_t words=std::int64_t(_num_moments)+2+
+        (_auto_probes ? 6+2LL*(_density_grid.points-1) : 0);
+    if (words>std::numeric_limits<int>::max()) throw SolveFailedException("DOS cache payload too large");
+    if (_auto_probes)
+    {
+      system.add(_num_moments);
+      system.add(_density_grid.points);
+      system.add(_density_grid.custom);
+      if (_density_grid.custom) { system.add(_density_grid.lower); system.add(_density_grid.upper); }
+    }
+    config = {system.value(), _seed, _lanczos_steps, _colored_probes, int(words),
+        _auto_probes ? -2 : -1, backend, 0};
 
     if (save_requested)
       lock = std::make_unique<kpm::MomentFileLock>(get_output_directory() + "/.kpm_cache.lock");
@@ -3064,7 +3336,20 @@ Kpm::do_solve()
         return;
       try
       {
-        kpm::timed_cache([&] { source.file.open(source.path, config); });
+        auto format=config;
+        std::ifstream stream(source.path,std::ios::binary);
+        kpm::MomentFileConfig header{};
+        kpm::cache_header(stream,header);
+        if (header.probes>0)
+        {
+          if (_auto_probes) throw std::runtime_error("legacy cache lacks per-bin sampling statistics");
+          format.orders=_num_moments;
+          format.probes=_num_probes;
+          source.legacy=true;
+        }
+        if (_auto_probes && header.system!=config.system)
+          throw std::runtime_error("adaptive DOS grid, moment count or Hamiltonian provider changed");
+        kpm::timed_cache([&] { source.file.open(source.path, format); });
         std::mt19937 random(static_cast<std::mt19937::result_type>(_seed));
         std::size_t candidates=0;
         source.file.for_each_record([&](const kpm::MomentKey& key,const kpm::MomentFileRecord& record)
@@ -3127,6 +3412,50 @@ Kpm::do_solve()
   check_cache(previous, true);
   check_cache(explicit_input, false);
 
+  _partial_output.clear();
+  std::vector<std::string> partial_inputs;
+  std::set<std::string> available_partials;
+  std::vector<std::string> remove_after_sync;
+  const auto cleanup_synced=[&] {
+    for (const auto& path : remove_after_sync)
+      if (std::remove(path.c_str())!=0 && errno!=ENOENT)
+        Messages::warning("Could not remove intermediate DOS checkpoint "+path);
+    remove_after_sync.clear();
+  };
+  root_operation([&]
+  {
+    const auto discover=[&](const std::string& path)
+    {
+      std::error_code ec;
+      if (path.empty() || !std::filesystem::is_directory(path+".partial",ec)) return;
+      // One directory scan avoids a network metadata lookup per k point.
+      std::filesystem::directory_iterator it(path+".partial",ec), end;
+      for (;!ec && it!=end;it.increment(ec))
+        if (it->path().extension()==".bin") available_partials.insert(it->path().string());
+      if (ec) Messages::warning("Cannot fully scan "+path+".partial: "+ec.message());
+      partial_inputs.push_back(path);
+    };
+    if (_auto_probes)
+    {
+      if (_save_cache==CacheSaveMode::append) discover(cache_path);
+
+      discover(explicit_input.path);
+    }
+    if (_checkpoint_interval>0 && save_enabled)
+    {
+      std::filesystem::create_directories(cache_path+".partial");
+      kpm::cache_sync_directory(cache_path+".partial");
+      _partial_output=std::filesystem::absolute(cache_path).string();
+
+    }
+  });
+  if (_checkpoint_interval>0)
+  {
+    comm.broadcast(_partial_output);
+    _partial_config=config;
+    kpm::cache_config_fields(_partial_config,[&](auto& value){comm.broadcast(value);});
+  }
+
   root_operation([&]
   {
     if (previous.dimension > 0 && explicit_input.dimension > 0 && previous.dimension != explicit_input.dimension)
@@ -3148,6 +3477,12 @@ Kpm::do_solve()
           break;
         }
       }
+    for (const auto& path : partial_inputs)
+      for (const auto id : dos_jobs)
+      {
+        if (!reusable[id] && available_partials.count(partial_path(path,jobs[id].key)))
+          reusable[id]=3;
+      }
     if (!previous.path.empty() || !explicit_input.path.empty())
     {
       const auto hits = std::count_if(reusable.begin(), reusable.end(), [](int source) { return source != 0; });
@@ -3158,15 +3493,24 @@ Kpm::do_solve()
   comm.broadcast(reusable);
 
   const auto save_record = [&](const kpm::MomentKey& key, const kpm::MomentFileRecord& record,
-      const std::vector<double>& moments)
+      SpectrumMoments& sample, bool copied=false)
   {
-    if (!save_enabled || (previous.dimension > 0 && previous.file.find(key) != nullptr))
+    // After publication only the mean moments are needed for observables.
+    // Drop per-bin storage even on cache hits or disabled writes.
+    auto statistics=std::move(sample.statistics);
+    if (!save_enabled) return;
+    if ((copied || previous.legacy) && previous.dimension > 0 && previous.file.find(key) != nullptr)
+    {
+      if (sample.wrote_partial && std::remove(partial_path(cache_path,key).c_str())!=0 && errno!=ENOENT)
+        Messages::warning("Cannot remove redundant DOS checkpoint");
       return;
+    }
     try
     {
       if (!output)
       {
         config.dimension = record.dimension;
+        if (previous.legacy) { config.orders=_num_moments; config.probes=_num_probes; }
         if (previous.dimension > 0 && previous.dimension != config.dimension)
         {
           save_enabled = false;
@@ -3177,7 +3521,21 @@ Kpm::do_solve()
             previous.dimension > 0 ? &previous.file : nullptr); });
         output = std::move(staging);
       }
-      kpm::timed_cache([&] { output->append(key, record, moments); });
+      std::vector<double> payload;
+      if (sample.probes>0) payload=adaptive_payload(sample,sample.streak,statistics);
+      else
+      {
+        payload=sample.moments;
+        if (!previous.legacy)
+        {
+          payload.push_back(record.probe_count);
+          payload.push_back(_num_probes);
+          if (_auto_probes) payload.resize(config.orders);
+        }
+      }
+      kpm::timed_cache([&] { output->append(key, record, payload); });
+      if (sample.wrote_partial) remove_after_sync.push_back(partial_path(cache_path,key));
+      if (output->synced()) cleanup_synced();
     }
     catch(const kpm::CacheIoError& error)
     {
@@ -3215,6 +3573,8 @@ Kpm::do_solve()
       const auto remaining = bit == ldos_output && !ldos_reference ? ldos_grid.size() : missing(bit);
       if (selected == 0 || remaining < best) { selected = bit; best = remaining; }
     }
+    // A shared scalar job must be sampled adaptively before any other output consumes it.
+    if (_auto_probes && (pending & dos_output)) selected = dos_output;
     const bool dos_first = selected == dos_output;
     const bool spectral_first = selected == spectral_output;
     const bool ldos_first = selected == ldos_output;
@@ -3247,18 +3607,79 @@ Kpm::do_solve()
           bool loaded = false;
           kpm::MomentFileRecord cached;
           const std::array<CacheSource*, 2> sources{&previous, &explicit_input};
-          for (std::size_t index = 0; index < sources.size(); ++index)
+          int local_count=0;
+          std::uint64_t local_hash=0;
+          const bool adaptive=dos_first && _auto_probes;
+          const auto candidates=sources.size()+(adaptive?partial_inputs.size():0);
+          for (std::size_t index=0; index<candidates; ++index)
           {
-            auto& source = *sources[index];
-            const auto* record = source.file.find(job.key);
-            if (source.dimension == 0 || !record) continue;
+            const bool partial=index>=sources.size();
+            CacheSource intermediate;
+            auto& source=partial?intermediate:*sources[index];
             try
             {
-              kpm::timed_cache([&] { source.file.read(job.key, job.sample.moments); });
-              cached = *record;
+              if (partial)
+              {
+                const auto path=partial_path(partial_inputs[index-sources.size()],job.key);
+                if (!available_partials.count(path) || !std::filesystem::is_regular_file(path)) continue;
+                source.file.open(path,config,false);
+              }
+              else if (!source.dimension) continue;
+              const auto* record=source.file.find(job.key);
+              if (!record || (loaded && record->hamiltonian!=cached.hamiltonian)) continue;
+              SpectrumMoments x;
+              kpm::timed_cache([&] { source.file.read(job.key, x.moments); });
+              auto candidate=*record;
+              x.partial=partial;
+              x.center=candidate.center;
+              x.half_width=candidate.half_width;
+              if (source.legacy)
+              {
+                // Older colored files only give the requested lower bound.
+                if (_colored_probes && save_enabled && !previous.legacy)
+                  throw std::runtime_error("legacy colored cache lacks effective probe count");
+                candidate.probe_count=_num_probes;
+              }
+              else
+              {
+                const double* meta=x.moments.data()+_num_moments;
+                if (meta[0]<1 || meta[0]>std::numeric_limits<int>::max() || meta[0]!=std::floor(meta[0]))
+                  throw std::runtime_error("invalid cached probe count");
+                candidate.probe_count=int(meta[0]);
+                if (dos_first && _auto_probes)
+                {
+                  if (meta[1]!=0 || meta[0]<2 || meta[0]>_max_vectors ||
+                      meta[2]<0 || meta[2]>3 || meta[2]!=std::floor(meta[2]) ||
+                      meta[6]!=(_density_grid.custom?_density_grid.lower:x.center-x.half_width) ||
+                      meta[7]!=(_density_grid.custom?_density_grid.upper:x.center+x.half_width))
+                    throw std::runtime_error("incompatible adaptive DOS count, grid or sampling mode");
+                  x.statistics.assign(meta+8,meta+8+2u*(_density_grid.points-1));
+                  if (std::any_of(x.statistics.begin()+(_density_grid.points-1),x.statistics.end(),
+                                  [](double v){return v<0;}))
+                    throw std::runtime_error("invalid cached DOS variance");
+                  x.probes=candidate.probe_count;
+                  x.cached_hash=candidate.hamiltonian;
+                  x.streak=(meta[3]==_probe_abs && meta[4]==_probe_rel && meta[5]==_min_vectors)
+                      ? int(meta[2]) : 0;
+                  x.converged=x.streak==3 && x.probes>=_min_vectors;
+                }
+                else if (meta[1]!=_num_probes)
+                  throw std::runtime_error("fixed probe count changed");
+                if (_auto_probes)
+                  std::vector<double>(x.moments.begin(),x.moments.begin()+_num_moments).swap(x.moments);
+                else x.moments.resize(_num_moments);
+              }
+              if (partial && partial_inputs[index-sources.size()]==cache_path)
+              {
+                local_count=x.probes;
+                local_hash=candidate.hamiltonian;
+              }
+              if (loaded && x.probes<=job.sample.probes) continue;
+              cached=candidate;
+              job.sample=std::move(x);
               reusable[id] = static_cast<int>(index + 1);
               loaded = true;
-              break;
+              if (!adaptive) break;
             }
             catch (const std::exception& error)
             {
@@ -3268,15 +3689,23 @@ Kpm::do_solve()
           }
           if (loaded)
           {
+            job.sample.wrote_partial=local_count>0 && local_count<=job.sample.probes &&
+                local_hash==cached.hamiltonian;
             job.sample.center = cached.center;
             job.sample.half_width = cached.half_width;
             // Keep output I/O errors outside the cache-read fallback.
-            save_record(job.key, cached, job.sample.moments);
+            if (job.sample.partial || (job.sample.probes && !job.sample.converged && job.sample.probes<_max_vectors))
+            {
+              reusable[id]=0;
+              kpm::progress("Resuming DOS at "+moment_point_name(job.point)+" after "+
+                  std::to_string(job.sample.probes)+" probes.");
+            }
+            else save_record(job.key, cached, job.sample, reusable[id]==1 || !adaptive);
           }
           else
           {
             reusable[id] = 0;
-            std::vector<double>().swap(job.sample.moments);
+            job.sample={};
           }
         });
         comm.broadcast(reusable[id]);
@@ -3334,7 +3763,46 @@ Kpm::do_solve()
     if(folded_jobs.size()>=_moment_ranks.size() && kpm::MpiTasks::eligible(comm,_moment_ranks))
     {
       _gpu_worker.reset();kpm_profile_finish();
-      mpi_queue=std::make_unique<kpm::MpiTasks>(comm,_moment_ranks,_use_gpu,_gpu_ordinal,kpm::run_scalar_mpi_task);
+      auto execute=[this,adaptive=dos_first && _auto_probes](kpm::MpiPacket& packet)
+      {
+        if (!adaptive) return kpm::run_scalar_mpi_task(packet);
+        // Same scalar packet layout as run_scalar_mpi_task, one unprojected trace.
+        auto& args=packet.integers;
+        if (args.size()<13 || args[0]<1 || args[1]!=_num_moments || args[3]!=1 ||
+            args[4]!=0 || args[9]!=1 || args[12]<0 || packet.seeds.size()!=(_partial_output.empty()?2u:10u) ||
+            args.size()!=15+std::size_t(args[0])+args[12] || packet.values.size()!=std::size_t(args[12]))
+          throw std::runtime_error("Invalid adaptive DOS MPI packet");
+        SpectrumMoments sample;
+        if (!_partial_output.empty())
+        {
+          if (packet.reals.size()<3) throw std::runtime_error("Missing MPI checkpoint coordinates");
+          std::copy_n(packet.seeds.begin()+2,7,sample.checkpoint_key.begin());
+          sample.checkpoint_record.hamiltonian=static_cast<std::uint64_t>(packet.seeds.back());
+          sample.checkpoint_record.dimension=args[0];
+          std::copy_n(packet.reals.end()-3,3,sample.checkpoint_record.folded_k.begin());
+          packet.reals.resize(packet.reals.size()-3);
+        }
+        if (!packet.reals.empty())
+        {
+          const auto& data=packet.reals;
+          if (data.size()!=4+std::size_t(_num_moments)+2u*(_density_grid.points-1))
+            throw std::runtime_error("Invalid adaptive MPI restart payload");
+          sample.probes=int(data[0]); sample.streak=int(data[1]);
+          sample.center=data[2]; sample.half_width=data[3];
+          sample.moments.assign(data.begin()+4,data.begin()+4+_num_moments);
+          sample.statistics.assign(data.begin()+4+_num_moments,data.end());
+        }
+        int* rows=args.data()+13;
+        adaptive_csr(sample,packet.seeds[1],args[0],args[12],rows,rows+args[0]+1,
+            packet.values.data(),args[10],1);
+        kpm::MpiPacket result;
+        result.reals={sample.center,sample.half_width};
+        result.reals.insert(result.reals.end(),sample.moments.begin(),sample.moments.end());
+        result.integers={sample.probes,int(sample.converged),sample.streak,int(sample.wrote_partial)};
+        result.reals.insert(result.reals.end(),sample.statistics.begin(),sample.statistics.end());
+        return result;
+      };
+      mpi_queue=std::make_unique<kpm::MpiTasks>(comm,_moment_ranks,_use_gpu,_gpu_ordinal,execute);
       if(root)Messages::info("KPM MPI: dynamic independent-K tasks; one prepared K per worker rank.");
     }
     std::vector<std::size_t> group_order(folded_jobs.size());
@@ -3349,8 +3817,8 @@ Kpm::do_solve()
         const auto k=*it;
         if(!completed_groups[k].load(std::memory_order_acquire)){++it;continue;}
         for(std::size_t i=0;i<folded_jobs[k].size();++i) {
-          const auto& job=jobs[folded_jobs[k][i]];
-          save_record(job.key,group_records[k][i],job.sample.moments);
+          auto& job=jobs[folded_jobs[k][i]];
+          save_record(job.key,group_records[k][i],job.sample);
         }
         it=pending_cache_groups.erase(it);
       }
@@ -3366,7 +3834,7 @@ Kpm::do_solve()
       {
         auto& job = jobs[group[i]];
         requests.push_back({job.point, job.scaled, job.cells, moment_seed(_seed, job.key),
-            job.sample, records[i], job.time_reversed, completed_groups?&completed_groups[group_index]:nullptr});
+            job.sample, records[i], job.time_reversed, completed_groups?&completed_groups[group_index]:nullptr, dos_first && _auto_probes});
       }
       std::function<void()> prefetch;
       if (!k_queue && !cpu_queue && _pipeline_enabled && group_index+1<folded_jobs.size())
@@ -3392,7 +3860,7 @@ Kpm::do_solve()
         {
           for(std::size_t i=0;i<group.size();++i)
           {
-            const auto& job=jobs[group[i]];save_record(job.key,records[i],job.sample.moments);
+            auto& job=jobs[group[i]];save_record(job.key,records[i],job.sample);
           }
         });
         for(const auto id:group)jobs[id].ready=true;
@@ -3435,6 +3903,21 @@ Kpm::do_solve()
       if (dos_first)
       {
         dos_energies = energies;
+        if (_auto_probes)
+        {
+          _dos_min=_max_vectors;
+          _dos_max=0;
+          for (const auto& entry : samples)
+          {
+            const auto& sample=*entry.second;
+            _dos_min=std::min(_dos_min,sample.probes);
+            _dos_max=std::max(_dos_max,sample.probes);
+            if (!sample.converged)
+              Messages::warning("KPM adaptive DOS reached max_vectors at "+moment_point_name(entry.first));
+          }
+          Messages::info("KPM adaptive DOS probes per k point: "+std::to_string(_dos_min)+
+              " to "+std::to_string(_dos_max));
+        }
         if (_plot_thermodynamics) write_thermodynamics(grid, samples);
         if (_plot_greens) write_greens_function(grid, samples, energies);
         if (_plot_dos)
@@ -3451,6 +3934,7 @@ Kpm::do_solve()
       if (output)try
       {
         kpm::timed_cache([&] { output->checkpoint(pending == 0); });
+        cleanup_synced();
         if (pending == 0) Messages::info("KPM moments saved to " + cache_path + "; " + output->statistics());
         else kpm::progress("KPM cache checkpoint saved to " + cache_path);
       }
@@ -3648,8 +4132,9 @@ Kpm::write_dos(const std::vector<KPoint>& points, const std::vector<Tetrahedron>
     throw SolveFailedException("Cannot open '" + filename + "' for writing.");
   output << std::setprecision(16)
          << "# Chebyshev KPM with Jackson damping\n"
-         << "# moments " << _num_moments << (_colored_probes ? " minimum_probes " : " probes ")
-         << _num_probes << " seed " << _seed
+         << "# moments " << _num_moments << ((_colored_probes || _auto_probes) ? " minimum_probes " : " probes ")
+         << (_auto_probes ? std::to_string(_dos_min)+" max_probes "+std::to_string(_dos_max) :
+             std::to_string(_num_probes)) << " seed " << _seed
          << " k_points " << points.size() << '\n'
          << "# Energy midpoint (eV)   Jackson DOS (states/eV)\n"
          << "# Energy_eV Jackson_DOS\n";

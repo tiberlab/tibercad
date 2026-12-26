@@ -667,7 +667,7 @@ saves enough space. Double precision is retained exactly; no compression
 settings or additional libraries are required. The cache summary reports
 raw and stored payload bytes.
 
-Compatibility is validated before reuse. Scalar DOS and spectral functions
+Compatibility is validated before reuse. Fixed-count DOS and spectral functions
 can reuse matching moments for a different output energy grid. Changing the
 Hamiltonian, moment/probe settings or seed can require recalculation.
 Atomic quantities do not use this scalar moment cache.
@@ -770,6 +770,14 @@ choices unchanged unless diagnosing a specific problem.
    * - ``lanczos_steps``
      - ``32``
      - Iteration limit for Lanczos bounds, at least two.
+   * - ``min_vectors``, ``max_vectors``
+     - 2, 64
+     - Initial and maximum counts per k point for ``num_random_vectors = auto``.
+       Require at least two samples and a maximum at least as large as the minimum.
+   * - ``relative_tolerance``, ``absolute_tolerance``
+     - 0.01, 1e-4
+     - Relative and absolute standard error targets for adaptive DOS.
+       Both must be nonnegative and at least one must be positive.
    * - ``probe_mode``
      - ``random``
      - ``colored`` uses complete structured probe cycles for unprojected
@@ -921,3 +929,84 @@ The modules/kpm/test directory contains a small GaAs validation against an
 independent LAPACK spectrum and DOS/LDOS reference files. It uses the
 standard test.conf/run_tests workflow; the larger example runs separately.
 Reference provenance and numerical checks are documented in its reference directory.
+
+
+Adaptive sampling for total DOS
+-------------------------------
+
+Set ``num_random_vectors = auto`` in the scalar ``Solver`` with ``plot = (dos)``.
+Use random probes and Jackson reconstruction. Numeric probe counts retain
+the fixed sampling path.
+
+Use ``cache { save_cache = append }`` to resume completed k records in
+``kpm_cache.bin``. To read from a different run, set ``load_cache_from``.
+New scalar records store the actual probe count per k point. Adaptive
+records also store the bin means, squared deviation sums, grid limits,
+stopping parameters and pass streak. By default a k point is saved after convergence
+or exhaustion of its budget. An interrupted point resumes from its last
+saved state, if available.
+
+To limit lost work on slow points, set a positive interval in seconds
+for adaptive DOS with append or overwrite enabled. For example::
+
+   cache
+   {
+       save_cache = append
+       checkpoint_interval = 300
+   }
+
+The timer starts separately for each active k point. At the first completed
+batch after the interval, the worker replaces one file in
+``kpm_cache.bin.partial/`` using an atomic rename. Batch duration can extend
+the interval. A completed point goes directly to the main journal.
+MPI workers need access to the same output path. A failed intermediate
+write issues a warning and disables timed writes for that point.
+
+Append considers the output journal and its partial directory.
+An explicit ``load_cache_from`` also searches the corresponding path with
+``.partial`` appended, even when the main file is absent. This works without
+setting an interval on restart. Keep the directory beside the binary when
+moving a run. Overwrite does not read old output unless explicitly requested.
+The compatible record with the most probes wins. Redundant local snapshots
+are removed after the journal is synchronized. Snapshots in a different
+input directory are preserved.
+
+For example, increasing ``max_vectors`` from 16 to 64 allows an unconverged
+point with 16 samples to start at probe 17. Converged points are reused.
+Changing either tolerance or ``min_vectors`` resets the pass streak while
+retaining compatible samples. A cap below the stored count requires fresh
+sampling. Changing the DOS grid invalidates adaptive statistics. Use a new
+output directory or overwrite for an incompatible journal.
+
+Append writes a new complete record for an updated point. The latest
+committed version wins, so repeated updates grow the file. Fixed-count
+legacy files remain readable with matching settings and retain their old
+format on append. They lack the variance needed for adaptive sampling.
+Fixed and adaptive runs use separate cache formats.
+
+Each k point finishes its own probe sequence before releasing its operator.
+Independent k tasks can run concurrently. By default the first check uses
+two probes. Subsequent batches add one probe on serial CPU, four on GPU
+or one per participating rank for a distributed matrix, capped at 64 and
+the remaining budget. Three consecutive successful checks are required.
+The log identifies points that exhaust the budget. The DOS header gives
+the minimum and maximum counts across k points.
+
+Checks use the unweighted DOS at each k point on the requested DOS energy
+window. Without a window the checks span the local spectral bounds.
+The output still uses the common energy grid and quadrature weights.
+Local convergence does not guarantee a relative error for the integrated DOS.
+
+For each energy bin, let x be the increase in integrated DOS divided by
+the bin width in eV. After R samples, let m be their mean and Q the sum
+of squared deviations from m. Welford updates Q online without storing
+earlier spectra. Every bin must meet the following condition.
+
+.. math::
+
+   \sqrt{Q/[R(R-1)]} \leq \epsilon_{abs}+\epsilon_{rel}|m|.
+
+The absolute tolerance uses the DOS units and controls near-zero bins.
+This stopping rule estimates sampling noise only. Refine the moment count
+and k grid separately. Other observables sharing DOS moments inherit the
+sample count without a separate accuracy guarantee.

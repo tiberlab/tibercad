@@ -108,7 +108,7 @@ inline void write_cache_index(const std::string& path,std::uint64_t stamp,std::u
 class MomentFileReader {
   friend class MomentFileWriter;
  public:
-  void open(const std::string& path,const MomentFileConfig& expected) {
+  void open(const std::string& path,const MomentFileConfig& expected,bool indexed_file=true) {
     close();_path=path;
     _in.open(path,std::ios::binary);
     if(!_in)throw std::runtime_error("cannot open the file");
@@ -126,7 +126,7 @@ class MomentFileReader {
     if(size<0)throw std::runtime_error("cannot determine journal size");
     const auto end=std::uint64_t(size);
     _valid_end=cache_header_bytes;
-    const bool indexed=load_index(end);
+    const bool indexed=indexed_file && load_index(end);
     const auto indexed_end=_valid_end;
     _in.clear();_in.seekg(static_cast<std::streamoff>(_valid_end));
     while(end-_valid_end>=cache_frame_header_bytes+cache_frame_footer_bytes) {
@@ -143,11 +143,13 @@ class MomentFileReader {
       std::uint64_t commit=0,check=0;read_cache_value(_in,commit);read_cache_value(_in,check);
       if(commit!=cache_commit_tag || check!=header_hash)
         throw std::runtime_error("invalid journal record commit");
-      if(!_index.emplace(key,e).second)throw std::runtime_error("duplicate journal record");
+      // Per-k journals publish replacements only after the commit footer.
+      if (actual.probes<0) _index.insert_or_assign(key,e);
+      else if(!_index.emplace(key,e).second)throw std::runtime_error("duplicate journal record");
       _valid_end=e.payload+e.bytes+cache_frame_footer_bytes;
     }
     _in.clear();
-    if(!indexed || indexed_end!=_valid_end) {
+    if(indexed_file && (!indexed || indexed_end!=_valid_end)) {
       // The sidecar is optional, including on read-only cache mounts.
       try {write_cache_index(path,_stamp,_valid_end,_index);}
       catch(const CacheIoError&) {}
@@ -223,8 +225,8 @@ class MomentFileWriter {
       throw std::runtime_error("cache size exceeds integer range");
     return cache_header_bytes+128+count*record;
   }
-  MomentFileWriter(const std::string& path,const MomentFileConfig& config,const MomentFileReader* previous=nullptr)
-      :_path(path),_config(config) {
+  MomentFileWriter(const std::string& path,const MomentFileConfig& config,const MomentFileReader* previous=nullptr,bool indexed_file=true)
+      :_path(path),_config(config),_indexed_file(indexed_file) {
     if(config.orders<2 || config.dimension<1)throw std::runtime_error("invalid cache configuration");
     if(previous) {
       std::ifstream check(path,std::ios::binary);MomentFileConfig actual{};
@@ -269,7 +271,7 @@ class MomentFileWriter {
   void append(const MomentKey& key,const MomentFileRecord& record,const std::vector<double>& moments) {
     if(moments.size()!=static_cast<std::size_t>(_config.orders) || record.dimension!=_config.dimension)
       throw std::runtime_error("invalid cache record shape");
-    if(_index.find(key)!=_index.end())return;
+    if(_config.probes>=0 && _index.find(key)!=_index.end())return;
     CacheEntry e;static_cast<MomentFileRecord&>(e)=record;
     const auto raw=std::uint64_t(moments.size())*sizeof(double);
     if(raw>std::numeric_limits<std::size_t>::max())throw std::runtime_error("cache payload exceeds address range");
@@ -293,13 +295,14 @@ class MomentFileWriter {
         reinterpret_cast<const char*>(packed.data()),static_cast<std::streamsize>(e.bytes));
     write_cache_value(_out,cache_commit_tag);write_cache_value(_out,header_hash);
     if(!_out)throw CacheIoError("append record to",_path,errno);
-    _end=e.payload+e.bytes+cache_frame_footer_bytes;_index.emplace(key,e);
+    _end=e.payload+e.bytes+cache_frame_footer_bytes;_index.insert_or_assign(key,e);
     ++_new_records;_raw_bytes+=raw;_stored_bytes+=e.bytes;
     if(e.codec)++_compressed_records;
     const auto now=std::chrono::steady_clock::now();
     if(!_published || _end-_synced_end>=64u*1024u*1024u ||
         now-_last_sync>=std::chrono::seconds(5))checkpoint(false);
   }
+  bool synced() const { return _synced_end==_end; }
   void checkpoint(bool last) {
     _out.flush();
     if(!_out)throw CacheIoError("flush journal for",_path,errno);
@@ -309,8 +312,8 @@ class MomentFileWriter {
     }
     _synced_end=_end;_last_sync=std::chrono::steady_clock::now();
     // Bound cumulative index traffic; data checkpoints never copy old payloads.
-    if(last || _indexed_count==0 || _index.size()>=2*_indexed_count ||
-        _index.size()-_indexed_count>=4096) {
+    if(_indexed_file && (last || _indexed_count==0 || _index.size()>=2*_indexed_count ||
+        _index.size()-_indexed_count>=4096)) {
       // Failure to publish an optional index does not invalidate committed data.
       try {write_cache_index(_path,_stamp,_end,_index);_indexed_count=_index.size();}
       catch(const CacheIoError&) {_indexed_count=_index.size();}
@@ -323,7 +326,7 @@ class MomentFileWriter {
   std::unique_ptr<TemporaryMomentFile> _working;
   std::fstream _out;
   std::map<MomentKey,CacheEntry> _index;
-  bool _published=false;
+  bool _indexed_file=true, _published=false;
   std::uint64_t _stamp=0,_end=0,_synced_end=0;
   std::size_t _indexed_count=0;
   std::uint64_t _new_records=0,_raw_bytes=0,_stored_bytes=0,_compressed_records=0;

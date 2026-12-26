@@ -75,7 +75,20 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       double center = 0.0;
       double half_width = 0.0;
       std::vector<double> moments;
+      int probes = 0;
+      bool converged = false;
+      int streak = 0;
+      std::uint64_t cached_hash = 0;
+      kpm::MomentKey checkpoint_key{};
+      kpm::MomentFileRecord checkpoint_record{};
+      bool partial = false, wrote_partial = false;
+      std::vector<double> statistics;
     };
+
+    template<class Expand>
+    void adaptive_trace(SpectrumMoments&, std::int64_t, int, Expand) const;
+    void adaptive_csr(SpectrumMoments&, std::int64_t, int, int, int*, int*,
+        libMesh::Complex*, int, int) const;
 
     using MomentCache = std::map<libMesh::Point, const SpectrumMoments*>;
 
@@ -136,6 +149,7 @@ class TC_DLLOCAL Kpm : public SimulationInterface
       kpm::MomentFileRecord& record;
       bool time_reversed = false;
       std::atomic<bool>* completed = nullptr;
+      bool adaptive = false;
     };
 
     bool local_spectra() const { return _plot_ldos || _plot_pdos || _plot_ldos_statistics; }
@@ -196,9 +210,16 @@ class TC_DLLOCAL Kpm : public SimulationInterface
     bool _gpu_overlap = true, _pipeline_enabled = false, _gpu_worker_failed = false;
     std::string _atomistic_name;
     std::string _load_cache_from;
+    double _checkpoint_interval = 0;
+    std::string _partial_output;
+    kpm::MomentFileConfig _partial_config{};
+    std::vector<double> adaptive_payload(const SpectrumMoments&, int, const std::vector<double>&) const;
     std::array<unsigned int, 3> _number_of_elements{};
     int _num_moments = 1024;
     int _num_probes = 8;
+    bool _auto_probes = false;
+    int _min_vectors = 2, _max_vectors = 64, _dos_min = 0, _dos_max = 0;
+    double _probe_rel = 0.01, _probe_abs = 1e-4;
     struct EnergyGridOptions
     {
       int points = 1001;
