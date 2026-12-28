@@ -27,6 +27,8 @@
 
 #include "VTKIO.h"
 #include "tibercad/base/RuntimeException.h"
+#include "tibercad/base/SimulationId.h"
+#include "tibercad/base/TiberCad.h"
 
 #include "libmesh/elem.h"
 #include "libmesh/mesh_base.h"
@@ -47,6 +49,31 @@
 
 using namespace std;
 
+namespace
+{
+void
+write_string_field(ostream& os, const string& name, const string& value)
+{
+  os << "<Array type=\"String\" Name=\"" << name
+     << "\" NumberOfTuples=\"1\" format=\"ascii\">\n";
+
+  // VTK ASCII strings are sequences of decimal byte values terminated by zero.
+  for (unsigned char c : value)
+    os << static_cast<unsigned int>(c) << ' ';
+  os << "0\n</Array>\n";
+}
+
+void
+write_metadata(ostream& os)
+{
+  os << "<FieldData>\n";
+  write_string_field(os, "TiberCADVersion", TiberCad::version_string());
+  write_string_field(os, "SimulationRunID", SimulationId::run_id());
+  write_string_field(os, "SimulationUUID", SimulationId::uuid());
+  write_string_field(os, "SimulationStartTime", SimulationId::start_time());
+  os << "</FieldData>\n";
+}
+}
 
 
 
@@ -609,6 +636,8 @@ TiberVTKIO::do_write(bool force)
     }
     of << "\">\n"
         << "<UnstructuredGrid>\n";
+
+    write_metadata(of);
 
     of.flush();
     of.close();

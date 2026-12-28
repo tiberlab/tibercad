@@ -116,6 +116,10 @@ class TiberCad
 
 
     //! The full TiberCAD version string
+    /*!
+     * The version string includes a git revision string, the branch name
+     * and optionally the compilation date.
+     */ 
     static std::string version_string(bool include_compilation_date = false);
 
 
@@ -141,6 +145,10 @@ class TiberCad
 
     //! The full git commit hash of the code that produced this build
     static const std::string& git_hash(void);
+
+
+    //! The git branch name
+    static const std::string& git_branch(void);
 
 
     //! Get the directory where to put output files
@@ -198,6 +206,9 @@ class TiberCad
     //! Last modified date
     static const std::string _git_modified;
 
+
+    //! The git branch name of the code that produced this build
+    static const std::string _git_branch;
 
     //! Compilation date
     static const std::string _compilation_date;

@@ -129,6 +129,15 @@ DEC::init(void)
     // calculation, even if we use interpolation for Hodge construction.
     // This is due to the fact that we use a single center point, i.e.
     // subdivision is only for interpolation.
+    //
+    // All contributions are *signed*: if the center lies outside the
+    // element (circumcentric dual of an obtuse triangle or of a
+    // non-well-centered tetrahedron), some of the sub-triangles/cones are
+    // inverted and must count negatively, so that the dual volumes still
+    // sum up to the element volume. The sign is taken relative to the same
+    // sub-triangle/cone built with the barycenter, which always lies inside.
+    const Point g = elem.vertex_average();
+
     for (unsigned int e = 0; e < elem.n_edges(); ++e)
     {
       unsigned int ni = elem.local_edge_node(e, 0);
@@ -145,7 +154,10 @@ DEC::init(void)
         // half-edges and the center point, which can be divided
         // into two triangles. This is the contribution
         // of the triangle formed with edge e.
-        vol = 0.5 * axb.norm();
+        // The reference normal makes this work for triangles embedded
+        // in 3D (e.g. boundary faces) as well.
+        Point ref = a.cross(g - elem.point(ni));
+        vol = 0.5 * (axb * ref) / ref.norm();
       }
       else
       {
@@ -163,7 +175,8 @@ DEC::init(void)
           {
             Point c = elem.side_ptr(s)->vertex_average() - elem.point(ni);
             double part_vol = 1.0 / 6.0 * a * (b.cross(c));
-            vol += std::abs(part_vol);
+            double ref_vol  = a * ((g - elem.point(ni)).cross(c));
+            vol += (ref_vol < 0) ? -part_vol : part_vol;
           }
         }
       }
@@ -495,9 +508,22 @@ DEC::get_hodge(libMesh::DenseMatrix<double>& hodge,
       // Also, there is no need to use a mimetic Hodge.
       for (unsigned int e = 0; e < _primal.size(); ++e)
       {
-        // we use the midpoint of the dual edge segment as integration point
-        Point q_point = 0.5 * (_midpoints[e] + center);
+        // We evaluate the Whitney forms at the dual segment's own midpoint
+        // (not the primal edge's midpoint): since each w_i is affine over
+        // the triangle, this is the exact single-point quadrature rule for
+        // the flux of w_i through that segment. The choice only matters for
+        // off-diagonal entries used in an asymmetric contraction (e.g. the
+        // SG/mobility-weighted current terms, where the per-edge weight
+        // varies across the triangle); for the symmetric D0^T*H*D0
+        // contraction used in the Poisson assembly it is provably
+        // irrelevant -- Sum_i D0(i,k)*w_i(x) = grad(lambda_k) is constant
+        // over the triangle, so the result reduces to the exact P1-FEM
+        // (cotangent-Laplacian) stiffness matrix regardless of which point
+        // along the primal-midpoint-to-center segment is used here, for
+        // both the circumcentric and barycentric dual.
+        Point q_point = _midpoints[e];
         RealGradient dual = center - _midpoints[e];
+        q_point = q_point + 0.5 * dual; // move to the midpoint of the dual segment
 
         Point tmp = _primal[e].cross(dual);
 
@@ -525,6 +551,18 @@ DEC::get_hodge(libMesh::DenseMatrix<double>& hodge,
       // functions (i.e. as columns below), not as independent Hodge rows,
       // just like they are excluded from the dual volume calculation in
       // init().
+      //
+      // The dual face of edge e is made of the triangles
+      // (midpoint, side center, element center). Their orientation must
+      // follow the vertex order, not the geometry: if the center lies
+      // outside the element (circumcentric dual of a non-well-centered
+      // tetrahedron), a triangle can be inverted and must then contribute
+      // with reversed normal, otherwise the dual cells do not close and the
+      // result is no longer consistent (it fails the linear patch test).
+      // The orientation sign is therefore fixed with the barycenter, which
+      // always lies inside the element.
+      const Point g = _elem->vertex_average();
+
       for (unsigned int e = 0; e < _elem->n_edges(); ++e)
       {
         unsigned int ni = _elem->local_edge_node(e, 0);
@@ -532,6 +570,7 @@ DEC::get_hodge(libMesh::DenseMatrix<double>& hodge,
 
         // first basis vector for surface patch
         Point v = _center - _midpoints[e];
+        Point v_ref = g - _midpoints[e];
 
         for (unsigned int s = 0; s < _elem->n_sides(); ++s)
         {
@@ -545,8 +584,8 @@ DEC::get_hodge(libMesh::DenseMatrix<double>& hodge,
             // the cross product of the two basis vectors gives the normal vector to the surface patch
             Point n = v.cross(w);
 
-            // check orientation of the normal vector
-            if (n * a < 0)
+            // orientation of the normal vector, from the reference patch
+            if (v_ref.cross(w) * a < 0)
               n *= -1;
 
             // we use the midpoint of the dual edge patches as integration points
@@ -621,7 +660,7 @@ DEC::get_center(const libMesh::Elem& elem) const
       else
       {
         center = circumcenter(elem);
-        if ((_dual_constr == MIXED) && !elem.contains_point(_center))
+        if ((_dual_constr == MIXED) && !elem.contains_point(center))
           center = elem.vertex_average();
       }
     }
@@ -641,7 +680,7 @@ DEC::get_center(const libMesh::Elem& elem) const
       else
       {
         center = circumcenter(elem);
-        if ((_dual_constr == MIXED) && !elem.contains_point(_center))
+        if ((_dual_constr == MIXED) && !elem.contains_point(center))
           center = elem.vertex_average();
       }
     }
@@ -664,22 +703,16 @@ DEC::circumcenter(const libMesh::Elem& elem) const
 
   if ((dim == 2) && (elem.n_nodes() == 3))
   {
-    Point a, b, c;
+    // Plane-independent formula: the triangle may be embedded in 3D, e.g.
+    // a boundary face of a tetrahedral mesh. (A formula using only the
+    // x and y coordinates degenerates for faces normal to the xy-plane.)
+    const Point& a = elem.point(0);
+    Point ab = elem.point(1) - a;
+    Point ac = elem.point(2) - a;
+    Point n = ab.cross(ac);
 
-    a = elem.point(0);
-    b = elem.point(1);
-    c = elem.point(2);
-
-    double d = 2 * (a(0) * (b(1) - c(1)) +
-                    b(0) * (c(1) - a(1)) + c(0) * (a(1) - b(1)));
-
-    x_i(0) = a.norm_sq() * (b(1) - c(1)) + b.norm_sq() * (c(1) - a(1)) +
-             c.norm_sq() * (a(1) - b(1));
-    x_i(1) = a.norm_sq() * (b(0) - c(0)) + b.norm_sq() * (c(0) - a(0)) +
-             c.norm_sq() * (a(0) - b(0));
-    x_i(1) *= -1;
-    x_i /= d;
-
+    x_i = a + (ac.norm_sq() * n.cross(ab) + ab.norm_sq() * ac.cross(n)) /
+                (2.0 * n.norm_sq());
   }
   else if ((dim == 3) && (elem.n_nodes() == 4))
   {

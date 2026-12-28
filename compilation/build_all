@@ -1,4 +1,6 @@
 #!/bin/bash
+set -e
+set -o pipefail
 
 if test -e variables.sh
 then
@@ -7,9 +9,10 @@ fi
 
 
 
-if test -e ${MPIEXEC}
+MAKE_MPI=
+if test -n "${MPIEXEC:-}" && test -x "$MPIEXEC"
 then 
-  MPIBINDIR=$(dirname $MPIEXEC)
+  MPIBINDIR=$(dirname "$MPIEXEC")
 
   export CC=${MPIBINDIR}/mpicc
   export CXX=${MPIBINDIR}/mpicxx
@@ -31,7 +34,7 @@ if test "${MAKE_MPI}x" != "x"
 then 
   echo "MPI not yet present, I will now compile MPI"
   echo "Re-run build_all after this has finished"
-  if ${MPIFLAVOR} = "ompi"
+  if test "$MPIFLAVOR" = "ompi"
   then
     ./build_mpi
   else
@@ -39,6 +42,7 @@ then
   fi
 
   echo "Finished installing MPI. Now re-run build_all."
+  exit 2
 else
   if test ! -e "${SDKDIR}/x86_64-linux/lib/libpetsc_real.so"
   then
@@ -57,7 +61,7 @@ else
   fi
   if test ! -e "${SDKDIR}/x86_64-linux/lib/libmesh_devel.so"
   then
-    echo "Build BOOST"
+    echo "Build libMesh"
   ./build_libmesh
   fi
 
