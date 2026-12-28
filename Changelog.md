@@ -9,6 +9,7 @@ Modules can have their own changelog file.
 
 ### Added
 
+- new KPM (Kernel Polynomial Method) module
 
 ### Fixed
 

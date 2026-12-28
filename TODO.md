@@ -12,20 +12,21 @@ own TODO list. For historical reason, some module-specific TODO's are left in th
 - [ ] eliminate tiberCAD.in in bin, transfer to tiberCAD.sh.in and link  
 - [ ] eliminate interlayer for libMesh system and solver classes (and solver re-implementations)
 - [ ] add more useful common API for projecting quantum states on bases/orbitals
-- [ ] change input parser so that it reads first into a string (with all includes) and then parses 
 - [ ] change get_solution to have source argument, to allow different meshes more easily  
 - [ ] allow reading individual meshes in modules
-- [ ] get rid of read_database(), put database access into get_option() and get_parameter()  
 - [ ] throw exception if get_option() gets a string with "$"  
 - [ ] in 1D/2D check if mesh is along x or in x/y  
 - [ ] improve/document tunneling current (analytical model)  
 - [ ] implement inspect output  
 - [ ] in DriftDiffusion, put calculated currents into contacts  
 - [ ] implement model for Zb valence band mass at small strain  
-- [ ] allow for more complex aomistic structures, like wz-zb
 
 ### In Progress
 
+- [ ] allow for more complex aomistic structures, like wz-zb
+- [ ] add metadata in output files / change output format
+- [ ] change input parser so that it reads first into a string (with all includes) and then parses 
+- [ ] get rid of read_database(), put database access into get_option() and get_parameter()  
 - [ ] eliminate Tensor1 and Tensor2 in favor of libmesh classes
 - [ ] add possibility to have independent meshes  
 - [ ] add transient solver 
