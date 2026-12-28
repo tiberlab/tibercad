@@ -29,6 +29,7 @@ extensions = ['sphinx.ext.autodoc', 'sphinx.ext.doctest', 'sphinx.ext.intersphin
 
 
 # pngmath options
+imgmath_image_format = 'svg'
 imgmath_latex_preamble = '\\usepackage{caption}'
 
 # Add any paths that contain templates here, relative to this directory.
@@ -68,7 +69,7 @@ today_fmt = '%B %d, %Y'
 
 # List of patterns, relative to source directory, that match files and
 # directories to ignore when looking for source files.
-exclude_patterns = ['_build', 'modules']
+exclude_patterns = ['_build', 'modules', 'Modules.rst', 'input/*.rst']
 
 # The reST default role (used for this markup: `text`) to use for all documents.
 #default_role = None
@@ -124,7 +125,8 @@ html_favicon = "../data/tibercad_ico.ico"
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
 # so a file named "default.css" will overwrite the builtin "default.css".
-html_static_path = ['_static']
+#html_static_path = ['_static']
+html_static_path = []
 
 # If not '', a 'Last updated on:' timestamp is inserted at every page bottom,
 # using the given strftime format.
@@ -269,4 +271,5 @@ epub_copyright = u'2012, TiberLAB srl'
 
 
 # Example configuration for intersphinx: refer to the Python standard library.
-intersphinx_mapping = {'http://docs.python.org/': None}
+#intersphinx_mapping = {'http://docs.python.org/': None}
+intersphinx_mapping = {}

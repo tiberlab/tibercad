@@ -7,8 +7,6 @@ Welcome to TiberCAD's manual
 .. toctree::
    :maxdepth: 3
 
-   :noindex:
-
    Introduction
    Tiber_input.rst
    Theory

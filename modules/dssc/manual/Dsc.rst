@@ -575,14 +575,6 @@ The available variables are reported in tables :ref:`Nodal quantities<dsc_nodal>
 
 
 
-.. |more| image:: ../data/more.png
-    :scale: 50%
-
-.. |warn| image:: ../data/warn.png
-    :scale: 50%
-
-.. |idea| image:: ../data/idea.png
-    :scale: 50%
 
 
 
@@ -653,10 +645,10 @@ Definition of dsc.tib::
           the electrolyte is present and there is no semiconductor. By default the dssc module assumes that a certain region 
           contains both the semiconductor and the electrolyte (porous material).
 
-::
+
 
 Definition of  Simulation Modules  and  Boundary Conditions 
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ::
 
   # Definition of  Simulation Models  and associated Boundary Conditions 

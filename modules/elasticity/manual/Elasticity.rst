@@ -497,7 +497,7 @@ Example::
 
 
 Example 1: Strain  in  heterostructures
--------
+---------------------------------------
 
 In the following example we will compute the strain induced by the lattice mismatch in a system comprising a layer of GaN between two contacts of :math:`Al_{x}Ga_{1-x}N`. 
 
@@ -602,7 +602,7 @@ Finally, the **Simulation** block  reads ::
 
   }
 
- where the default name ``elasticity``  is used. 
+where the default name ``elasticity``  is used.
 By default, files for a 3D system are written in *vtu* format which can be read from *Paraview*. 
 Strain output data  are shown below.
 
@@ -617,7 +617,7 @@ Fig. :ref:`Strain components<fig.elasticity02>` shows the  strain components alo
 
 
 Example 2: Piezoelectric nanogenerator
-------------------------------------
+--------------------------------------
 
 In this example we will compute the output potential of a piezoelectric nanogenerator based on a vertical compressed ZnO nanowire. The cylindrical column, oriented along the :math:`z`-axis, has a radius of 150 nm and is 4 :math:`\mu m` high.
  

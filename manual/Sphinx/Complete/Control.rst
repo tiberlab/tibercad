@@ -5,15 +5,15 @@ Controlling the Simulation
 ..
   .. index:: double:Simulations;sweep
 
-================
+====================
 Tools for Simulation
-================
+====================
 
 .. _Parallel:
 
 
 Parallel execution
----------
+------------------
 
 tiberCAD may be executed in parallel on a number *n* of processors by typing:
 
@@ -397,7 +397,7 @@ Petsc solver
 
 
 Linesearch solver
-................
+.................
 
 
  ``absolute_tolerance`` : double

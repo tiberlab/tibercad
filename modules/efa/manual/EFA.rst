@@ -278,7 +278,7 @@ the total number of calculated eigenstates will be 20, 10 in CB and 10 in VB.
 
 
 Quantum density calculation
-^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 
 
@@ -347,7 +347,7 @@ the states. The :math:`+` sign is for electrons, the :math:`-` sign is for holes
 
 
 Calculation of quantum dispersion
-^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 
 Within  the **Module**  ``efaschroedinger``  it is possible to calculate the dependence of quantum eigenstates 

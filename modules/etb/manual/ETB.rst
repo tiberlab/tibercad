@@ -400,7 +400,7 @@ By defining *MeshStatesNodes* (or *MeshStates* in 1D), square  modules of  the  
 
 
 Band structure calculation
-^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 
 Within  the **Module** ``empirical_tb``   it is possible to calculate the dependence of quantum eigenstates 

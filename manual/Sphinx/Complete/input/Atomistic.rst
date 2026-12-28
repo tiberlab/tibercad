@@ -168,7 +168,7 @@ Two  optional blocks may  be  present in  **Atomistic**  block:
 
 
 Block  **alloy_statistics**
-^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
  
 This  block performs  the  calculation of   the local concentration  by averaging over small 
@@ -193,7 +193,7 @@ The  following kewords may  be  defined in **alloy_statistics**  block
 
 
 Block **radial_distribution**
-^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 
 If this block is declared, the radial distribution function, g(r), is computed. The distribution represents the probability density 
@@ -223,7 +223,7 @@ The  following kewords may  be  defined in **radial_distribution**  block:
     other species present in the atomistic structure. Files are produced in output with names given by
     *<structure_name_Specie_radial_suffix>*.dat, with column structure  ::
 
-    r   specie_1  specie_2   ...
+      r   specie_1  specie_2   ...
    
 
     In practice each column represents the probability density to find a specie *specie_i* 
@@ -237,7 +237,7 @@ The  following kewords may  be  defined in **radial_distribution**  block:
 
 
 Importing an external file
------------------------
+--------------------------
 
 
 
@@ -277,7 +277,7 @@ In  1 and  2D, however,  the atomic  stuctures are  in  any case built with at  
 
 
 Use of  random alloy generator
------------------------
+------------------------------
 
 
 

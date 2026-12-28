@@ -262,7 +262,7 @@ whole structure. More details about the atomistic generator can be found in  :re
 
 
 Parallel block
-^^^^^^^^^^^^
+^^^^^^^^^^^^^^
 
 The definition of the options for a parallel execution of the simulation can be done using the keyword ``Parallel``. 
 
@@ -557,7 +557,7 @@ http://www.aptplot.com/aptplot/
 
 
 Mesh-based quantities
-^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^
 
 The ``mesh-based`` quantities are all the quantities associated with the nodes of the mesh,
 such as Fermi level, electron and hole density, conduction and valence band, etc., together
@@ -576,7 +576,7 @@ step ``Vb = 1.1`` will be found in the file:
   ``dd_Vb_1.1_msh.vtu``
 
 Mesh-independent quantities
-^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The ``mesh-independent`` quantities are the quantities which are not associated to the
 mesh, for example current at the contacts of a diode or quantized energy levels in a
@@ -590,6 +590,7 @@ where ``sweep_name`` is the name of the ``sweep``
 performed, for example
 
   ``sweep_drain_driftdiffusion.dat``
+
 The mesh independent results for every sweep step are stored in this file.
 
 
@@ -603,85 +604,61 @@ Material database
 
 
 
+.. _material_list:
 
-..  math::
-    :nowrap:
-    :label:
+.. csv-table:: List of materials
+   :header: "Name", "Crystal structure", "Type"
 
-     \begin{table}[!ht]
-     %\center
-     \begin{minipage}[t]{8cm}
-     \begin{tabular}{l|c|l}
-     \multicolumn{3}{c}{\textbf{Material list}} \\
-     \hline
-     \textbf{Name}  & \textbf{Crystal structure} & \textbf{Type}  \\
-     \hline
-     \hline
-     \texttt{Air} & - & - \\
-     \texttt{AlAs} & zb & binary \\
-     \texttt{AlAsP} & zb & ternary \\ 
-     \texttt{AlAsSb} & zb & ternary  \\
-     \texttt{AlGaAs} & zb & ternary  \\
-     \texttt{AlGaN} & wz & ternary  \\
-     \texttt{AlGaP} & zb & ternary  \\
-     \texttt{AlGaSb} & zb & ternary  \\
-     \texttt{AlInAs} & zb & ternary  \\
-     \texttt{AlInGaAs} & zb & quaternary  \\
-     \texttt{AlInGaP} & zb & quaternary  \\
-     \texttt{AlInN} & wz & ternary  \\
-     \texttt{AlInP} & zb & ternary  \\
-     \texttt{AlInSb} & zb & ternary  \\
-     \texttt{AlN} & wz & binary \\
-     \texttt{AlP} & zb & binary \\
-     \texttt{AlPSb} & zb & ternary  \\
-     \texttt{AlSb} & zb & binary \\
-     \texttt{GaAs} & zb & binary \\
-     \texttt{GaAsP} & zb & ternary  \\
-     \texttt{GaAsSb} & zb & ternary  \\
-     \texttt{GaInP} & zb & ternary  \\
-     \texttt{GaInSb} & zb & ternary \\ 
-     \texttt{GaN} & wz & binary \\
-     \texttt{GaP} & zb & binary 
-     \end{tabular}
-     \end{minipage}
-     \hspace{0.5cm}
-     \begin{minipage}[t]{8cm}
-     \begin{tabular}{l|c|l}
-     \multicolumn{3}{c}{\textbf{Material list}} \\
-     \hline
-     \textbf{Name}  & \textbf{Crystal structure} & \textbf{Type}  \\
-     \hline
-     \hline
-     \texttt{GaPSb} & zb & ternary \\ 
-     \texttt{GaSb} & zb & binary \\
-     \texttt{Ge} & zb & simple \\
-     \texttt{InAs} & zb & binary \\
-     \texttt{InAsP} & zb & ternary  \\
-     \texttt{InAsSb} & zb & ternary  \\
-     \texttt{InGaAs} & zb & ternary  \\
-     \texttt{InGaN} & zb & ternary  \\
-     \texttt{InGaSb} & zb & ternary  \\
-     \texttt{InN} & wz & binary \\
-     \texttt{InP} & zb & binary \\
-     \texttt{InPSb} & zb & ternary  \\
-     \texttt{InSb} & zb & binary \\
-     \texttt{Pentacene} & - & molecular \\
-     \texttt{Perowskite} & - & organic  \\
-     \texttt{Alq3} & - & organic \\
-     \texttt{aNPD} & - & -  \\
-     \texttt{Si} & zb & simple \\
-     \texttt{SiGe} & zb & binary  \\
-     \texttt{SiN} & zb & binary  \\
-     \texttt{SiO2} & zb & binary \\
-     \texttt{HfO2} & zb & binary \\
-     \texttt{TiO2mes} & - & mesoporous \\    
-     \texttt{ZnO} & zb & binary \\
-     \texttt{ZrO2} & zb & binary 
-     \end{tabular}
-     \end{minipage}
-     \caption{List of Materials}
-     \label{table:material_list}
-     \end{table}
+   Air, -, -
+   AlAs, zb, binary
+   AlAsP, zb, ternary
+   AlAsSb, zb, ternary
+   AlGaAs, zb, ternary
+   AlGaN, wz, ternary
+   AlGaP, zb, ternary
+   AlGaSb, zb, ternary
+   AlInAs, zb, ternary
+   AlInGaAs, zb, quaternary
+   AlInGaP, zb, quaternary
+   AlInN, wz, ternary
+   AlInP, zb, ternary
+   AlInSb, zb, ternary
+   AlN, wz, binary
+   AlP, zb, binary
+   AlPSb, zb, ternary
+   AlSb, zb, binary
+   GaAs, zb, binary
+   GaAsP, zb, ternary
+   GaAsSb, zb, ternary
+   GaInP, zb, ternary
+   GaInSb, zb, ternary
+   GaN, wz, binary
+   GaP, zb, binary
+   GaPSb, zb, ternary
+   GaSb, zb, binary
+   Ge, zb, simple
+   InAs, zb, binary
+   InAsP, zb, ternary
+   InAsSb, zb, ternary
+   InGaAs, zb, ternary
+   InGaN, zb, ternary
+   InGaSb, zb, ternary
+   InN, wz, binary
+   InP, zb, binary
+   InPSb, zb, ternary
+   InSb, zb, binary
+   Pentacene, -, molecular
+   Perowskite, -, organic
+   Alq3, -, organic
+   aNPD, -, -
+   Si, zb, simple
+   SiGe, zb, binary
+   SiN, zb, binary
+   SiO2, zb, binary
+   HfO2, zb, binary
+   TiO2mes, -, mesoporous
+   ZnO, zb, binary
+   ZrO2, zb, binary
 
 
     
@@ -736,7 +713,7 @@ Input files Examples
 .. _Input_Ex1:
 
 1D Bulk Silicon
-^^^^^^^^^^^^
+^^^^^^^^^^^^^^^
 
 
 
@@ -936,14 +913,14 @@ Note that the  ``Regions`` **substrate**, **contact**, **oxide** correspond to t
   }
              
 
-Note  that the names of  the   ``Contact`` boundary  regions,  are the  names of the  *Physical Line* objects created in :ref:`GMSH_Ex2`. ::
+Note  that the names of  the   ``Contact`` boundary  regions,  are the  names of the  *Physical Line* objects created in :ref:`GMSH_Ex2`.
 
 
 
 
 
 Example of Input file: 2D HEMT
-^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 
 Here is an example of the input file template::

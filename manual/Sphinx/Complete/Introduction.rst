@@ -66,8 +66,6 @@ Linux installation procedure
 
 To install tiberCAD under Linux, download and run the self-extracting installer
 ``tibercad-3.x-x86_64-linux_installer.sh``
-
-.. ``tibercad-3.x-ARCH_installer.sh``, where ARCH corresponds to your hardware architecture,
 and follow the installation instructions.
 
 After installation, copy your license file ``tibercad.lic`` into the ``license`` subdirectory
@@ -110,8 +108,7 @@ from there.
 If you cannot run tiberCAD by double clicking a tiberCAD input file (the files with extension ``.tib``), then the input
 files may not be correctly associated with the tiberCAD executable. In this case,
 try to establish the association by right-clicking the input file, choosing 
-
-  ``open with... >> Choose Program... >> Browse...``,
+``open with... >> Choose Program... >> Browse...``,
 browsing to the tiberCAD installation directory and choosing the tiberCAD executable, ``tibercad.exe``.
 
 Linux

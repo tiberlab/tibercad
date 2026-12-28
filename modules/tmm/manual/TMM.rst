@@ -22,8 +22,8 @@ It can also be used to calculate Reflection, Transmision and absorption of the m
 Solution/Plot variables
 -----------------------
 
-The solution variables available for plotting and for interaction with other modules are
-given in :ref:`Plotting variables<TMM_solutions>`.
+The ``plot`` option selects the output variables. For external illumination,
+see :ref:`TMM_solutions`. Example 4 shows the variables for a dipole source.
 
 
 
@@ -50,6 +50,8 @@ Incident wave (External source)
 
 Incident wave boundry condition(external source) should be used to determine incoming wave point. It should be noted that this point shouldn't be at the middle of the geometry. 
 
+::
+
   		Contact point1
   		{
   			type = incident_wave
@@ -62,10 +64,14 @@ Dipole Coordinate (Internal source)
 With this parameter one can specify coordinate of the dipoles, the value should mesh based (similer to geometry).
 it is possiable to solve for both external source and
 
+::
+
 	dipole_coordinate = 200
 
 Or
 
+
+::
 
 	dipole_coordinate = ( 100 200 300)
 
@@ -79,10 +85,14 @@ Dipole orientation can be 'V' or 'H', it would be possiable to solve for both of
 
 examples of TM mode with Horizental dirrection:
 
+::
+
   polarization = TM
   orientation = H
 
 Solving for TE and TM mode with both horizental and vertical dirrection:
+
+::
 
   polarization = TEM
   orientation = VH
@@ -94,10 +104,16 @@ This parmeter specify the power of the Dipole. in the case of multiple dipole, b
 dipoles would be identical, but it is possiable to defing non uniform power.
 
 Uniform emission:
+
+::
+
 	  dipole_power = 0.2
 	  dipole_coordinate = ( 100 200 300)
 
 Non-Uniform emission:
+
+::
+
 	  dipole_power = (0.2 0.3 0.4)
 	  dipole_coordinate = ( 100 200 300)
 
@@ -109,11 +125,16 @@ of the radial wave number, one could specify the ratio of the radial wave number
 ('z' componenet). in this way ratio of '0' equal to normal incident and ratio of '1' means 90[deg] emission angle.
 
 Solving for single angle:
-	
+
+::
+
 	  dipole_steps = 0
 	  dipole_ratio = 0 // solving only for 0[deg] emission
 
 Solving for a range of angles:  
+
+::
+
 	  dipole_steps = 100
 	  dipole_ratio = 1 // solving from 0[deg] to 90[deg] emission angle with 100 steps
 
@@ -122,11 +143,15 @@ reflectivity ( Used only for External source)
 this parameter indicate reflectivity at the other side of Incoming wave. 
 back_reflectivity = 1 is equal to total reflection at the end of the geometry.
 
+::
+
 		back_reflectivity = 0
 
 incident angle ( Used only for External source)
 -----------------------------------------------
 This parameter determin angle of the incoming external wave. The value should be less than 90[deg].
+
+::
 
 		incident_angle = 0
 
@@ -135,13 +160,19 @@ Wave Length ( Used for External source as well as Internal source)
 There are two ways to specify emission angle of the external and internal source.
 First by giving exact value of the Wave length in form of scaler or vector in "nm" unit:
 
+::
+
 	wavelengths = 450
 
 Or
-	
+
+::
+
 	wavelengths = (300 400 500)
 	
 Secondly it is possiable to define a range of wavelengths and steps of the wave lengths:
+
+::
 
   wavelength_lower_lim = 300
   wavelength_steps = 1
@@ -151,10 +182,12 @@ Secondly it is possiable to define a range of wavelengths and steps of the wave 
 
 
 Incoherency ( Used only for External source)
----------------
+--------------------------------------------
 for Coherence layers this parameter should be zero. by setting this parameter to one, corresponding layer will be considered
 as an Incoherent layer. This feature is usfull for simulation of thick layers such as Glass. Thisfeatre is only applied for external source
 calculations.
+
+::
 
   		Region Glass 
   		{
@@ -168,10 +201,14 @@ calculations.
 
 
 
+.. _TMM_solutions:
+
 Example 1
 --------------
 In the following example, we model a silver back contact and calculate optical parameters.
 The model consits of 3 regions, one silver layer between two air layer and all layers are coherent.
+
+::
 
 	Device
 	{
@@ -197,6 +234,8 @@ The model consits of 3 regions, one silver layer between two air layer and all l
 
 In the modules section, we will define which Tmm Outputs we are intested in for instance, Generation Rate  or Reflectio or... .
 
+::
+
 	Module tmm
 	{ 
  		name = tmm_study 
@@ -206,11 +245,15 @@ In the modules section, we will define which Tmm Outputs we are intested in for 
 Then we have define wavelength spectrum for simulation by given value to two parameters of "up_lambda" and "down_lambda"(unit is nm).
 make sure than "down_lambda" should has a lower value.
 
+::
+
   		wavelength_lower_lim = 300
   		wavelength_steps = 10
   		wavelength_uper_lim = 1000
 
 We should also define incomin wave point( in this example due to symetry it dosnt make any diffenet)
+
+::
 
   		Contact point1
   		{
@@ -218,7 +261,9 @@ We should also define incomin wave point( in this example due to symetry it dosn
   		}
 
 At the end we will define Normal Incident and zero back reflection.
-  
+
+::
+
 		incident_angle = 0
 		back_reflectivity = 0
 
@@ -235,6 +280,8 @@ At the end we will define Normal Incident and zero back reflection.
 Example 2
 ------------
 In this example transmition and reflection of a thcik layer of Glass has been simulated using TMM module. The Glass is simulated by adding a Inoherence model for the layer. Incogerence parameter of the Glass is set to be '1' while other layer remain '0'.
+
+::
 
 	Device
 	{
@@ -257,8 +304,11 @@ In this example transmition and reflection of a thcik layer of Glass has been si
    			material = Air
   		}
 	}
-in the modules section, wavelength spectrum has been set to be 300~950nm, incident angle and reflectivity are set to be '0'.
+
+In the modules section, wavelength spectrum has been set to be 300~950nm, incident angle and reflectivity are set to be '0'.
 Point1 is the postion of the incoming wave.
+
+::
 
 	Module tmm
 	{ 
@@ -296,6 +346,9 @@ Oerder of the layers are as follow:
 Air / Glass / ITO / PTAA / PSK / SO2 / Ag / Air
 
 The Device is defined as follow:
+
+::
+
 	Device
 	{
   		meshfile = bulk.msh 
@@ -353,6 +406,9 @@ The Device is defined as follow:
 	}
 
 TMM Module configuration is:
+
+::
+
 	Module tmm
 	{ 
  		name = tmm_study 
@@ -374,28 +430,30 @@ TMM Module configuration is:
 
 
 
- Example 4
+Example 4
 ------------
 This example solve for TE mode with H orientation for 0[deg] up to 90[deg] emission angle with dipole power of 0.2. Dipole located at coordinate 500.
 
-Module tmm
-{ 
-  
-  name = tmm_study 
-  plot = (Internal_Source_ElectricField,Internal_Poynting,Internal_Power,Internal_Absorption)
-  wavelengths = 300
-  dipole_steps = 200
-  dipole_ratio = 1
-  polarization = 1
-  orientation = 0
-  dipole_power = 0.2
-  dipole_coordinate = 500
+::
 
-  Physics 
+  Module tmm
   {
 
-  }
+    name = tmm_study
+    plot = (Internal_Source_ElectricField,Internal_Poynting,Internal_Power,Internal_Absorption)
+    wavelengths = 300
+    dipole_steps = 200
+    dipole_ratio = 1
+    polarization = 1
+    orientation = 0
+    dipole_power = 0.2
+    dipole_coordinate = 500
 
-}
+    Physics
+    {
+
+    }
+
+  }
 
 

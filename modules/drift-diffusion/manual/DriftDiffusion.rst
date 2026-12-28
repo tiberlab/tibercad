@@ -305,6 +305,7 @@ With this model, the local DOS is obtained from the solution of the :math:`Schr\
 
  ``quantum_simulation`` 
      The name of a quantum density simulation. This will use the quantum mechanical particle density in the regions it was calculated. More than one simulations can be specified as a vector. In this case the sum of all quantum densities is taken.
+
 If  ``quantum_simulation`` is specified, the following additional options control the mixing between
 classical and quantum density:
 
@@ -580,7 +581,7 @@ The material data file and the input file use the same keyword C for the paramet
 database value can be overridden from the input file as described for SRH recombination.
 
 Langevin (radiative) recombination
-.................................
+..................................
 
 The Langevin recombination model can be enabled in the input file by defining a
 ``recombination`` submodel of type ``langevin`` .
@@ -666,7 +667,7 @@ Mobility models
 
 The models to be used for electrons and holes can be defined in a single submodel
 block or independently using two blocks. The corresponding keywords are mobility or
- ``electron_mobility`` and ``hole_mobility`` , i.e.
+``electron_mobility`` and ``hole_mobility`` , i.e.
 
 ::
 
@@ -925,7 +926,7 @@ Field assisted mobility model
 The field assisted mobility model describes the enhancement of the carrier mobility by an electric field in organic
 semiconductors. It is identified by the identifier field_enhanced. 
 
-The model is given by equation [devometterelareference]_:
+The model is given by the following equation.
 
 .. math::
    :label: dd_eq_fieldassistedmodel
@@ -1375,7 +1376,7 @@ Each trap model will induce automatically a SRH recombination model as in the bu
 case.
 
 :math:`Schr\ddot{o}dinger`/Poisson/Drift-Diffusion calculations
------------------------------------------------------
+---------------------------------------------------------------
 
 tiberCAD is able to perform selfconsistent :math:`Schr\ddot{o}dinger`-Poisson or :math:`Schr\ddot{o}dinger`-Drift-Diffusion calculations.  For this purpose, a **density_of_states** model of type *quantum*
 has to be specified in **Physics** for at least one of
@@ -1519,7 +1520,7 @@ Again, ``quantum_el`` and  ``quantum_hl`` are  the  *efaschroedinger* simulation
      
 
 Example 1: pn diode
---------------
+-------------------
 
 The following example shows a minimal Drift-Diffusion module definition for a pn junction.
 
@@ -1557,7 +1558,7 @@ The following example shows a minimal Drift-Diffusion module definition for a pn
 .. _DD_Ex2:
 
 Example 2: Mosfet
----------------
+-----------------
 
 In this second example we show a 2D simulation of a silicon Mosfet device.
 The  ``GMSH`` model (see :ref:`GMSH_Ex2`) is shown in Fig. :ref:`GMSH model of the Mosfet <fig_dd_mosfet>`.
