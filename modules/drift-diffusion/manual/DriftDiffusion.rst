@@ -481,7 +481,8 @@ Shockley-Read-Hall (SRH) recombination
 The SRH recombination model can be enabled by defining a ``recombination`` submodel
 of type ``srh`` .
 
-SRH recombination is defined as follows:
+The SRH model describes recombination through traps [ShockleyRead1952]_ [Hall1952]_.
+The recombination rate is
 
 .. math::
     :label: dd_eq_recsrh
@@ -926,7 +927,8 @@ Field assisted mobility model
 The field assisted mobility model describes the enhancement of the carrier mobility by an electric field in organic
 semiconductors. It is identified by the identifier field_enhanced. 
 
-The model is given by the following equation.
+The mobility follows a Poole–Frenkel field dependence. For a discussion of this
+behavior in disordered organic materials, see [Novikov1998]_.
 
 .. math::
    :label: dd_eq_fieldassistedmodel

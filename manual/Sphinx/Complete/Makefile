@@ -130,8 +130,15 @@ doctest: findmodules
 	@echo "Testing of doctests in the sources finished, look at the " \
 	      "results in $(BUILDDIR)/doctest/output.txt."
 
+# Include module citations only in the shared bibliography.
+.PHONY: findmodules
 findmodules:
-	@rm -f Modules.rst
-	@find ../../../modules -type f -name "*.rst" | grep "/manual/" | while read filepath; do \
-		echo ".. include:: $$filepath" >> Modules.rst; \
+	@: > Modules.rst
+	@: > ModuleReferences.inc
+	@find ../../../modules -type f -path '*/manual/*.rst' | LC_ALL=C sort | while IFS= read -r filepath; do \
+		case "$$filepath" in \
+			*/References.rst) output=ModuleReferences.inc ;; \
+			*) output=Modules.rst ;; \
+		esac; \
+		printf '.. include:: %s\n' "$$filepath" >> "$$output"; \
 	done

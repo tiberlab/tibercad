@@ -1,0 +1,1 @@
+.. [Wachutka] Gerhard K. Wachutka, "Rigorous thermodynamic treatment of heat generation and conduction in semiconductor device modeling", *IEEE Transaction on Computer-aided Design*, vol. 9, pp. 11, 1990.
