@@ -36,6 +36,7 @@
 #include "libmesh/vector_value.h"
 #include "libmesh/parallel.h"
 
+#include <string>
 #include <vector>
 
 namespace libMesh
@@ -90,6 +91,9 @@ class Kspace
   //! Transform from relative to absolute coordinates
   void transform_point(libMesh::Point& p) const;
 
+  //! Identify translationally equivalent integration-mesh vertices.
+  libMesh::Point canonical_point(const libMesh::Point& p) const;
+
   //! Construct equivalent points according to the point group
   /*!
    * \param fold if true, fold into the 1st BZ
@@ -136,8 +140,11 @@ class Kspace
    //! Detect the symmetry class of the kspace
    void find_k_space_symmetry(void);
 
-   //!build k space grid
+   //! Build the integration mesh in reciprocal coordinates.
    void build_k_grid(void);
+   void build_periodic_grid();
+   void refine_k_wedge();
+   void mesh_directional_wedge();
 
    //!defines 1D  Brilluoin zone \f$ k \in [-{\bf K}/2; {\bf K}/2) \f$
    /*!
@@ -187,6 +194,11 @@ class Kspace
 
    //! number of nodes in k-domain
    std::vector<unsigned int>  num_nodes;
+
+   // Computed options, not added data members: preserve the public class layout.
+   std::string grid_mode() const;
+   double grid_spacing() const;
+   std::vector<unsigned int> periodic_divisions() const;
 
    //! matrix that rotates mesh
    Tensor2 transform_matrix;

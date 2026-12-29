@@ -47,6 +47,7 @@
 #endif
 
 #include <cstdio>
+#include <cstdlib>
 #include <getopt.h>
 
 
@@ -113,10 +114,17 @@ namespace
 int main (int argc, char** argv)
 {
 
-  /*
-   * As first thing, we start MPI
-   */
-  MPI_Init(&argc, &argv);
+  // Initialize MPI before the application and its dependent libraries.
+  // FUNNELED allows compute workers while MPI calls stay on the main thread.
+  // Modules must check the provided support before enabling compute workers.
+  // Preserve the launcher/OpenMP environment for existing modules.
+  int mpi_thread_support = MPI_THREAD_SINGLE;
+  const int mpi_status = MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &mpi_thread_support);
+  if (mpi_status != MPI_SUCCESS)
+  {
+    std::cerr << "TiberCAD: MPI_Init_thread failed." << std::endl;
+    return EXIT_FAILURE;
+  }
 
   int my_rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);

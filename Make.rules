@@ -92,3 +92,27 @@ include $(addprefix .$(ARCH)/,$(srcfiltered:.cpp=.d))
 endif
 endif
 
+
+# Modules opt in by declaring CUDA_SOURCES before including Make.rules.
+ifeq ($(have_cuda),yes)
+ifneq ($(strip $(CUDA_SOURCES)),)
+ifeq ($(findstring clean,$(MAKECMDGOALS)),)
+ifeq ($(origin tc_cuda_init),undefined)
+-include $(topdir)/Make.cuda
+endif
+ifeq ($(origin tc_cuda_init),undefined)
+$(error CUDA_SOURCES requires Make.cuda from a matching tiberCAD source tree or SDK)
+endif
+$(call tc_cuda_init)
+.PHONY: tc-cuda-config-force
+$(CUDA_CONFIG_STAMP): tc-cuda-config-force
+	$(tc_cuda_write_stamp)
+
+$(CUDA_OBJECTS): $(CUDA_CONFIG_STAMP) Makefile $(topdir)/Make.cuda $(topdir)/tools/cuda_archs.sh $(wildcard $(CUDA_COMPAT_DIR)/*.h) $(topdir)/Make.common $(topdir)/Make.defs
+
+.$(ARCH)/%$(obj-suffix): %.cu
+	@mkdir -p "$(@D)"
+	"$(CUDA_NVCC)" $(CUDA_EFFECTIVE_FLAGS) -c $< -o $@
+endif
+endif
+endif

@@ -674,13 +674,12 @@ Compiler::_compile(const string& source, const string& flags)
     getline(dep, buf);
     vector<string> deplist;
     Utils::tokenize(buf, deplist, " \\");
-    if (deplist.size() == 3)
-    {
-      dependencies.push_back(deplist[1]);
-      dependencies.push_back(deplist[2]);
-    }
-    else if (deplist.size() == 1)
-      dependencies.push_back(deplist[0]);
+    // GCC/Clang may put any number of prerequisites on one physical
+    // line. Do not lose headers merely because line wrapping changed.
+    // The dependency generator emits one target token ending in ':'.
+    for (const auto& dependency : deplist)
+      if (!dependency.empty() && dependency.back() != ':')
+        dependencies.push_back(dependency);
   }
 
 

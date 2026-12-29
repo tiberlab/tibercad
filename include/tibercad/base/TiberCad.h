@@ -78,6 +78,22 @@ class TiberCad
 
 
 
+    //! Explicitly prepare CUDA ordering before MPI_Init, if desired by a client.
+    /*!
+     * The executable does not call this automatically. CPU thread counts,
+     * dynamic teams and launcher affinity are never changed here.
+     */
+    static void prepare_parallel_environment(void);
+
+    //! Original OpenMP budget, without overriding libMesh's runtime policy.
+    /*!
+     * Used by modules which manage their own scoped worker teams. If the
+     * current limit differs from the post-libMesh value, use that limit;
+     * otherwise return the pre-libMesh snapshot. No ICV is modified.
+     */
+    static int openmp_thread_budget(void);
+
+
     //! An initialization routine
     /*!
      * This routine calls init() of libmesh and other libraries, if needed.

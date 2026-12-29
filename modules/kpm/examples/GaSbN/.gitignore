@@ -1,0 +1,6 @@
+output/
+replay.tib
+__pycache__/
+*.png
+*.log
+!README.md

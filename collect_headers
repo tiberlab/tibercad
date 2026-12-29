@@ -32,11 +32,20 @@ rm ${PETSC}/${ARCH}/*.mod
 find ${PETSC} -name "makefile" -exec rm -f {} \;
 
 mkdir -p tibercad/$ARCH
-awk ' {system("mkdir -p $(dirname tibercad/"$1") ; cp -r '${topdir}'/include/"$1" tibercad/"$1); }' ${topdir}/share/sdk_headers
-mv tibercad/base/common/tiber_config.h tibercad/$ARCH
-rm tibercad/base/common/*.in
-#find tibercad -path "tibercad/utils/Tensor/*" -prune -o -name "*.h" -execdir echo {} \;
-#find tibercad -path "tibercad/utils/Tensor/*" -prune -o -name "*.h" -execdir sh -c "cat ${topdir}/share/Copyright_sdk.txt {} > {}.tmp && mv {}.tmp {}" \;
+if [ -d "${topdir}/include/tibercad" ]; then
+  # Export the current public include layout, including optional interfaces.
+  cp -L -r "${topdir}/include/tibercad/." tibercad/
+  if [ -f tibercad/base/tiber_config.h ]; then
+    cp tibercad/base/tiber_config.h tibercad/$ARCH/
+  fi
+  find tibercad -type f -name "*.in" -delete
+else
+  awk ' {system("mkdir -p $(dirname tibercad/"$1") ; cp -r '${topdir}'/include/"$1" tibercad/"$1); }' ${topdir}/share/sdk_headers
+  mv tibercad/base/common/tiber_config.h tibercad/$ARCH
+  rm tibercad/base/common/*.in
+  #find tibercad -path "tibercad/utils/Tensor/*" -prune -o -name "*.h" -execdir echo {} \;
+  #find tibercad -path "tibercad/utils/Tensor/*" -prune -o -name "*.h" -execdir sh -c "cat ${topdir}/share/Copyright_sdk.txt {} > {}.tmp && mv {}.tmp {}" \;
+fi
 
 find . -type d -name .svn -exec rm -rf {} \;
 find . -name .cvsignore -exec rm {} \;
